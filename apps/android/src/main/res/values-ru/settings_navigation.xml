@@ -11,12 +11,11 @@
     <string name="settings_downloads_network">Загрузки и сеть</string>
     <string name="settings_appearance_language">Оформление и язык</string>
     <string name="settings_account_local_summary">Локальный режим</string>
-    <string name="settings_sound_summary">Переходы, громкость и эквалайзер</string>
-    <string name="settings_music_summary">Файлы, папки и мобильная сеть для загрузок</string>
-    <string name="settings_appearance_summary">%1$s · %2$s</string>
-    <string name="settings_data_summary">Статистика и рекомендации</string>
-    <string name="settings_transfer_scope">Здесь переносятся параметры приложения. Файл восстановления аккаунта сохраните отдельно в разделе «Аккаунт и устройства».</string>
-    <string name="settings_diagnostics_summary">Подключение к аккаунту и последняя синхронизация</string>
+    <string name="settings_mobile_allowed">Мобильный интернет разрешён</string>
+    <string name="settings_mobile_disabled">Без мобильного интернета</string>
+    <string name="settings_audio_files">Аудиофайлы</string>
+    <string name="settings_change_folder">Выбрать другую папку</string>
+    <string name="settings_transfer_scope">Файл восстановления аккаунта сохраните отдельно в разделе «Аккаунт и устройства».</string>
     <string name="admission_account_conflict">Администратор одобрил другой аккаунт. Ваш аккаунт на телефоне сохранён. Отмените заявку, затем подключите свой аккаунт с паролем или выйдите из него, чтобы использовать аккаунт сервера.</string>
     <string name="account_sign_out">Выйти из аккаунта</string>
     <string name="account_sign_in">Войти в аккаунт</string>
@@ -34,7 +33,6 @@
     <string name="nav_profile_settings">Профиль и настройки</string>
     <string name="action_open_profile_settings">Открыть профиль и настройки</string>
     <string name="settings_profile_summary">Статистика и друзья</string>
-    <string name="settings_music_downloads">Музыка</string>
     <string name="settings_account_attention">Требуется ваше внимание</string>
     <string name="settings_account_linked">Устройство привязано к аккаунту</string>
     <string name="settings_account_connection">Подключение к аккаунту</string>

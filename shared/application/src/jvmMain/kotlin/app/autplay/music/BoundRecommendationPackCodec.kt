@@ -325,7 +325,7 @@ object BoundRecommendationPackCodec {
             OfflinePackContribution(
                 sourceKey = contribution.requiredString("source_key", MAX_TOKEN_LENGTH),
                 sourceVersion = contribution.requiredString("source_version", MAX_TOKEN_LENGTH),
-                sourceRank = contribution.requiredInt("source_rank", 1, MAX_ITEMS * 10),
+                sourceRank = contribution.requiredInt("source_rank", 1, MAX_CONTRIBUTION_RANK),
                 rawScore = contribution.requiredDouble("raw_score", -MAX_ABS_SCORE, MAX_ABS_SCORE),
                 provenanceJson = contribution.requiredObject("provenance").toString(),
             )
@@ -432,6 +432,8 @@ object BoundRecommendationPackCodec {
     private const val MAX_ARRAY_VALUES = 1_000
     private const val MAX_REASONS = 16
     private const val MAX_CONTRIBUTIONS = 16
+    // Generators rank the full server candidate pool before the pack is selected.
+    private const val MAX_CONTRIBUTION_RANK = 1_024
     private const val MAX_ABS_SCORE = 1_000_000.0
     private const val MAX_BASE64_LENGTH = 699_052
 }

@@ -3,12 +3,27 @@ package app.autplay.data.local
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RoomSchemaExportTest {
+    @Test
+    fun r15InteractionFactsKeepTheirProfileAndEventIdentityThroughMomentsAndVoice() {
+        fun interaction(version: Int) = Json.parseToJsonElement(
+            File("schemas/app.autplay.data.local.AutPlayDatabase/$version.json").readText(),
+        ).jsonObject.getValue("database").jsonObject.getValue("entities").jsonArray.single {
+            it.jsonObject.getValue("tableName").jsonPrimitive.content == "recommendation_interaction_fact"
+        }
+        val original = interaction(19)
+        for (version in 20..37) assertEquals("Room $version", original, interaction(version))
+    }
+
     @Test
     fun exportedSchemasMatchExactApprovedManifests() {
         APPROVED_SCHEMA_SHA256.forEach { (version, approvedHash) ->
@@ -29,8 +44,10 @@ class RoomSchemaExportTest {
                 29, 30 -> V24_TABLES + setOf("recommendation_listen", "wave_suitability")
                 31 -> V24_TABLES + setOf("recommendation_listen", "wave_suitability", "wave_question")
                 32 -> V24_TABLES + setOf("recommendation_listen", "wave_suitability", "wave_question", "wave_answer_queue")
-                33 -> V24_TABLES + setOf("recommendation_listen", "wave_suitability", "wave_question",
-                    "wave_answer_queue", "wave_question_display")
+                33 -> V33_TABLES
+                34 -> V34_TABLES
+                35 -> V35_TABLES
+                36, 37 -> V35_TABLES + "moment_release_listen"
                 else -> APPROVED_TABLES
             }
             assertEquals(expectedTables, tableNames)
@@ -70,6 +87,10 @@ class RoomSchemaExportTest {
             31 to "9579fd207cbdaf0757d763f148f17afd6a608f1bb26b56dd38decaac49130f9d",
             32 to "dce7ef7d4679e4cf9ca140c86eb2eff8a644f84dad1b54ffeaf6ccedace6aa3d",
             33 to "b6e9eb042ba2825642775f4834a00057160c7a2ac55bf16dcd267c45a235f769",
+            34 to "ff9e18d31a6929b1814bf6ab41f92a9cd2593d85fb803f66cda7a897532041a2",
+            35 to "697b2ac57fb7b1aa93ba861b74c328700ed201e7506cabf17c1e42bb77144c5b",
+            36 to "d92112a18e54a6dddd09ae7c3c06b2a3194cab924037d992b2c0ede52b0312b1",
+            37 to "3ef20ddd9e63275ad5beafdb648a759d66e17f75fe36e2ae48dacd03343c7a81",
         )
 
         val APPROVED_TABLES = setOf(
@@ -149,6 +170,11 @@ class RoomSchemaExportTest {
             "listening_track_totals",
             "portable_listening_pending",
         )
+        val V33_TABLES = V24_TABLES + setOf(
+            "recommendation_listen", "wave_suitability", "wave_question", "wave_answer_queue", "wave_question_display",
+        )
+        val V34_TABLES = V33_TABLES + setOf("moment_entry", "moment_playlist")
+        val V35_TABLES = V34_TABLES + "device_artist_exclusion"
     }
 
     private fun String.normalizedSha256(): String = MessageDigest.getInstance("SHA-256")

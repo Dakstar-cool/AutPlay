@@ -24,7 +24,7 @@ from .test_recommendation_runtime import _seed_many_candidates
 
 @pytest.mark.parametrize(
     ("policy", "pipeline", "same_artist"),
-    [("2", "2", False), ("6", "5", False), ("6", "5", True)],
+    [("2", "2", False), ("6", "5", False), ("6", "5", True), ("7", "5", False), ("7", "5", True)],
 )
 def test_owner_review_verified_audio_serving_and_frozen_replay(
     database_url: str, policy: str, pipeline: str, same_artist: bool
@@ -93,7 +93,7 @@ def test_owner_review_verified_audio_serving_and_frozen_replay(
             assert PostgresVaultRuntime(session).resolve_owner_playback_variant(owner, ref_id) == (
                 variant_id
             )
-            if policy == "6":
+            if policy in {"6", "7"}:
                 # The owner's only verified offline recording predates a bulk import.
                 session.execute(
                     text(
@@ -173,7 +173,13 @@ def test_owner_review_verified_audio_serving_and_frozen_replay(
                 {"id": ref_id},
             )
         remaining = runtime.capture(owner, retained_until=datetime.now(UTC) + timedelta(days=1))
-        assert len(remaining.tracks) == (1024 if policy == "6" else 0)
+        # Both large fixtures have 1,024 other active online candidates.
+        assert len(remaining.tracks) == (1024 if policy in {"6", "7"} else 0)
         assert all(track.recording_id != recording for track in remaining.tracks)
+        if policy == "7":
+            offline = runtime.capture(
+                owner, retained_until=datetime.now(UTC) + timedelta(days=1), offline_pack=True
+            )
+            assert offline.tracks == ()
     finally:
         engine.dispose()

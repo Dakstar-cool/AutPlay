@@ -116,6 +116,62 @@ def test_optional_discogs_file_only_reaches_the_two_api_services(tmp_path: Path)
         assert path == (f"/run/secrets/{name}" if expected else None)
 
 
+def test_optional_jamendo_overlay_keeps_discogs_and_scopes_both_files_to_apis(
+    tmp_path: Path,
+) -> None:
+    # Compose config resolves paths without opening credentials or starting the stack.
+    environment = {
+        key: os.environ[key]
+        for key in (
+            "PATH",
+            "SystemRoot",
+            "USERPROFILE",
+            "APPDATA",
+            "HOME",
+            "TEMP",
+            "TMP",
+            "ProgramFiles",
+            "ProgramData",
+            "LOCALAPPDATA",
+            "COMSPEC",
+            "PATHEXT",
+            "WINDIR",
+        )
+        if key in os.environ
+    }
+    environment.update(
+        COMPOSE_DISABLE_ENV_FILE="true",
+        AUTPLAY_SERVER_IMAGE="autplay-server:test",
+        AUTPLAY_RUNTIME_DISCOGS_TOKEN_FILE=str(tmp_path / "discogs"),
+        AUTPLAY_RUNTIME_JAMENDO_CLIENT_ID_FILE=str(tmp_path / "id"),
+    )
+    command = ["docker", "compose", "-p", "autplay-jamendo-overlay-test"]
+    for overlay in ("release", "discogs", "jamendo"):
+        command.extend(("-f", f"deploy/compose/compose.{overlay}.yaml"))
+    result = subprocess.run(
+        [*command, "config", "--format", "json"],
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    config = json.loads(result.stdout)
+    name = "autplay-jamendo-client-id"
+    assert Path(config["secrets"][name]["file"]) == tmp_path / "id"
+    assert {"api", "mobile-api"} <= config["services"].keys()
+    for service, definition in config["services"].items():
+        mounts = {s["source"]: s["target"] for s in definition.get("secrets", [])}
+        env = definition.get("environment", {})
+        expected = service in {"api", "mobile-api"}
+        assert mounts.get(name) == (name if expected else None)
+        assert ("autplay-discogs-catalog" in mounts) == expected
+        assert "AUTPLAY_JAMENDO_CLIENT_ID" not in env
+        assert env.get("AUTPLAY_JAMENDO_CLIENT_ID_FILE") == (
+            f"/run/secrets/{name}" if expected else None
+        )
+
+
 def test_r15_capture_switch_preserves_mobile_history_start(tmp_path: Path) -> None:
     boundary = "2026-11-17T08:13:42Z"
     pin = "AUTPLAY_NATIVE_HISTORY_START_UTC"

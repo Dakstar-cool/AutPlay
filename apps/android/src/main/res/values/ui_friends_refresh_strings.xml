@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="ui_friends_refresh_public_id_label">Public ID (@name)</string>
-    <string name="ui_friends_refresh_public_id_rules">3–24 Latin letters, digits or underscores. Uppercase and lowercase letters are equivalent.</string>
+    <string name="ui_friends_refresh_public_id_rules">3–24 letters (a–z), digits or underscores. Case insensitive.</string>
     <string name="ui_friends_refresh_my_id">My ID</string>
-    <string name="ui_friends_refresh_id_confirmed">Reserved for your account on this server. Friends can find you by this exact ID.</string>
-    <string name="ui_friends_refresh_id_pending">Not reserved yet. This name is a local choice until your server confirms it; local playback remains available.</string>
-    <string name="ui_friends_refresh_id_conflict">This ID is taken. Choose another name; your music and server connection remain available.</string>
+    <string name="ui_friends_refresh_id_confirmed">ID confirmed</string>
+    <string name="ui_friends_refresh_id_pending">This name stays on your phone until the server confirms your ID.</string>
+    <string name="ui_friends_refresh_id_conflict">This ID is taken. Choose another name.</string>
     <string name="ui_friends_refresh_register_id">Reserve ID</string>
     <string name="ui_friends_refresh_save_id">Save name</string>
     <string name="ui_friends_refresh_id_checking">Checking your ID…</string>

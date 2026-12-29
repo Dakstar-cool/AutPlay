@@ -1,0 +1,15 @@
+<resources>
+    <string name="search_open_artist">Open tracks by %1$s</string>
+    <string name="search_artist_catalog_actions">More catalogue options</string>
+    <string name="search_artist_catalog_tracks">Tracks · %1$s</string>
+    <string name="search_artist_catalog_albums">Albums · %1$s</string>
+    <string name="search_numbered_item">%1$d. %2$s</string>
+    <string name="search_show_editions">Editions (%1$d)</string>
+    <string name="search_hide_editions">Hide editions (%1$d)</string>
+    <string name="search_edition_library">Open in library</string>
+    <string name="search_edition_catalog">Open in catalogue</string>
+    <string name="search_edition_local_label">Library</string>
+    <string name="search_edition_catalog_label">Catalogue</string>
+    <string name="search_edition_more">More ways to open this edition</string>
+    <string name="search_use_source">Switch to %1$s</string>
+</resources>

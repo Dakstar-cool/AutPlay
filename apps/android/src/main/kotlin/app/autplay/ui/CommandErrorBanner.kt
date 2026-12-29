@@ -27,6 +27,8 @@ internal fun CommandErrorBanner(errorCode: String?, onDismiss: () -> Unit) {
     ) {
         Text(stringResource(when (errorCode) {
             "MY_WAVE_EMPTY" -> R.string.home_my_wave_empty
+            "UNFAMILIAR_WAVE_EMPTY" -> R.string.home_unfamiliar_wave_empty
+            "UNFAMILIAR_WAVE_UNAVAILABLE" -> R.string.home_unfamiliar_wave_unavailable
             "LIBRARY_WAVE_EMPTY" -> R.string.library_wave_empty
             "WHEEL_MIX_EMPTY" -> R.string.home_wheel_unavailable
             "MY_WAVE_SYNCING" -> R.string.home_my_wave_syncing

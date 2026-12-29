@@ -574,12 +574,12 @@ def test_artist_overview_keeps_fourteen_day_boundary_even_with_a_newer_edition()
         def recent_artist_releases(
             self, artist_id: UUID, start: date, end: date, *, limit: int, offset: int
         ) -> MusicDiscoveryPage:
-            assert start <= cutoff and end == today and offset == 0
+            assert start == today.replace(day=1) <= cutoff and end == today and offset == 0
             return MusicDiscoveryPage((card(boundary, cutoff),), limit, offset, 1, 1)
 
     provider = LateEdition()
     preview = build_artist_overview(provider, artist, None, today)
-    assert preview["delta_start"] == cutoff.isoformat()
+    assert preview["delta_start"] == today.replace(day=1).isoformat()
     for saved in (preview, {**preview, "checked_day": today.isoformat(), "delta_offset": None}):
         refreshed = build_artist_overview(provider, artist, saved, today)
         assert [
@@ -694,7 +694,8 @@ def test_artist_snapshot_updates_latest_without_rereading_tracks_or_replacing_ed
     first = build_artist_overview(provider, artist, base, today)
     assert first["delta_offset"] == 1 and first["checked_day"] == base["checked_day"]
     final = build_artist_overview(provider, artist, first, today)
-    assert calls == [(date(2026, 11, 11), today, 0), (date(2026, 11, 11), today, 1)]
+    # A release known only to November can be indexed at the first day of that month.
+    assert calls == [(date(2026, 11, 1), today, 0), (date(2026, 11, 1), today, 1)]
     assert len(provider.calls) == 2
     assert final["tracks"] == base["tracks"] and final["releases"] == base["releases"]
     patch = artist_overview_view(final, token)

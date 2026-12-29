@@ -8,6 +8,7 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 /** Per-operation membership can exceed WorkManager's 10 KiB data limit. */
 internal class CollectionDownloadStore(context: Context) {
@@ -16,10 +17,12 @@ internal class CollectionDownloadStore(context: Context) {
     fun operation(key: String): String? = prefs.getString(key, null)
     fun begin(key: String, operation: String, refs: Set<String>, missing: Int,
         artistTitle: String? = null, artistFromCatalog: Boolean? = null, preserveOrder: Boolean = false,
-        vaultStage: Boolean = false) {
+        vaultStage: Boolean = false, collectionTitle: String? = null) {
         val previous = this.operation(key)
         prefs.edit(commit = true) {
             if (previous != null && previous != operation) {
+                remove("$previous:collectionTitle")
+                remove("${phoneOperation(previous)}:preparing")
                 for (field in listOf("requested", "requestedOrder", "missing", "device", "saved", "unavailable", "vault_stage", "phone_requested", "uploads_requested", "artistTitle", "artistFromCatalog", "artistPhase", "progress")) remove("$previous:$field")
             }
             putString(key, operation)
@@ -28,6 +31,7 @@ internal class CollectionDownloadStore(context: Context) {
             putInt("$operation:missing", missing)
             putBoolean("$operation:vault_stage", vaultStage)
             if (artistTitle != null) putString("$operation:artistTitle", artistTitle.take(300))
+            if (collectionTitle != null) putString("$operation:collectionTitle", collectionTitle.take(300))
             if (artistFromCatalog != null) putBoolean("$operation:artistFromCatalog", artistFromCatalog)
         }
     }
@@ -65,8 +69,16 @@ internal class CollectionDownloadStore(context: Context) {
     fun phoneRequested(vaultOperation: String): Boolean = prefs.getBoolean("$vaultOperation:phone_requested", false)
 
     fun setPhoneRequested(vaultOperation: String, requested: Boolean) = prefs.edit(commit = true) {
-        if (requested) putBoolean("$vaultOperation:phone_requested", true)
-        else remove("$vaultOperation:phone_requested")
+        val phone = phoneOperation(vaultOperation)
+        if (requested) {
+            putBoolean("$vaultOperation:phone_requested", true)
+            // Reusing the unique work name must not let an earlier result hide a new offline request.
+            // Keep the old refs available for recovery until the worker replaces them.
+            if (prefs.contains("$phone:saved")) putBoolean("$phone:preparing", true)
+        } else {
+            remove("$vaultOperation:phone_requested")
+            remove("$phone:preparing")
+        }
     }
 
     fun phoneChanges(vaultOperation: String) = callbackFlow {
@@ -82,6 +94,7 @@ internal class CollectionDownloadStore(context: Context) {
 
     fun finish(operation: String, refs: Set<String>, saved: Int, unavailable: Int, vaultStage: Boolean = false) = prefs.edit(commit = true) {
         remove("$operation:progress")
+        remove("$operation:preparing")
         putStringSet("$operation:device", refs)
         putInt("$operation:saved", saved)
         putInt("$operation:unavailable", unavailable)
@@ -94,6 +107,18 @@ internal class CollectionDownloadStore(context: Context) {
             prefs.getInt("$operation:saved", 0), prefs.getInt("$operation:unavailable", 0),
             prefs.getBoolean("$operation:vault_stage", false))
     }
+
+    /** Vault preparation happens before individual Media3 intents exist, even for one track. */
+    fun pendingBatches(profile: String, user: String) = callbackFlow {
+        val prefix = "$profile:$user:"
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, changed ->
+            if (changed == null || changed.startsWith(prefix) || changed.endsWith(":saved") || changed.endsWith(":preparing") ||
+                changed.endsWith(":phone_requested") || changed.endsWith(":collectionTitle")) trySend(Unit)
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        trySend(Unit)
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }.conflate().map { pendingBatchTargets(prefs.all, profile, user, ::phoneOperation) }.distinctUntilChanged()
 
     fun pendingArtists(profile: String, user: String) = callbackFlow {
         val prefix = "$profile:$user:full-discography:"
@@ -136,3 +161,38 @@ internal data class ArtistDownloadTarget(
 )
 
 internal data class DownloadBatchResult(val refs: Set<String>, val saved: Int, val unavailable: Int, val vaultStage: Boolean = false)
+
+internal data class PendingBatch(
+    val operationId: String,
+    val kind: String,
+    val title: String?,
+    val phone: Boolean,
+    val trackRef: String? = null,
+)
+
+internal fun pendingBatchTargets(
+    values: Map<String, *>, profile: String, user: String, phoneOperation: (String) -> String,
+): List<PendingBatch> {
+    val prefix = "$profile:$user:"
+    return values.mapNotNull { (key, value) ->
+        if (value !is String || !key.startsWith(prefix) || !key.endsWith(":false")) return@mapNotNull null
+        val target = key.removePrefix(prefix).removeSuffix(":false")
+        val kind = target.substringBefore(':')
+        when (kind) {
+            "library_track", "recording", "release", "library_release", "playlist", "full-discography" -> Unit
+            else -> return@mapNotNull null
+        }
+        val saved = values["$value:saved"] as? Int
+        val operation = if (saved != null) {
+            if (saved <= 0 || values["$value:phone_requested"] != true) return@mapNotNull null
+            phoneOperation(value).takeUnless { "$it:saved" in values && values["$it:preparing"] != true }
+                ?: return@mapNotNull null
+        } else {
+            // Discographies already have a separate, controllable Vault card.
+            if (kind == "full-discography") return@mapNotNull null
+            value
+        }
+        PendingBatch(operation, kind, values["$value:collectionTitle"] as? String ?: values["$value:artistTitle"] as? String,
+            phone = saved != null, trackRef = target.substringAfter(':').takeIf { kind == "library_track" })
+    }.distinctBy { it.operationId }.sortedBy { it.operationId }
+}

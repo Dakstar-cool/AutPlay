@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -12,6 +13,8 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 import httpx2
+
+from autplay.domain.web_artwork import release_lookup_url
 
 CHART_PAGES = {
     "zvyki": "https://zvyki.com/",
@@ -78,12 +81,14 @@ class PublicReleaseHttp:
         sleep: Callable[[float], None] = time.sleep,
         max_requests: int = 500,
         stop: Callable[[], bool] = lambda: False,
+        artist_lookup: bool = False,
     ) -> None:
         # Last.fm supplies its key in the query, and request URLs can contain private labels.
         logging.getLogger("httpx2").setLevel(logging.WARNING)
         logging.getLogger("httpcore2").setLevel(logging.WARNING)
+        self.artist_lookup = artist_lookup
         self.client = client or httpx2.Client(
-            timeout=httpx2.Timeout(10),
+            timeout=httpx2.Timeout(4 if artist_lookup else 10),
             follow_redirects=False,
             headers={
                 "User-Agent": "AutPlay/1.0 (https://github.com/Dakstar-cool/AutPlay)",
@@ -121,16 +126,40 @@ class PublicReleaseHttp:
             raise ReleaseSourceError("stopping")
         parsed = urlsplit(url)
         host = parsed.hostname or ""
+        # Discography requests never accept streaming, download or arbitrary catalogue
+        # endpoints, even from the wider chart reader's trusted hosts.
+        allowed = host in SOURCE_HOSTS
+        if self.artist_lookup:
+            allowed = (
+                body is None
+                and not headers
+                and (
+                    (parsed.netloc, parsed.path)
+                    in {
+                        ("itunes.apple.com", "/lookup"),
+                        ("api.listenbrainz.org", "/1/explore/fresh-releases/"),
+                        ("api.jamendo.com", "/v3.0/albums/"),
+                    }
+                    or (
+                        parsed.netloc == "api.music.yandex.net"
+                        and bool(re.fullmatch(r"/artists/[1-9][0-9]{0,16}/tracks", parsed.path))
+                        and release_lookup_url(url)
+                    )
+                )
+            )
         if (
             parsed.scheme != "https"
-            or host not in SOURCE_HOSTS
+            or not allowed
             or parsed.username
             or parsed.password
             or parsed.port not in (None, 443)
             or parsed.fragment
         ):
             raise ReleaseSourceError("url_rejected")
-        if body is None and url in self.cache:
+        # A discography is consumed exactly once per scan. Do not retain hundreds
+        # of raw tracks or query strings carrying a catalogue client ID here.
+        cacheable = body is None and not self.artist_lookup
+        if cacheable and url in self.cache:
             return self.cache[url]
         request_headers = dict(headers or {})
         if body is not None:
@@ -138,11 +167,11 @@ class PublicReleaseHttp:
         payload = self._request(url, request_headers, body)
         try:
             value = json.loads(payload)
-        except ValueError, UnicodeError:
+        except ValueError, UnicodeError, RecursionError:
             raise ReleaseSourceError("schema_invalid") from None
         if not isinstance(value, dict):
             raise ReleaseSourceError("schema_invalid")
-        if body is None:
+        if cacheable:
             self.cache[url] = value
         return value
 
@@ -185,7 +214,7 @@ class PublicReleaseHttp:
                 ):
                     raise ReleaseSourceError("schema_invalid")
                 result = bytearray()
-                deadline = self.clock() + 15
+                deadline = self.clock() + (5 if self.artist_lookup else 15)
                 for chunk in response.iter_bytes(65536):
                     if self.stop():
                         raise ReleaseSourceError("stopping")

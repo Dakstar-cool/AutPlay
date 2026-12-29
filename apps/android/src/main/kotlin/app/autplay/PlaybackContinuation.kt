@@ -10,7 +10,9 @@ internal fun continuationTrackIds(
     library: List<CoreLibraryEntrySummary>,
 ): List<String> {
     if (queueType !in setOf("USER", "LIBRARY")) return listOf(selectedTrackId)
-    val ids = library.filterNot { it.removed }.map { it.localUserTrackRefId }.distinct()
+    val ids = library.filterNot { it.removed }.map {
+        if (it.includes(selectedTrackId)) selectedTrackId else it.localUserTrackRefId
+    }.distinct()
     val selectedIndex = ids.indexOf(selectedTrackId)
     if (selectedIndex < 0) return listOf(selectedTrackId) + ids.take(MAX_QUEUE_ENTRIES - 1)
     if (ids.size <= MAX_QUEUE_ENTRIES) return ids

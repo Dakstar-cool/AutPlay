@@ -772,9 +772,9 @@ def test_favorites_start_updates_only_the_owner_ranking_until_expiry(database_ur
                     "local_user_track_ref_id": str(ref_id),
                     "server_user_track_ref_id": str(ref_id),
                     "recording_id": str(recording_id),
-                    "played_ms": 100,
-                    "track_duration_ms": 1000,
-                    "completion_ratio": 0.1,
+                    "played_ms": 30000,
+                    "track_duration_ms": 120000,
+                    "completion_ratio": 0.25,
                     "explicit_feedback": "NONE",
                     "context": "GENERAL",
                     "excluded_from_taste": False,
@@ -812,8 +812,10 @@ def test_favorites_start_updates_only_the_owner_ranking_until_expiry(database_ur
         assert boost(replace(query, user_id=other.user_id)) == []
         assert boost(replace(query, surface=RecommendationSurface.OFFLINE_PACK)) == []
 
+        # Isolate the temporary boost from the versioned exploration curve.
+        query = replace(query, exploration=0)
         response = recommendations.recommend(query)
-        assert response.request.pipeline.version == "5"
+        assert response.request.pipeline.version == "10"
         assert "RECENT_FAVORITES_PLAY" in response.items[0].reason_codes
         replay = recommendations.algorithmic_replay(
             owner.user_id, response.request.recommendation_request_id
@@ -1571,6 +1573,8 @@ def test_specialized_interaction_positive_dedupe_and_non_disclosing_attribution(
             service.push(owner, {**body, "events": [feedback]}, uuid4())["acks"][0]["outcome"]
             == "APPLIED"
         )
+        replay = service.push(owner, {**body, "events": [feedback]}, uuid4())["acks"][0]
+        assert replay["outcome"] == "DUPLICATE" and replay["original_outcome"] == "APPLIED"
         with Session(engine) as session:
             projected = session.get(UserInteractionEventRow, feedback_id)
             assert projected is not None
@@ -1598,6 +1602,34 @@ def test_specialized_interaction_positive_dedupe_and_non_disclosing_attribution(
             0
         ]
         assert mismatch_ack["error"]["code"] == "ATTRIBUTION_NOT_FOUND"
+        invalid_fields: list[dict[str, object]] = [
+            {
+                "impression_event_server_id": str(impression_id),
+                "impression_event_local_id": str(uuid4()),
+            },
+            {"source_rank": True},
+            {"display_position": False},
+            {"display_position": 1001},
+        ]
+        for sequence, invalid in enumerate(invalid_fields, start=7):
+            display = "display_position" in invalid
+            kind = (
+                "RECOMMENDATION_IMPRESSION_RECORDED"
+                if display
+                else "RECOMMENDATION_FEEDBACK_RECORDED"
+            )
+            payload: dict[str, object] = {
+                "interaction_type": kind,
+                "recommendation": {**(attribution if display else feedback_attribution), **invalid},
+            }
+            if not display:
+                payload["feedback_type"] = "DISMISSED"
+            event_id = uuid4()
+            malformed = _event(owner, event_id, sequence, kind, "USER_INTERACTION_EVENT", payload)
+            ack = service.push(owner, {**body, "events": [malformed]}, uuid4())["acks"][0]
+            assert ack["error"]["code"] == "REQUEST_VALIDATION_FAILED"
+            with Session(engine) as session:
+                assert session.get(UserInteractionEventRow, event_id) is None
         missing = _event(
             other,
             uuid4(),

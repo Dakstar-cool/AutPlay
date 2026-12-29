@@ -32,6 +32,7 @@ _ALLOWED_EXTRA_FIELDS: Final = frozenset(
     {
         "adapter_id",
         "component",
+        "database_pid",
         "device_id",
         "duration_ms",
         "error_code",
@@ -43,11 +44,16 @@ _ALLOWED_EXTRA_FIELDS: Final = frozenset(
         "reason_code",
         "recording_id",
         "request_id",
+        "retry_attempt",
+        "retry_delay_ms",
         "route",
         "service",
+        "sqlstate",
         "status_code",
         "trace_id",
         "user_id_hash",
+        "worker_pid",
+        "worker_stage",
     }
 )
 

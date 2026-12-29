@@ -14,6 +14,8 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -32,6 +34,8 @@ import app.autplay.data.settings.NonSecretSettings
 import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
+import app.autplay.ui.core.DetailTarget
+import app.autplay.ui.core.LibrarySection
 import java.io.IOException
 import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
@@ -617,6 +621,203 @@ class InternetMetadataDiscoveryUiTest {
         compose.runOnIdle { assertEquals(listOf("Song"), port.starts.toList()) }
     }
 
+    @Test fun vaultAutoKeepsOneTrackRequestAcrossLateHitsAndManualTrackSelection() {
+        val port = SearchPagesPort()
+        val session = InternetMusicUiSession(BINDING, port, FakeWork())
+        val category = mutableStateOf(LibrarySearchCategory.Auto)
+        val state = mutableStateOf(SearchScreenUiState("nebo7", emptyList(), false, vaultAvailable = true,
+            kind = LibrarySearchKind.All))
+        val plays = mutableListOf<String>()
+        compose.setContent {
+            AutPlayTheme {
+                CompositionLocalProvider(LocalInternetMusicSession provides session) {
+                    Column {
+                        LibrarySearchField(state.value.query, {}, {}, Modifier.fillMaxWidth(), category.value, { selected ->
+                            category.value = selected
+                            state.value = state.value.copy(kind = requireNotNull(selected.field))
+                        }, vaultAvailable = true)
+                        SearchProductScreen(state.value, PaddingValues(0.dp), {}, {}, {},
+                            onPlayVault = { plays += it }, showQueryField = false, automaticInternet = true,
+                            vaultAuto = category.value == LibrarySearchCategory.Auto)
+                    }
+                }
+            }
+        }
+        compose.runOnIdle {
+            assertTrue(port.starts.isEmpty())
+            state.value = state.value.copy(loading = true, vaultLoading = true)
+        }
+        compose.waitUntil(5_000) { port.starts.isNotEmpty() }
+        val row = VaultSearchUiItem("a", "Signal", "nebo7", "VAULT", "VAULT", true)
+        compose.runOnIdle {
+            state.value = state.value.copy(loading = false, vaultLoading = false, searched = true,
+                vaultSearched = true, vaultResults = listOf(row, row.copy(id = "b", title = "Sun", artist = "Nebo7")))
+        }
+        waitTag("vault-auto-artist")
+        compose.onAllNodesWithTag("vault-auto-artist").assertCountEquals(1)
+        compose.onNodeWithTag("vault-auto-artist").assertIsDisplayed().performClick()
+        waitTag("vault-result-a")
+        compose.onNodeWithTag("vault-result-a").performClick()
+        for (kind in listOf("track", "auto")) {
+            compose.onNodeWithTag("search-kind-picker").performClick()
+            waitTag("search-kind-$kind")
+            compose.onNodeWithTag("search-kind-$kind").performClick()
+            compose.onNodeWithTag("unified-search-query").assertTextContains("nebo7")
+            if (kind == "track") compose.onNodeWithTag("vault-auto-artist").assertDoesNotExist()
+            else waitTag("vault-auto-artist")
+        }
+        compose.runOnIdle {
+            assertEquals(listOf("a"), plays)
+            assertEquals(listOf("nebo7"), port.starts.toList())
+        }
+    }
+
+    @Test fun internetAutoNeedsOneExplicitTapAndRetriesOnlyTheFailedCategory() {
+        val port = FakePort()
+        val calls = CopyOnWriteArrayList<InternetMetadataDiscoveryKind>()
+        val visited = mutableListOf<String>()
+        port.source = { _, _, _ -> InternetMusicSearch(CONTEXT_ONE, emptyList()) }
+        port.discovery = { query, field, offset ->
+            assertEquals("Signal", query)
+            assertEquals(0, offset)
+            calls += field
+            when (field) {
+                InternetMetadataDiscoveryKind.ARTIST -> page(listOf(artist(query)))
+                InternetMetadataDiscoveryKind.ALBUM -> {
+                    if (calls.count { it == field } == 1) throw IOException("offline")
+                    page(listOf(release(query)))
+                }
+            }
+        }
+        val session = InternetMusicUiSession(BINDING, port, FakeWork())
+        val state = mutableStateOf(SearchScreenUiState("Signal", emptyList(), true, vaultAvailable = true))
+        compose.setContent {
+            AutPlayTheme {
+                CompositionLocalProvider(LocalInternetMusicSession provides session) {
+                    SearchProductScreen(state.value, PaddingValues(0.dp), {}, {}, {},
+                        onOpenCatalog = { visited += it.stableId }, showQueryField = false,
+                        automaticInternet = true, vaultAuto = true)
+                }
+            }
+        }
+        waitTag("internet-auto-start")
+        compose.runOnIdle { assertTrue(calls.isEmpty()) }
+        click("internet-auto-start")
+        waitTag("vault-auto-artist")
+        click("internet-auto-retry-album")
+        click("vault-auto-artist")
+        click("vault-auto-album")
+        compose.runOnIdle {
+            state.value = state.value.copy(vaultSearched = true, vaultResults = listOf(
+                VaultSearchUiItem("a", "One", "Signal", "VAULT", "VAULT", true)))
+        }
+        compose.onNodeWithTag("search-product-list").performScrollToIndex(0)
+        click("internet-auto-stop")
+        waitTag("internet-auto-start")
+        compose.runOnIdle {
+            assertEquals(listOf(ARTIST, RELEASE), visited)
+            assertEquals(1, calls.count { it == InternetMetadataDiscoveryKind.ARTIST })
+            assertEquals(2, calls.count { it == InternetMetadataDiscoveryKind.ALBUM })
+            assertEquals(listOf("Signal"), port.searches.map { it.query })
+            assertTrue(port.selections.isEmpty())
+        }
+        compose.onNodeWithTag("vault-auto-album").assertDoesNotExist()
+        compose.onNodeWithTag("catalogue-card-musicbrainz:artist:$ARTIST").assertDoesNotExist()
+    }
+
+    @Test fun routeKeepsOnlyTheExplicitTrialAcrossDetailAndBack() {
+        val port = FakePort()
+        val pendingAlbum = CompletableDeferred<Unit>()
+        port.source = { _, _, _ -> InternetMusicSearch(CONTEXT_ONE, emptyList()) }
+        port.discovery = { query, field, _ ->
+            if (field == InternetMetadataDiscoveryKind.ARTIST) page(listOf(artist(query)))
+            else { pendingAlbum.await(); page(listOf(release(query))) }
+        }
+        val session = mutableStateOf(InternetMusicUiSession(BINDING, port, FakeWork()))
+        val selected = mutableStateOf<DetailTarget?>(null)
+        val actions = CoreProductRouteActions(
+            searchCategory = LibrarySearchCategory.Auto, resumeHomeQueue = {}, changeQuery = {}, submitSearch = {},
+            playSearchResult = {}, changeVaultScope = {}, changeSearchAnchor = {}, addLocal = {}, selectTrack = {},
+            removeOrRestore = {}, likeTrack = {}, changeLibrarySection = {}, changeLibrarySort = {},
+            changeLibraryFilter = {}, openCollection = { _, _ -> }, openDetail = { selected.value = it },
+            openReview = {}, changeLibraryAnchor = {}, playTrack = {}, playPlaylistEntry = {}, downloadTrack = {},
+            repairAccess = {},
+        )
+        val state = SearchScreenUiState("Signal", emptyList(), true, vaultAvailable = true,
+            artistMatches = listOf(CoreArtistUiItem("library", "Signal", null)))
+        compose.setContent {
+            AutPlayTheme {
+                CompositionLocalProvider(LocalInternetMusicSession provides session.value) {
+                    CoreProductRouteRenderer(UiDestination.Library, UiWidthClass.Compact, PaddingValues(),
+                        HomeScreenUiState(false, false, false, emptyList(), emptyList()), state,
+                        LibraryScreenUiState(false, emptyList(), section = LibrarySection.Overview),
+                        CoreProductDetailUiState(selected.value, loading = true), selected.value, null, null, actions)
+                }
+            }
+        }
+        click("internet-auto-start")
+        waitTag("catalogue-card-musicbrainz:artist:$ARTIST")
+        click("vault-auto-artist")
+        compose.onNodeWithTag("search-product-list").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals("library", selected.value?.stableId)
+            pendingAlbum.complete(Unit)
+        }
+        compose.runOnIdle { selected.value = null }
+        waitTag("internet-auto-stop")
+        waitTag("catalogue-card-musicbrainz:artist:$ARTIST")
+        waitTag("vault-auto-album")
+        compose.runOnIdle {
+            assertEquals(2, port.pages.size)
+            assertEquals(1, port.searches.size)
+        }
+        // A different owner cannot inherit the trial, even with identical text.
+        click("vault-auto-artist")
+        compose.onNodeWithTag("search-product-list").assertDoesNotExist()
+        compose.runOnIdle { session.value = session.value.copy(binding = BINDING.copy(userId = UserId(OTHER_USER))) }
+        compose.runOnIdle {
+            assertEquals(1, port.searches.size)
+            selected.value = null
+        }
+        waitTag("internet-auto-start")
+        compose.waitUntil(5_000) { port.searches.size == 2 }
+        compose.onNodeWithTag("vault-auto-album").assertDoesNotExist()
+        click("vault-auto-artist")
+        compose.onNodeWithTag("search-product-list").assertDoesNotExist()
+        compose.runOnIdle { selected.value = null }
+        compose.waitUntil(5_000) { port.searches.size == 3 }
+        assertEquals(2, port.pages.size)
+    }
+
+    @Test fun changingTheQueryCancelsTheTrialWithoutStartingAnother() {
+        val port = FakePort()
+        val waiting = CompletableDeferred<Unit>()
+        val cancelled = CopyOnWriteArrayList<InternetMetadataDiscoveryKind>()
+        port.source = { _, _, _ -> InternetMusicSearch(CONTEXT_ONE, emptyList()) }
+        port.discovery = { _, kind, _ ->
+            try { waiting.await(); page(emptyList()) } finally { cancelled += kind }
+        }
+        val session = InternetMusicUiSession(BINDING, port, FakeWork())
+        val state = mutableStateOf(SearchScreenUiState("Signal", emptyList(), true, vaultAvailable = true))
+        compose.setContent {
+            AutPlayTheme {
+                CompositionLocalProvider(LocalInternetMusicSession provides session) {
+                    SearchProductScreen(state.value, PaddingValues(0.dp), {}, {}, {},
+                        onOpenCatalog = {}, showQueryField = false, automaticInternet = true, vaultAuto = true)
+                }
+            }
+        }
+        click("internet-auto-start")
+        compose.waitUntil(5_000) { port.pages.size == 2 }
+        compose.runOnIdle { state.value = state.value.copy(query = "New") }
+        waitTag("internet-auto-start")
+        compose.waitUntil(5_000) { cancelled.size == 2 }
+        compose.runOnIdle { state.value = state.value.copy(kind = LibrarySearchKind.Track) }
+        compose.onNodeWithTag("internet-auto-start").assertDoesNotExist()
+        assertEquals(listOf("Signal", "Signal"), port.pages.toList())
+        assertEquals(listOf("Signal", "New"), port.searches.map { it.query })
+    }
+
     private fun mountSearchScreen(port: SearchPagesPort, work: FakeWork) {
         val session = InternetMusicUiSession(BINDING, port, work)
         val state = SearchScreenUiState("Song", emptyList(), true, vaultAvailable = true, kind = LibrarySearchKind.Track)
@@ -628,6 +829,182 @@ class InternetMetadataDiscoveryUiTest {
             }
         }
         waitTag("internet-cover-ready-$AGENT")
+    }
+
+    @Test fun lateArtistResultsEnrichOneLocalRowAcrossPagesAndScaling() {
+        val port = FakePort()
+        val session = InternetMusicUiSession(BINDING, port, FakeWork())
+        val pending = CompletableDeferred<Unit>()
+        val visited = mutableListOf<String>()
+        val font = mutableStateOf(1f)
+        val local = listOf(CoreArtistUiItem("library", "Nebo7", null),
+            CoreArtistUiItem("two", "Nebo7 Trio", "DE"), CoreArtistUiItem("three", "Nebo7 Jazz", "UK"))
+        val state = SearchScreenUiState("nebo7", emptyList(), true, vaultAvailable = true,
+            kind = LibrarySearchKind.Artist, artistMatches = local)
+        val sparse = JsonObject(artist("nebo7") + ("country" to JsonPrimitive("RU")))
+        val rich = JsonObject(card("artist", RECORDING, "Nebo7", null, null, null) + mapOf(
+            "country" to JsonPrimitive("RU"), "disambiguation" to JsonPrimitive("russian abstract hip-hop artist")))
+        port.discovery = { _, _, offset ->
+            pending.await()
+            if (offset == 0) page(listOf(sparse, rich), total = 3, next = 2)
+            else page(listOf(sparse), offset, total = 3)
+        }
+        port.artistTracks = { id, offset -> visited += id; page(listOf(release()), offset) }
+        compose.setContent {
+            AutPlayTheme {
+                CompositionLocalProvider(LocalInternetMusicSession provides session,
+                    LocalDensity provides Density(LocalDensity.current.density, font.value)) {
+                    SearchProductScreen(state, PaddingValues(bottom = 80.dp), {}, {}, {},
+                        onOpenArtist = { visited += it }, showQueryField = false, automaticInternet = true)
+                }
+            }
+        }
+        click("artist-open-library")
+        pending.complete(Unit)
+        waitTag("artist-albums-$RECORDING")
+        val viewport = compose.onNodeWithTag("search-product-list").getUnclippedBoundsInRoot()
+        for (tag in listOf("catalogue-browse-musicbrainz:artist:$RECORDING", "artist-open-two", "artist-open-three")) {
+            val row = compose.onNodeWithTag(tag).assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue(row.top >= viewport.top && row.bottom <= viewport.bottom - 80.dp)
+            assertTrue(row.bottom - row.top >= 48.dp)
+        }
+        click("catalogue-more")
+        compose.waitUntil(5_000) { port.pages.size == 2 && compose.onAllNodesWithTag("catalogue-more").fetchSemanticsNodes().isEmpty() }
+        compose.onAllNodesWithText("Nebo7", useUnmergedTree = true).assertCountEquals(1)
+        compose.onNodeWithTag("catalogue-browse-musicbrainz:artist:$ARTIST").assertDoesNotExist()
+        compose.runOnIdle { font.value = 2f }
+        val primary = compose.onNodeWithTag("catalogue-browse-musicbrainz:artist:$RECORDING")
+            .assertTextContains("Nebo7").getUnclippedBoundsInRoot()
+        val albums = compose.onNodeWithTag("artist-albums-$RECORDING").getUnclippedBoundsInRoot()
+        assertTrue(albums.top >= primary.bottom && albums.bottom - albums.top >= 48.dp)
+        click("catalogue-browse-musicbrainz:artist:$RECORDING")
+        click("artist-albums-$RECORDING")
+        waitTag("catalogue-browse-musicbrainz:release:$RELEASE")
+        compose.runOnIdle {
+            assertEquals(listOf("library", "library", RECORDING), visited)
+            assertTrue(port.searches.isEmpty())
+        }
+    }
+
+    @Test fun editionButtonsOpenIndependentTrackListsWithBonusTracks() {
+        val port = FakePort()
+        val visited = mutableListOf<String>()
+        fun edition(id: String, title: String) = JsonObject(card("release", id, title, id, null, null) +
+            ("release_group_id" to JsonPrimitive(ARTIST)))
+        port.discovery = { _, _, offset -> page(listOf(edition(RELEASE, "Album"), edition(CONTEXT_ONE, "Deluxe")), offset) }
+        port.releaseTracks = { id, offset ->
+            visited += id
+            val songs = listOf(card("release_track", TRACK_ONE, "Song", id, RECORDING, 1))
+            page(if (id == RELEASE) songs else songs + card("release_track", TRACK_TWO, "Bonus", id, CONTEXT_TWO, 2), offset)
+        }
+        mount(port, FakeWork(), LibrarySearchKind.Album)
+        click("catalogue-browse-musicbrainz:release:$RELEASE")
+        waitTag("catalogue-card-musicbrainz:release_track:$TRACK_ONE")
+        compose.onNodeWithText("Bonus").assertDoesNotExist()
+        click("catalogue-back")
+        click("album-editions-musicbrainz:release:$RELEASE")
+        click("catalogue-browse-musicbrainz:release:$CONTEXT_ONE")
+        waitTag("catalogue-card-musicbrainz:release_track:$TRACK_TWO")
+        compose.onNodeWithText("Bonus").performScrollTo().assertIsDisplayed()
+        assertEquals(listOf(RELEASE, CONTEXT_ONE), visited)
+        assertTrue(port.searches.isEmpty())
+    }
+
+    @Test fun compactEditionsKeepLibraryAndCatalogueRoutesAtLargeFont() {
+        fun edition(id: String, note: String) = JsonObject(card("release", id, "Album", id, null, null) +
+            mapOf("release_group_id" to JsonPrimitive(ARTIST), "disambiguation" to JsonPrimitive(note)))
+        val cards = page(listOf(edition(RELEASE, "Studio"), edition(CONTEXT_ONE, "Deluxe"))).items
+        val local = CoreCollectionUiItem("owned", "Album", "Performer", releaseMbid = RELEASE)
+        val album = mergeSearchAlbums(listOf(local, local.copy(id = "copy")), cards).single()
+        val visits = mutableListOf<String>()
+        val scale = mutableStateOf(1f)
+        compose.setContent {
+            val language = if (scale.value == 1f) AppLanguage.Russian else AppLanguage.English
+            val localized = localizedAppContext(context, language)
+            CompositionLocalProvider(LocalContext provides localized, LocalResources provides localized.resources,
+                LocalConfiguration provides localized.resources.configuration,
+                LocalDensity provides Density(LocalDensity.current.density, scale.value)) {
+                AutPlayTheme {
+                    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                        SearchAlbumCard(album, { visits += it }, fixture = true) { visits += it.entityId }
+                    }
+                }
+            }
+        }
+        val toggle = "album-editions-library:owned"
+        val alternative = "catalogue-browse-musicbrainz:release:$RELEASE"
+        val deluxe = "catalogue-browse-musicbrainz:release:$CONTEXT_ONE"
+        val menu = "edition-actions-library:owned"
+        compose.onNodeWithTag(deluxe).assertDoesNotExist()
+        click(toggle)
+        val row = compose.onNodeWithTag("edition-library-owned").assert(hasText("Studio"))
+            .assert(hasText("2001 · Медиатека")).assertHeightIsAtLeast(48.dp)
+        val bounds = row.getUnclippedBoundsInRoot()
+        assertTrue(bounds.bottom - bounds.top <= 64.dp)
+        assertTrue(bounds.right <= compose.onNodeWithTag(menu).assertWidthIsAtLeast(48.dp).getUnclippedBoundsInRoot().left)
+        row.performClick()
+        compose.onNodeWithTag(alternative).assertDoesNotExist()
+        click(menu)
+        compose.onNodeWithTag(alternative).performClick()
+        click(menu)
+        compose.onNodeWithTag("edition-library-copy").performClick()
+        compose.runOnIdle { scale.value = 2f }
+        compose.onNodeWithTag(deluxe).performScrollTo().assertHasClickAction().assertHeightIsAtLeast(48.dp)
+            .assert(hasText("Deluxe")).assert(hasText("2001 · Catalogue")).performClick()
+        click(toggle)
+        compose.onNodeWithTag(deluxe).assertDoesNotExist()
+        assertEquals(listOf("owned", RELEASE, "copy", CONTEXT_ONE), visits)
+    }
+
+    @Test fun mergedOfflineTrackKeepsPlaybackAndBothProviderActions() = checkMergedOfflineTrack(auto = false)
+
+    @Test fun vaultAutoKeepsOneBestHitWithLocalPlaybackAndBothProviderActions() = checkMergedOfflineTrack(auto = true)
+
+    private fun checkMergedOfflineTrack(auto: Boolean) {
+        val port = SearchPagesPort()
+        val work = FakeWork()
+        val session = InternetMusicUiSession(BINDING, port, work)
+        val played = mutableListOf<String>()
+        val state = mutableStateOf(SearchScreenUiState("Song", listOf(CoreTrackUiItem("local", "Song", "Artist", durationMs = 180000)),
+            true, vaultAvailable = true, kind = if (auto) LibrarySearchKind.All else LibrarySearchKind.Track,
+            offlineTrackIds = setOf("local")))
+        compose.setContent {
+            AutPlayTheme {
+                CompositionLocalProvider(LocalInternetMusicSession provides session) {
+                    SearchProductScreen(state.value, PaddingValues(0.dp), {}, {}, { played += it },
+                        showQueryField = false, automaticInternet = true, vaultAuto = auto)
+                }
+            }
+        }
+        waitTag("source-actions-$AGENT")
+        compose.runOnIdle {
+            val vault = VaultSearchUiItem("entry", "Song", "Artist", "VAULT", "VAULT", true, "local", 180000)
+            state.value = state.value.copy(vaultResults = listOf(vault, vault.copy(id = "more")), vaultSearched = true)
+        }
+        val source = InternetMusicCandidate(AGENT, "Song", "Artist", "Hitmo", 180000)
+        val finalSource = source.copy(id = AGENT_TWO, provider = "Other")
+        if (auto) {
+            port.finishWith(finalSource, source)
+            waitTag("source-actions-$AGENT_TWO")
+            val label = context.getString(R.string.vault_auto_track)
+            compose.waitUntil(5_000) { compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText(label).assertIsDisplayed()
+        } else {
+            port.finishWith(source, finalSource)
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("internet-search-pending").fetchSemanticsNodes().isEmpty() }
+        }
+        compose.onAllNodesWithText("Song", useUnmergedTree = true).assertCountEquals(1)
+        compose.onNodeWithText("Song").performClick()
+        val primary = if (auto) AGENT_TWO else AGENT
+        val alternate = if (auto) AGENT else AGENT_TWO
+        click("source-actions-$primary")
+        compose.onNodeWithText(context.getString(R.string.playlist_add_selected)).assertExists()
+        compose.onNodeWithTag("source-switch-$alternate").performClick()
+        click("source-download-$alternate")
+        compose.onNodeWithTag("download-target-vault").performClick()
+        assertEquals(listOf("local"), played)
+        assertEquals(listOf(WorkRequest(BINDING.serverProfileId.value, CONTEXT_TWO, alternate, false)), work.requests.toList())
+        assertEquals(listOf("Song"), port.starts.toList())
     }
 
     @Test fun duplicateSourceIdsHaveDistinctLazyRows() {

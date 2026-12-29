@@ -242,6 +242,53 @@ def test_first_wave_from_import_and_explicit_artist(database_url: str) -> None:
         engine.dispose()
 
 
+def test_wheel_profile_splits_votes_per_artist_recording_and_distinct_genre(
+    database_url: str,
+) -> None:
+    engine, sessions, listener, solo, _ = setup(database_url)
+    welcome = ArtistOnboarding(sessions)
+    try:
+        with sessions.begin() as session:
+            duet, _ = _track(session, listener, title="Duet", artist="Second")
+        for ref in (solo, duet):
+            publish_audio(sessions, listener, ref)
+        first = UUID(welcome.browse(listener.user_id, None, "Artist", [])[0]["id"])
+        second = UUID(welcome.browse(listener.user_id, None, "Second", [])[0]["id"])
+        with sessions.begin() as session:
+            session.execute(
+                text("""
+                INSERT INTO catalog.artist_credit_name
+                    (artist_credit_id,position,artist_id,credited_name,join_phrase,role)
+                SELECT artist_credit_id,1,:first,'Artist','','FEATURED'
+                FROM catalog.artist_credit_name WHERE artist_id=:second
+                """),
+                {"first": first, "second": second},
+            )
+            session.execute(
+                text("""
+                INSERT INTO library.track_metadata
+                    (user_track_ref_id,revision,generation,state,document,candidates)
+                VALUES (:ref,1,1,'READY',jsonb_build_object('fields',
+                    jsonb_build_object('genres',CAST(:genres AS jsonb))),'[]'::jsonb)
+                ON CONFLICT(user_track_ref_id) DO UPDATE SET document=EXCLUDED.document
+                """),
+                [
+                    {"ref": solo, "genres": '["Folk"," folk ","Soul",""]'},
+                    {"ref": duet, "genres": '["Jazz"]'},
+                ],
+            )
+        # These private recordings have no published variants. Only the owner can use their tags.
+        welcome.finish(listener.user_id, [first, second])
+        assert welcome.wheel_profile(listener.user_id) == {
+            "genres": {"jazz": 1.5, "folk": 0.25, "soul": 0.25},
+            "artists": {},
+        }
+        welcome.finish(listener.user_id, [second], replace_existing=True)
+        assert welcome.wheel_profile(listener.user_id) == {"genres": {"jazz": 1.0}, "artists": {}}
+    finally:
+        engine.dispose()
+
+
 def test_artist_welcome_http_uses_authenticated_account(database_url: str) -> None:
     from secrets import token_hex
     from unittest.mock import Mock

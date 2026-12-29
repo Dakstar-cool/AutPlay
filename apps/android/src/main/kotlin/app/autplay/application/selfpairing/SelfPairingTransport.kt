@@ -3,6 +3,7 @@ package app.autplay.application.selfpairing
 import app.autplay.application.profilepairing.OriginNormalizer
 import app.autplay.application.profilepairing.requireCanonicalUuid
 import app.autplay.data.network.readCancellable
+import app.autplay.data.network.withAutPlayRedirectPolicy
 import app.autplay.data.security.RefreshingSessionCredentials
 import app.autplay.data.security.SessionAccess
 import app.autplay.domain.ServerProfileId
@@ -28,8 +29,7 @@ class OkHttpSelfPairingTransport(
     client: OkHttpClient = OkHttpClient.Builder().callTimeout(Duration.ofSeconds(20)).build(),
     private val allowDevelopmentHttp: Boolean = false,
 ) : SelfPairingTransport {
-    private val client = client.newBuilder().followRedirects(false).followSslRedirects(false)
-        .cookieJar(okhttp3.CookieJar.NO_COOKIES).build()
+    private val client = client.newBuilder().cookieJar(okhttp3.CookieJar.NO_COOKIES).build().withAutPlayRedirectPolicy()
 
     override suspend fun source(identity: SelfPairingIdentity, profile: ServerProfileId, kind: String, ceremonyId: String, request: ByteArray?): JsonObject {
         require(kind in setOf("start", "status", "decision"))

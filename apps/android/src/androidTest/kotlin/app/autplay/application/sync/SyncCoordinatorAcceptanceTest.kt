@@ -33,6 +33,7 @@ import app.autplay.application.search.LocalTrackSearchRepository
 import app.autplay.application.search.SafeFtsQueryBuilder
 import app.autplay.application.recommendation.selectSongRefs
 import app.autplay.application.recommendation.ActivityListening
+import app.autplay.application.recommendation.PlaylistAnalysis
 import app.autplay.application.recommendation.PlaylistWaveWeights
 import app.autplay.application.recommendation.rankActivityTracks
 import app.autplay.application.portableaccount.PortableAccountDataRepository
@@ -57,6 +58,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -753,10 +755,10 @@ class SyncCoordinatorAcceptanceTest {
         val snapshot = BootstrapPage("14141414-1414-4414-8414-141414141414", null, "library", false, listOf(
             RemoteEvent(ref, 0, "USER_TRACK_REF_CREATED", 1, """{"title":"From account"}""", "USER_TRACK_REF", ref, 1),
             RemoteEvent(ref, 0, "USER_TRACK_PREFERENCE_SET", 1,
-                """{"server_user_track_ref_id":"$ref","preference":"LIKED","updated_at_ms":9000}""", "USER_TRACK_PREFERENCE", ref, 1),
+                """{"server_user_track_ref_id":"$ref","preference":"LIKED","rating":5,"updated_at_ms":9000}""", "USER_TRACK_PREFERENCE", ref, 1),
         ), personalLibraryVersion = 2)
         val portable = RemoteEvent("15151515-1515-4515-8515-151515151515", 1, "PORTABLE_TRACK_PREFERENCE_PROJECTED", 1,
-            """{"server_user_track_ref_id":"$other","title":"Portable favorite","preference":"LIKED","liked_at_ms":3200}""",
+            """{"server_user_track_ref_id":"$other","title":"Portable favorite","preference":"LIKED","rating":4,"liked_at_ms":3200}""",
             "USER_TRACK_PREFERENCE", other, 1)
         val remote = FakeTransport(pull = PullPage("current", false, listOf(portable), 2), bootstrapPages = listOf(snapshot))
         assertTrue(SyncCoordinator(db, remote).run(binding))
@@ -786,6 +788,7 @@ class SyncCoordinatorAcceptanceTest {
             val edited = requireNotNull(db.libraryDao().preference(original.localUserTrackRefId))
             assertTrue(edited.excludedFromTaste)
             assertEquals(4100L, edited.likedAtMs)
+            assertEquals(5, edited.rating)
 
             val removeLike = RemoteEvent("16161616-1616-4616-8616-161616161616", 4, "USER_TRACK_PREFERENCE_SET", 1,
                 """{"server_user_track_ref_id":"$ref","preference":"NEUTRAL"}""", "USER_TRACK_PREFERENCE", ref, 4)
@@ -798,7 +801,22 @@ class SyncCoordinatorAcceptanceTest {
                 currentlyLiked
             }
             assertEquals(listOf("Portable favorite"), afterSync)
-            assertNull(requireNotNull(db.libraryDao().preference(original.localUserTrackRefId)).likedAtMs)
+            val unliked = requireNotNull(db.libraryDao().preference(original.localUserTrackRefId))
+            assertNull(unliked.likedAtMs)
+            assertEquals(5, unliked.rating)
+
+            val portableRef = favorites.single { it.serverUserTrackRefId == other }.localUserTrackRefId
+            assertEquals(4, db.libraryDao().preference(portableRef)?.rating)
+            val clearRating = portable.copy(
+                eventId = "19191919-1919-4919-8919-191919191919", sequence = 5, serverRowVersion = 2,
+                payloadJson = """{"server_user_track_ref_id":"$other","preference":"LIKED","rating":null}""",
+            )
+            val replay = PullPage("after-clear", false, listOf(portable, clearRating), 2)
+            assertTrue(SyncCoordinator(db, FakeTransport(pull = replay)).run(binding))
+            val cleared = requireNotNull(db.libraryDao().preference(portableRef))
+            assertNull(cleared.rating)
+            assertEquals(3200L, cleared.likedAtMs)
+            assertEquals(5, db.libraryDao().preference(original.localUserTrackRefId)?.rating)
         } finally {
             collector.cancelAndJoin()
         }
@@ -1154,6 +1172,31 @@ class SyncCoordinatorAcceptanceTest {
         }
     }
 
+    @Test fun syncedDurationFillsMissingValuesAndPreservesKnownMeasurements() = runBlocking {
+        seed(profile, "before")
+        val serverId = UUID.randomUUID().toString()
+        var sequence = 0L
+        suspend fun apply(payload: String): UserTrackRefEntity {
+            sequence++
+            val event = RemoteEvent(UUID.randomUUID().toString(), sequence, "USER_TRACK_REF_PATCHED", 1,
+                payload, "USER_TRACK_REF", serverId, sequence)
+            val page = PullPage("cursor-$sequence", false, listOf(event))
+            assertTrue(SyncCoordinator(db, FakeTransport(pull = page)).run(binding))
+            return requireNotNull(db.libraryDao().trackRefByServerId(profile.value, serverId))
+        }
+
+        assertNull(apply("""{"title":"Track"}""").rawDurationMs)
+        for (invalid in listOf("null", "0", "-1", "3.5", "\"120000\"", "604800001")) {
+            assertNull(apply("""{"duration_ms":$invalid}""").rawDurationMs)
+        }
+        assertEquals(180_000L, apply("""{"duration_ms":180000}""").rawDurationMs)
+        assertEquals(180_000L, apply("""{"album":"Album"}""").rawDurationMs)
+        val track = apply("""{"duration_ms":null}""")
+        assertEquals(180_000L, track.rawDurationMs)
+        db.libraryDao().upsertTrackRef(track.copy(rawDurationMs = 181_000L))
+        assertEquals(181_000L, apply("""{"duration_ms":180000}""").rawDurationMs)
+    }
+
     @Test fun syncedMetadataMaintainsSearchAndDistinguishesNullFromMissing() = runBlocking {
         seed(profile, "before")
         val serverId = "aaaaaaaa-0000-4000-8000-000000000001"
@@ -1199,10 +1242,11 @@ class SyncCoordinatorAcceptanceTest {
         assertEquals(true, SyncCoordinator(db, FakeTransport(pull = PullPage("old", false, listOf(original)))).run(binding))
         db.syncDao().upsertCursor(db.syncDao().cursor(profile.value)!!.copy(bootstrapState = "RESET_REQUIRED"))
         val snapshotEvent = original.copy(eventId = UUID.randomUUID().toString(), sequence = 0,
-            payloadJson = """{"title":"Title","artist":"null","album":null}""")
+            payloadJson = """{"title":"Title","artist":"null","album":null,"duration_ms":216000}""")
         val page = BootstrapPage(UUID.randomUUID().toString(), null, "repaired", false, listOf(snapshotEvent))
         assertEquals(true, SyncCoordinator(db, FakeTransport(bootstrapPages = listOf(page))).run(binding))
         val repaired = db.libraryDao().trackRefByServerId(profile.value, serverId)!!
+        assertEquals(216_000L, repaired.rawDurationMs)
         assertEquals(null, repaired.rawAlbum)
         assertEquals("null", repaired.rawArtist)
         assertEquals(1L, repaired.serverRowVersion)
@@ -1301,6 +1345,75 @@ class SyncCoordinatorAcceptanceTest {
         assertEquals(1.0, adjacent["workout"])
         assertEquals(.55, adjacent.getValue("running"), .0001)
         assertTrue(pull("empty", listOf(remove(9, gymEntry))).isEmpty())
+    }
+
+    @Test fun nightlyAnalysisFollowsRenameAndDeletionOnTwoSyncedInstallations(): Unit = runBlocking {
+        org.junit.Assume.assumeTrue(PlaylistAnalysis.enabled)
+        val secondDb = Room.inMemoryDatabaseBuilder<AutPlayDatabase>(context).setDriver(BundledSQLiteDriver()).build()
+        try {
+            seed(profile, "initial")
+            val second = binding.copy(serverProfileId = otherProfile,
+                deviceId = DeviceId(UUID.randomUUID().toString()), journalEpoch = LocalId.random())
+            seedSecondDevice(secondDb, second, 1)
+            val cursor = requireNotNull(secondDb.syncDao().cursor(otherProfile.value))
+            secondDb.syncDao().upsertCursor(cursor.copy(opaqueCursor = "initial", bootstrapState = "READY"))
+            fun id() = UUID.randomUUID().toString()
+            val track = id()
+            val playlist = id()
+            val entry = id()
+            val title = "Качалочка 💪"
+            val signature = PlaylistAnalysis.digest("$title\n$track")
+            val reply = Json.parseToJsonElement("""{"$playlist":{"owner_user_id":"${binding.userId.value}",
+                "playlist_id":"$playlist","signature":"$signature","topics":{"workout":0.74},
+                "expires_ms":${System.currentTimeMillis() + 120000}}}""").jsonObject
+            suspend fun pull(target: AutPlayDatabase, device: ClientEventBinding, events: List<RemoteEvent>) {
+                val transport = FakeTransport(pull = PullPage(id(), false, events))
+                assertTrue(SyncCoordinator(target, transport).run(device))
+            }
+            val devices = listOf(db to binding, secondDb to second)
+            for ((target, device) in devices) {
+                val initial = if (device == binding) "Imported" else title
+                // The second device only knows the current title from a snapshot.
+                pull(target, device, buildList {
+                    add(RemoteEvent(id(), 1, "USER_TRACK_REF_CREATED", 1,
+                        """{"title":"Test song"}""", "USER_TRACK_REF", track, 1))
+                    add(RemoteEvent(id(), 2, "PLAYLIST_CREATED", 1,
+                        """{"name":"$initial"}""", "PLAYLIST", playlist, 1))
+                    add(RemoteEvent(id(), 3, "PLAYLIST_ENTRY_UPSERTED", 1,
+                        """{"server_playlist_id":"$playlist","server_user_track_ref_id":"$track","position_key":"00000000:$entry"}""",
+                        "PLAYLIST_ENTRY", entry, 1))
+                    if (device == binding) add(RemoteEvent(id(), 4, "PLAYLIST_METADATA_PATCHED", 1,
+                        """{"name":"$title"}""", "PLAYLIST", playlist, 2))
+                })
+                val owner = device.serverProfileId.value
+                val titles = PlaylistAnalysis.titles(target, owner).first()
+                PlaylistAnalysis.refresh(target, device, titles) { _, readOnly ->
+                    assertEquals(device == second, readOnly)
+                    reply
+                }
+                val weights = PlaylistWaveWeights.load(target, owner, binding = device)
+                assertEquals(.74, weights.forTheme("workout").values.single(), .0001)
+            }
+            for ((target, device) in devices) {
+                val owner = device.serverProfileId.value
+                val titles = PlaylistAnalysis.titles(target, owner).first()
+                PlaylistAnalysis.refresh(target, device, titles) { _, _ ->
+                    pull(target, device, listOf(RemoteEvent(id(), if (device == binding) 5L else 4L,
+                        "PLAYLIST_METADATA_PATCHED", 1, """{"name":"Джаз"}""", "PLAYLIST", playlist, 3)))
+                    reply
+                }
+                assertNull(target.playlistDao().playlistByServerId(owner, playlist)?.waveAnalysisJson)
+                val renamed = PlaylistWaveWeights.load(target, owner, binding = device)
+                assertTrue(renamed.forTheme("workout").isEmpty())
+                assertEquals(1.0, renamed.forTheme("jazz").values.single(), .0001)
+                pull(target, device, listOf(RemoteEvent(id(), if (device == binding) 6L else 5L,
+                    "AGGREGATE_DELETED", 1, "{}", "PLAYLIST", playlist, 4, "DELETE", id(), Long.MAX_VALUE)))
+                assertTrue(PlaylistAnalysis.titles(target, owner).first().isEmpty())
+                assertTrue(PlaylistWaveWeights.load(target, owner, binding = device).byTrack.isEmpty())
+            }
+        } finally {
+            secondDb.close()
+        }
     }
 
     @Test fun playlistDescriptionCanBeClearedWithoutClearingMissingFields() = runBlocking {

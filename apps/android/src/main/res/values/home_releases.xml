@@ -6,5 +6,4 @@
     <string name="artist_unsubscribe">Unsubscribe</string>
     <string name="artist_subscription_retry">Check subscription</string>
     <string name="subscription_release">Following</string>
-    <string name="subscription_release_info">Following · This catalogue provides metadata only</string>
 </resources>

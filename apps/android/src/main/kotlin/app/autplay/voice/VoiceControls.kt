@@ -36,6 +36,7 @@ import app.autplay.application.playback.ActiveQueueContext
 import app.autplay.application.recommendation.PersonalWaveQueue
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.voice.*
+import app.autplay.data.security.BindingAuthorityWriteGate
 import app.autplay.data.settings.PlayerControls
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.playback.*
@@ -45,31 +46,50 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
-private data class Choice(val title: String, val options: List<String>, val reply: CompletableDeferred<Int>)
+internal data class VoiceChoice(val title: String, val options: List<String>, val reply: CompletableDeferred<Int>)
 
-private class Session(
+internal class VoiceSession(
     var target: VoiceTarget,
     var settings: PlayerControls,
     preparing: String,
     val series: VoiceSeries? = if (settings.seriesEnabled) VoiceSeries() else null,
     val previous: String? = null,
+    needsPermission: Boolean = false,
 ) {
     val id = UUID.randomUUID().toString()
     var job: Job? = null
     var stage by mutableStateOf(preparing)
     var transcript by mutableStateOf<String?>(null)
-    var choice by mutableStateOf<Choice?>(null)
+    var choice by mutableStateOf<VoiceChoice?>(null)
+    var awaitingPermission by mutableStateOf(needsPermission)
+        private set
     var capturing by mutableStateOf(false)
     @Volatile var finishRequested = false
     var done by mutableStateOf(false)
     @Volatile var cancelled = false
     @Volatile var route = 0
 
-    fun remaining() = series?.remaining(SystemClock.elapsedRealtime()) ?: 30000L
+    fun remaining() = series?.remaining(SystemClock.elapsedRealtime()) ?: VOICE_SERIES_MS
+
+    fun takePermissionResult(current: VoiceSession?): Boolean {
+        if (this !== current || !awaitingPermission || cancelled) return false
+        awaitingPermission = false
+        return true
+    }
+
+    fun activeInPlayer(
+        allowed: Boolean,
+        resumed: Boolean,
+        owner: ClientEventBinding?,
+        controls: PlayerControls?,
+        now: Long,
+    ): Boolean = !cancelled && !done && !awaitingPermission && job?.isActive != false &&
+        allowed && resumed && owner == target.owner && controls?.voiceEnabled == true &&
+        (series == null || controls.seriesEnabled && series.remaining(now) > 0L)
 
     suspend fun ask(title: String, options: List<String>): Int? {
         val reply = CompletableDeferred<Int>()
-        choice = Choice(title, options, reply)
+        choice = VoiceChoice(title, options, reply)
         return try {
             withTimeoutOrNull(remaining()) { reply.await() }?.takeIf { remaining() > 0L }
         } finally { choice = null }
@@ -77,6 +97,9 @@ private class Session(
 
     fun cancel() {
         cancelled = true
+        awaitingPermission = false
+        capturing = false
+        series?.close()
         job?.cancel()
         choice = null
         transcript = null
@@ -107,14 +130,14 @@ internal fun VoiceControls(
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val audio = remember(context) { context.getSystemService(AudioManager::class.java) }
+    val access = remember(context) { VoiceDeviceAccess(context) }
     val currentAllowed by rememberUpdatedState(allowed)
     val currentOwner by rememberUpdatedState(binding)
     val currentQueue by rememberUpdatedState(queue)
     val currentFeed by rememberUpdatedState(feed)
     val currentHiddenEntries by rememberUpdatedState(hiddenEntries)
     val currentSettings by rememberUpdatedState(controls)
-    var session by remember { mutableStateOf<Session?>(null) }
-    var awaitingPermission by remember { mutableStateOf<Session?>(null) }
+    var session by remember { mutableStateOf<VoiceSession?>(null) }
     var settingsOpen by remember { mutableStateOf(false) }
     var messageRes by remember { mutableStateOf<Int?>(null) }
     var release by remember { mutableStateOf<Job?>(null) }
@@ -133,15 +156,19 @@ internal fun VoiceControls(
         release?.cancel()
         releaseScope.launch { OfflineSpeech.release() }
     }
-    fun active(s: Session) = !s.cancelled && session === s && currentAllowed &&
-        currentOwner == s.target.owner && currentSettings?.voiceEnabled == true &&
-        (s.series == null || currentSettings?.seriesEnabled == true && s.remaining() > 0L) &&
-        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && audio.mode == AudioManager.MODE_NORMAL &&
-        context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    fun active(s: VoiceSession) = session === s && s.activeInPlayer(
+        currentAllowed, lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
+        currentOwner, currentSettings, SystemClock.elapsedRealtime(),
+    ) && access.allowed()
+
+    suspend fun authorize(s: VoiceSession, requireTarget: Boolean) {
+        store.checkedVoiceControls(s.target.owner, s.series != null)
+        check(active(s) && (!requireTarget || s.target.matches(PlaybackRuntimeState.state.value)))
+    }
 
     DisposableEffect(lifecycle, binding, allowed, controls?.voiceEnabled, controls?.seriesEnabled) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE && awaitingPermission == null) close()
+            if (event == Lifecycle.Event.ON_PAUSE && session?.awaitingPermission != true) close()
             if (event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_DESTROY) {
                 settingsOpen = false
                 unload()
@@ -178,8 +205,8 @@ internal fun VoiceControls(
         }
     }
 
-    fun runSession(s: Session): Unit {
-        if (session !== s || s.job != null) return
+    fun runSession(s: VoiceSession): Unit {
+        if (session !== s || s.cancelled || s.awaitingPermission || s.job != null) return
         release?.cancel()
         s.job = scope.launch {
             lifecycle.withResumed { }
@@ -190,20 +217,19 @@ internal fun VoiceControls(
                     delay(100)
                     if (s.remaining() == 0L && session === s) {
                         s.cancel()
-                        s.capturing = false
                         s.stage = currentResources.getString(R.string.voice_expired)
                         s.done = true
                         idle()
                         return@monitorLoop
                     }
+                    if (session !== s) return@monitorLoop
                     if (!active(s)) { close(); return@monitorLoop }
                 }
             }
             try {
-                val permitted = store.playerControls.first()
-                check(active(s) && permitted.voiceEnabled && (series == null || permitted.seriesEnabled))
+                authorize(s, requireTarget = series == null)
                 if (series != null) {
-                    val woke = OfflineSpeech.awaitWake(context, series) {
+                    val woke = OfflineSpeech.awaitWake(context, series, authorize = { authorize(s, requireTarget = false) }) {
                         check(active(s))
                         s.stage = currentResources.getString(R.string.voice_waiting)
                     }
@@ -213,13 +239,15 @@ internal fun VoiceControls(
                     }
                     check(active(s))
                     s.stage = currentResources.getString(R.string.voice_start)
-                    s.settings = store.playerControls.first()
-                    check(s.settings.voiceEnabled && s.settings.seriesEnabled)
+                    s.settings = store.checkedVoiceControls(s.target.owner, series = true)
+                    check(active(s))
                     val state = PlaybackRuntimeState.state.value
-                    s.target = VoiceTarget(currentOwner, currentQueue, state.localUserTrackRefId,
+                    s.target = VoiceTarget(s.target.owner, currentQueue, state.localUserTrackRefId,
                         PlaybackRuntimeState.selection.get())
                 }
-                val text = OfflineSpeech.recognize(context, series, beforeCapture = {
+                val text = OfflineSpeech.recognize(context, series, authorize = {
+                    authorize(s, requireTarget = true)
+                }, beforeCapture = {
                     check(active(s) && s.target.matches(PlaybackRuntimeState.state.value))
                     PlayerGain.begin(s.id)
                     check(active(s) && series?.open(SystemClock.elapsedRealtime()) != false)
@@ -236,6 +264,7 @@ internal fun VoiceControls(
                     s.stage = currentResources.getString(R.string.voice_expired)
                     return@launch
                 }
+                authorize(s, requireTarget = true)
                 s.transcript = text
                 val command = text?.let(VoiceParser::parse)
                 if (command !is VoiceIntent.Volume) PlayerGain.end(s.id)
@@ -262,10 +291,13 @@ internal fun VoiceControls(
                             }
                         }
                         if (target != before.volume) {
-                            check(active(s) && s.target.matches(PlaybackRuntimeState.state.value))
-                            store.editPlayerControls {
-                                check(it == before && !s.cancelled && s.remaining() > 0L && (!maximum || route == s.route))
-                                it.copy(volume = target)
+                            BindingAuthorityWriteGate.serialized {
+                                authorize(s, requireTarget = true)
+                                store.editPlayerControls {
+                                    check(it == before && active(s) && s.target.matches(PlaybackRuntimeState.state.value) &&
+                                        (!maximum || route == s.route))
+                                    it.copy(volume = target)
+                                }
                             }
                             if (!maximum) check(PlayerGain.awaitVolume(s.id, target))
                         }
@@ -292,7 +324,7 @@ internal fun VoiceControls(
                 if (continueSeries && series != null && active(s) && series.open(SystemClock.elapsedRealtime())) {
                     // New ID, confirmation, target and capture for every turn. No transcript is carried over.
                     s.transcript = null
-                    val next = Session(s.target, s.settings, currentResources.getString(R.string.voice_start), series, s.stage)
+                    val next = VoiceSession(s.target, s.settings, currentResources.getString(R.string.voice_start), series, s.stage)
                     session = next
                     runSession(next)
                 } else {
@@ -303,17 +335,8 @@ internal fun VoiceControls(
             }
         }
     }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        val s = awaitingPermission
-        awaitingPermission = null
-        if (s != null && s === session) {
-            if (granted) runSession(s) else {
-                close()
-                messageRes = R.string.voice_denied
-            }
-        }
-    }
     IconButton(onClick = {
+        if (session != null || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@IconButton
         val initial = controls ?: return@IconButton
         if (!initial.voiceEnabled) { settingsOpen = true; return@IconButton }
         val state = PlaybackRuntimeState.state.value
@@ -322,13 +345,11 @@ internal fun VoiceControls(
             messageRes = R.string.voice_room
             return@IconButton
         }
-        val s = Session(target, initial, currentResources.getString(R.string.voice_start))
+        val s = VoiceSession(target, initial, currentResources.getString(R.string.voice_start),
+            needsPermission = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
         session = s
-        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            awaitingPermission = s
-            permission.launch(Manifest.permission.RECORD_AUDIO)
-        } else runSession(s)
-    }, enabled = controls != null && session == null && awaitingPermission == null,
+        if (!s.awaitingPermission) runSession(s)
+    }, enabled = controls != null && session == null,
         modifier = Modifier.size(48.dp).testTag("voice-microphone")) {
         Icon(painterResource(R.drawable.ic_voice_mic), stringResource(R.string.voice_mic))
     }
@@ -338,6 +359,30 @@ internal fun VoiceControls(
             confirmButton = { TextButton(onClick = { settingsOpen = false }) { Text(stringResource(R.string.voice_done)) } })
     }
     session?.let { s ->
+        // Each OS callback belongs to one tap. Leaving the player discards its launcher too.
+        if (s.awaitingPermission) key(s.id) {
+            val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                if (s.takePermissionResult(session)) {
+                    if (granted) runSession(s) else {
+                        close()
+                        messageRes = R.string.voice_denied
+                    }
+                }
+            }
+            LaunchedEffect(s) {
+                if (session !== s || s.cancelled) return@LaunchedEffect
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    close()
+                    return@LaunchedEffect
+                }
+                try {
+                    permission.launch(Manifest.permission.RECORD_AUDIO)
+                } catch (_: RuntimeException) {
+                    close()
+                    messageRes = R.string.voice_failed
+                }
+            }
+        }
         AutPlayDialog(secure = true, onDismissRequest = { close() }, title = { Text(stringResource(R.string.voice_mic)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {

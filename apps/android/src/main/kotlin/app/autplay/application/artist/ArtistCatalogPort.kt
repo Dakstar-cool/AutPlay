@@ -350,11 +350,15 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
         return (byCredit + orderedPerformers(raw, tagged.map { it.artist })).distinctBy { it.key }
     }
 
+    internal fun searchArtists(profile: ServerProfileId, personal: Boolean = false): Flow<List<ArtistSummary>> =
+        artistGroups(profile, personal).map { groups -> groups.map { it.artist } }
+
+    internal fun matchingArtists(query: String, artists: List<ArtistSummary>): List<ArtistSummary> =
+        artists.filter { artistNameMatches(it.name, query) }
+            .sortedByDescending { it.name.equals(query.trim(), ignoreCase = true) }.take(MAX_PAGE)
+
     fun search(profile: ServerProfileId, query: String, personal: Boolean = false): Flow<List<ArtistSummary>> =
-        artistGroups(profile, personal).map { groups ->
-            groups.map { it.artist }.filter { artistNameMatches(it.name, query) }
-                .sortedByDescending { it.name.equals(query.trim(), ignoreCase = true) }.take(MAX_PAGE)
-        }.flowOn(Dispatchers.Default)
+        searchArtists(profile, personal).map { matchingArtists(query, it) }.flowOn(Dispatchers.Default)
 
     internal suspend fun personalMatches(
         profile: ServerProfileId,

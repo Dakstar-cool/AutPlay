@@ -3,15 +3,12 @@ package app.autplay.ui
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -24,7 +21,6 @@ import app.autplay.ui.core.LibrarySort
 @Composable
 internal fun LibraryBrowseControls(
     state: LibraryScreenUiState,
-    onSectionChange: (LibrarySection) -> Unit,
     onFilterChange: (LibraryFilter) -> Unit,
     onSortChange: (LibrarySort) -> Unit,
     likedArtistsOnly: Boolean,
@@ -32,27 +28,6 @@ internal fun LibraryBrowseControls(
     grouping: LikedGrouping,
     onGroupChange: (LikedGrouping) -> Unit,
 ) {
-    if (state.section == LibrarySection.Overview) {
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
-            .padding(horizontal = AutPlayTokens.dimensions.screenPadding, vertical = 4.dp)
-            .testTag("library-sections"),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (section in listOf(LibrarySection.Tracks, LibrarySection.Artists)) {
-                AutPlayChip(librarySectionLabel(section), false, { onSectionChange(section) },
-                    Modifier.testTag("library-tab-$section"))
-            }
-            QuickLibraryAction(stringResource(R.string.library_favorites_shortcut), AutPlayIcon.Favorite,
-                Modifier.testTag("library-favorites")) {
-                onSectionChange(LibrarySection.Tracks)
-                onFilterChange(LibraryFilter.Loved)
-            }
-            QuickLibraryAction(stringResource(R.string.library_on_device), AutPlayIcon.Devices,
-                Modifier.testTag("library-device")) {
-                onSectionChange(LibrarySection.Tracks)
-                onFilterChange(LibraryFilter.OnDevice)
-            }
-        }
-    }
     if (state.section == LibrarySection.Tracks) {
         val removed = state.filter == LibraryFilter.Removed
         var expanded by remember { mutableStateOf(false) }
@@ -72,7 +47,7 @@ internal fun LibraryBrowseControls(
                     modifier = Modifier.testTag("library-removed"),
                     onClick = {
                         expanded = false
-                        onFilterChange(if (removed) LibraryFilter.All else LibraryFilter.Removed)
+                        onFilterChange(if (removed) LibraryFilter.OnDevice else LibraryFilter.Removed)
                     },
                 )
                 LibrarySort.entries.forEach { sort ->
@@ -130,16 +105,3 @@ private fun groupingLabel(grouping: LikedGrouping): String = stringResource(when
     LikedGrouping.Genre -> R.string.liked_group_genre
     LikedGrouping.Mood -> R.string.liked_group_mood
 })
-
-@Composable
-private fun QuickLibraryAction(
-    label: String, icon: AutPlayIcon, modifier: Modifier, onClick: () -> Unit,
-) {
-    Surface(onClick = onClick, modifier = modifier.size(48.dp).semantics { role = Role.Button },
-        shape = MaterialTheme.shapes.medium,
-        color = AutPlayTokens.colors.raisedSurface) {
-        Box(contentAlignment = Alignment.Center) {
-            AutPlayPlatformIcon(icon, label, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-}

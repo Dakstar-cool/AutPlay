@@ -27,9 +27,10 @@ internal object PlaylistThemes {
         }
     }
 
-    private val pulseNames = read("autplay-pulse-signs") { lines ->
+    // Load only the two name columns. A search result can open before the vector art is ready.
+    private val waveNames = read("autplay-pulse-signs") { lines ->
         val keys = (PulsePalette.moods + PulsePalette.activities + MueWheel.axes +
-            neighbors.keys.filter(HomeWheelTags::isGenreCard)).associateBy(MueWheel::sign)
+            neighbors.keys.filter(HomeWheelTags::isGenreCard) + MueWheel.branches.keys).associateBy(MueWheel::sign)
         lines.mapNotNull { line ->
             val fields = line.split('\t', limit = 4)
             val id = keys[fields.first()] ?: return@mapNotNull null
@@ -37,9 +38,12 @@ internal object PlaylistThemes {
         }.toMap()
     }
 
+    // A branch title is a search term, never a rule for interpreting personal playlist titles.
+    private val pulseNames = waveNames.filterKeys { it !in MueWheel.branches }
+
     fun label(id: String, russian: Boolean): String? = when (id) {
         "tag:dance" -> if (russian) "Танцевальная музыка" else "Dance music"
-        else -> pulseNames[id]?.get(if (russian) 0 else 1)
+        else -> waveNames[id]?.get(if (russian) 0 else 1)
     }
     fun supported(id: String) = id in pulseNames || HomeWheelTags.customLabel(id) != null ||
         WaveActivities.fromTag(id) == id
@@ -69,6 +73,8 @@ internal object PlaylistThemes {
         }
     }
     private val maxFixedWords = fixed.keys.maxOf { it.count { c -> c == ' ' } + 1 }
+
+    data class Matches(val weights: Map<String, Double>, val direct: Set<String>)
 
     class Index(
         private val related: Map<String, Map<String, Double>>,
@@ -112,13 +118,21 @@ internal object PlaylistThemes {
             return found
         }
 
-        fun weights(title: String, inferred: Map<String, Double> = emptyMap()): Map<String, Double> = buildMap {
+        fun weights(title: String, inferred: Map<String, Double> = emptyMap()) = matches(title, inferred).weights
+
+        fun matches(title: String, inferred: Map<String, Double> = emptyMap()): Matches {
+            if (normalize(title).split(' ').any(negations::contains)) return Matches(emptyMap(), emptySet())
+            val sources = inferred.toMutableMap()
+            for (id in direct(title)) sources[id] = 1.0
+            // Similar genres can order a queue but cannot supply time for an unrelated chip.
+            val tagged = sources.keys + sources.keys.mapNotNull(HomeWheelTags::family)
+            return Matches(expanded(sources), tagged)
+        }
+
+        private fun expanded(sources: Map<String, Double>): Map<String, Double> = buildMap {
             fun offer(id: String, weight: Double) {
                 if (weight > getOrDefault(id, 0.0)) put(id, weight)
             }
-            if (normalize(title).split(' ').any(negations::contains)) return@buildMap
-            val sources = inferred.toMutableMap()
-            for (id in direct(title)) sources[id] = 1.0
             for ((id, confidence) in sources) {
                 offer(id, confidence)
                 fun adjacent(peer: String, base: Double) {
@@ -147,6 +161,10 @@ internal object PlaylistThemes {
 
     fun searchNames(ids: Set<String>): Map<String, List<String>> = buildMap {
         for (id in ids) {
+            if (id in MueWheel.branches) {
+                waveNames[id]?.let { put(id, it) }
+                continue
+            }
             if (!supported(id)) continue
             put(id, (pulseNames[id].orEmpty() + listOfNotNull(HomeWheelTags.customLabel(id)) +
                 aliasesById[id].orEmpty()).distinct())

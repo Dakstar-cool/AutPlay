@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from uuid import UUID, uuid4
 
 from autplay.domain.acquisition_policy import MAX_REFERENCE_SECONDS
@@ -32,6 +32,7 @@ _PROVIDERS = frozenset(
     {"jamendo", "hitmo", "yt_dlp", "soundcloud", "bandcamp", "yandex", *DIRECT_HTTP_SOURCES}
 )
 _PROVIDER_COUNTS = ("requests", "downloaded", "misses", "failures", "deferred")
+_GAME_REQUEST = "network-game.request"
 CATALOGUE_CAPABILITIES = (
     "catalogue_version",
     "catalogue_execution_version",
@@ -69,6 +70,16 @@ class AcquisitionProviderView:
     name: str
     counts: dict[str, int]
     circuit_open: bool
+
+
+class GameModeStatus(TypedDict):
+    available: bool
+    pending: bool
+    base_kib_s: int
+    remaining_ms: int
+    operation_id: str
+    last_operation_id: str | None
+    result: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +211,97 @@ class AcquisitionControlService:
         self._owner(actor)
         return self._online_agent() is not None
 
+    def game_mode(self, actor: WebActor) -> GameModeStatus:
+        """Only report an acknowledged, fresh home profile. The agent owns its database."""
+        self._owner(actor)
+        status: GameModeStatus = {
+            "available": False,
+            "pending": False,
+            "base_kib_s": 0,
+            "remaining_ms": 0,
+            "operation_id": str(uuid4()),
+            "last_operation_id": None,
+            "result": None,
+        }
+        requests = self._root / "requests"
+        if requests.is_symlink() or requests.is_junction() or not requests.is_dir():
+            return status
+        # The agent leaves the slot occupied until the matching heartbeat is published.
+        pending = os.path.lexists(requests / _GAME_REQUEST)
+        heartbeat = self._online_agent()
+        if heartbeat is None:
+            return status
+        game = heartbeat.get("network_game")
+        seen = heartbeat["last_seen_unix"]
+        if not isinstance(seen, int | float) or not isinstance(game, dict):
+            return status
+        if set(game) != {"version", "operation_id", "result", "base_kib_s", "remaining_ms"}:
+            return status
+        base, remaining = game["base_kib_s"], game["remaining_ms"]
+        operation, result = game["operation_id"], game["result"]
+        if (
+            type(game["version"]) is not int
+            or game["version"] != 1
+            or type(base) is not int
+            or base not in (1024, 2048)
+            or type(remaining) is not int
+            or not 0 <= remaining <= 86_400_000
+            or (operation is None) != (result is None)
+            or result not in (None, "applied", "rejected")
+        ):
+            return status
+        if operation is not None:
+            try:
+                if not isinstance(operation, str) or str(UUID(operation)) != operation:
+                    return status
+            except ValueError:
+                return status
+        age = time.time() - seen
+        if not 0 <= age <= 30:
+            return status
+        return {
+            "available": True,
+            "pending": pending,
+            "base_kib_s": base,
+            "remaining_ms": max(0, remaining - int(age * 1000)),
+            "operation_id": status["operation_id"],
+            "last_operation_id": operation,
+            "result": result,
+        }
+
+    def request_game_mode(
+        self, actor: WebActor, operation_id: UUID, *, minutes: int
+    ) -> GameModeStatus:
+        """Queue one explicit start or stop. Never replace a request awaiting acknowledgement."""
+        self._owner(actor)
+        self._number(minutes, 0, 1440)
+        status = self.game_mode(actor)
+        if not status["available"]:
+            raise WebAdminError("game_mode_unavailable")
+        if (
+            status["pending"]
+            or status["last_operation_id"] == str(operation_id)
+            or (minutes > 0) == (status["remaining_ms"] > 0)
+        ):
+            raise WebAdminError("game_mode_conflict")
+        command = {
+            "version": 1,
+            "operation_id": str(operation_id),
+            "issued_at": int(time.time()),
+            "minutes": minutes,
+        }
+        try:
+            self._write_new(
+                self._root / "requests" / _GAME_REQUEST,
+                json.dumps(command, separators=(",", ":")).encode("ascii"),
+            )
+        except WebAdminError as error:
+            if isinstance(error.__cause__, FileExistsError):
+                raise WebAdminError("game_mode_conflict") from error
+            raise
+        status["pending"] = True
+        return status
+
     def _online_agent(self) -> dict[str, object] | None:
         return self.read_heartbeat(self._root)
 
@@ -219,7 +321,7 @@ class AcquisitionControlService:
                 and 0 <= time.time() - seen <= 30
             ):
                 return document
-        except OSError, ValueError, TypeError, OverflowError:
+        except OSError, ValueError, TypeError, OverflowError, RecursionError:
             pass
         return None
 

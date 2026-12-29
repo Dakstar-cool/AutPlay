@@ -28,6 +28,25 @@ before claiming a job. Missing hardware, configuration or reviewed bytes fails o
 process. `--check-readiness` intentionally checks accelerator and database infrastructure without
 loading a large model; use `--once` for one real durable worker tick.
 
+## Optional audio embeddings
+
+The P12 CLAP worker produces audio vectors for similarity experiments. QA167 uses its
+own feature extractors to publish tags for Waves and the wheel. It does not consume
+the P12 queue or require a running P12 container. Leave the `gpu` profile off when
+there is no embedding work. Stopping the worker preserves existing vectors.
+
+Build the GPU image from the same revision as the deployed server. The worker verifies
+configured local ledgers and checks the exact Alembic head required by its bundled
+`autplay-server` before acquiring any restore locks. A compatible database still has
+to pass both restore guards. On `database_migration_mismatch`, keep the worker stopped
+and replace the stale image. Never downgrade the database to start a model.
+
+For a reviewed embedding job, use the configured Compose project and overlays with
+`run --rm --no-deps ml-gpu autplay-ml-gpu --check-readiness` first. Only after a
+successful check use `run --rm --no-deps ml-gpu autplay-ml-gpu --once` for a single
+tick. The optional service has automatic restart disabled. Check old standalone
+containers separately, as their restart policies survive a Compose update.
+
 Use `scripts/test-p12-gpu.ps1` for a host-installed `uv` workflow or
 `scripts/test-p12-gpu.sh` on a Linux Docker/NVIDIA Container Toolkit host. The Docker gate builds
 the isolated image and runs list, deterministic selection and configuration checks with no network,
@@ -65,7 +84,7 @@ It reads synchronized playlist names and aggregate track tags for the owner. It 
 audio mount or training corpus. The mobile app registers owner-named lists with an
 authenticated digest of the title. Playlist identifiers and names stay out of worker logs.
 
-Use the GPU image built from this revision and PostgreSQL migration `0097_wave_answers`.
+Use the GPU image built from the deployed server revision and its exact migration head.
 On the GPU server, provision only `model.onnx` and `tokenizer.json` from the pinned
 [multilingual E5 small revision](https://huggingface.co/intfloat/multilingual-e5-small/tree/614241f622f53c4eeff9890bdc4f31cfecc418b3/onnx).
 The [worker](src/autplay_gpu/playlist_themes.py) checks file sizes and SHA-256 before loading.
@@ -80,21 +99,19 @@ Enable the `playlist` profile alongside `runtime` for the `playlist-gpu` service
 Infrastructure readiness verifies device, database and ledgers. Validate the mounted model
 on the server before activation, using synthetic data with no database access.
 
-```python
-from autplay_gpu.playlist_themes import score_titles
-from autplay_gpu.settings import load_gpu_settings
-from autplay.domain.playlist_themes import Evidence, classify
-
-root = load_gpu_settings().model_cache_root / "playlist-e5"
-titles = ["Качалочка 💪", "Погрустить под дождём", "Убиться", "Не для бега"]
-rows = score_titles(root, 0, titles)  # single visible RTX 3060
-assert "workout" in classify(Evidence(titles[0], 3, {}), rows[0])
-assert "sad" in classify(Evidence(titles[1], 3, {}), rows[1])
-assert not classify(Evidence(titles[2], 3, {}), rows[2])
-for mood in ("aggressive", "sad"):
-    assert classify(Evidence(titles[2], 3, {mood: 3}), rows[2]) == {mood: 0.8}
-assert not classify(Evidence(titles[3], 3, {"running": 3}), rows[3])
+```sh
+python -m autplay_gpu.playlist_check /path/to/playlist-e5 --device 0
 ```
+
+Use the index of the intended visible CUDA device. The [check](src/autplay_gpu/playlist_check.py)
+runs the worker's pinned tokenizer, ONNX session and classifier on five synthetic names.
+Eight cases cover positive matches, negations, an empty list and an ambiguous name with
+three different sets of votes. The JSON reports exact matches, topic precision and recall,
+the fraction of cases with an assignment, and the number of false assignments on negative
+cases. Exit 0 means all eight technical expectations matched, 1 means a mismatch and 2
+means the check could not run. These probes cannot establish quality on personal lists.
+Unit tests with fixed scores can be run separately with
+`python -m pytest -q tests/test_playlist_worker.py` from the GPU project.
 
 `AUTPLAY_PLAYLIST_NIGHT_HOUR_UTC` defaults to 0. The four-hour window allows retries
 after a restart. A transaction lock serializes batches of 64. Each list completes once
@@ -102,3 +119,12 @@ per window. Changes in the title, track set, usable votes, model or examples tri
 inference. CUDA failures roll the batch back and delay the next attempt by five minutes.
 The model session is released between batches. Android ignores a result after a title
 or membership change and expires it at midnight UTC three days after the window date.
+
+Only the naming device enrolls lists. A second QA device sends the same title digests
+with `read_only: true` to `/artist-onboarding/playlist-themes`. This never enrolls an
+import. Each returned entry includes `owner_user_id` and `playlist_id`. Both devices
+verify the current binding, title, track signature and expiry before caching or using it.
+The API rechecks effective votes and membership on read. Legacy title-only enrollments
+need a new confirmation from the naming device and a nightly pass. Older responses
+without owner information are ignored. Local title matching remains available for
+owner-named lists independently of this QA feature.

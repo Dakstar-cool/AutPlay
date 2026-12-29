@@ -13,6 +13,7 @@ import app.autplay.domain.wave.WavePrefetchMode
 import app.autplay.playback.resolveCurrentTrackRefId
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -55,6 +56,13 @@ class FrontendBindingTest {
         assertTrue(isCurrentWaveCallback("room-b", 2, "room-b", 2))
         assertFalse(isCurrentWaveCallback("room-b", 2, "room-a", 2))
         assertFalse(isCurrentWaveCallback("room-b", 2, "room-b", 1))
+    }
+
+    @Test
+    fun `wave list drops Vault on portal and waits for a usable connection`() = runBlocking {
+        val links = flowOf(WaveConnection.FAST, WaveConnection.OFFLINE, WaveConnection.OFFLINE,
+            WaveConnection.METERED, WaveConnection.LIMITED)
+        assertEquals(listOf(true, false, true), links.waveVaultAvailability().toList())
     }
 
     @Test

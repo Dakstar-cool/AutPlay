@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -23,6 +24,7 @@ import app.autplay.playback.PlaybackRuntimeState
 import app.autplay.playback.PlaybackSessionOwner
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.map
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.application.artist.ArtistSummary
 import app.autplay.ui.core.DetailTarget
@@ -72,9 +74,12 @@ internal data class CoreProductRouteActions(
     val playWheelMix: (HomeWheelMix) -> Unit = {},
     val waveQuestion: (@Composable () -> Unit)? = null,
     val startMyWave: () -> Unit = {},
+    val startUnfamiliarWave: (() -> Unit)? = null,
+    val unfamiliarWaveStarting: Boolean = false,
     val startLibraryWave: () -> Unit = {},
     val libraryWaveStarting: Boolean = false,
     val myWaveAllowed: Boolean = true,
+    val myWaveStarting: Boolean = false,
     val firstWaveGuide: Boolean = false,
     val firstWaveSyncing: Boolean = false,
     val searchPersonal: ((LibrarySection, LibraryFilter, String) -> kotlinx.coroutines.flow.Flow<LibraryScreenUiState>)? = null,
@@ -85,6 +90,7 @@ internal data class CoreProductRouteActions(
     val heroArtists: List<ArtistSummary> = emptyList(),
     val playFavorite: (String) -> Unit = playTrack,
     val onlinePlaybackOwner: PlaybackSessionOwner? = null,
+    val likeLibraryTrack: (String) -> Unit = likeTrack,
 )
 
 @Composable
@@ -109,6 +115,7 @@ internal fun CoreProductRouteRenderer(
     onNextTrack: () -> Unit = {},
     homeSwipeTargets: HomeSwipeTargets = HomeSwipeTargets(),
     onArtistCollapsed: (Boolean) -> Unit = {},
+    onPlaylistBack: (() -> Unit)? = null,
 ) {
     val online by PlaybackRuntimeState.online.collectAsState()
     val playbackOwner = actions.onlinePlaybackOwner
@@ -122,6 +129,7 @@ internal fun CoreProductRouteRenderer(
     val collectionSearch = actions.searchPersonal
     val query = searchState.query.trim()
     val category = actions.searchCategory
+    val vaultAuto = showLibrarySearch && category == LibrarySearchCategory.Auto && searchState.vaultAvailable
     val collectionSection = when (category) {
         LibrarySearchCategory.Album -> LibrarySection.Albums
         LibrarySearchCategory.Playlist -> LibrarySection.Playlists
@@ -133,14 +141,26 @@ internal fun CoreProductRouteRenderer(
                 .collectAsState(initial = null).value
         }
     } else null
+    val autoAlbums = if (vaultAuto && query.isNotEmpty() && collectionSearch != null) {
+        key(collectionSearch) {
+            rememberVaultMatches(query.takeIf { searchAlreadyStarted },
+                { collectionSearch(LibrarySection.Albums, LibraryFilter.All, "").map { it.albums } }, ::vaultMatchingAlbums)
+        }
+    } else emptyList()
     if (showLibrarySearch && category.field != null) {
         LaunchedEffect(searchState.query, searchState.kind, searchState.vaultAvailable) {
             if (searchState.query.isNotBlank()) {
-                delay(if (category == LibrarySearchCategory.Track && searchState.query.trim().length >= 3) 240L else 400L)
+                delay(if ((vaultAuto || category == LibrarySearchCategory.Track) && query.length >= 3) 240L else 400L)
                 if (!searchAlreadyStarted) actions.submitSearch()
             }
         }
     }
+    val internet = if (destination == UiDestination.Library && libraryState.section == LibrarySection.Overview &&
+        category in setOf(LibrarySearchCategory.Auto, LibrarySearchCategory.Track) &&
+        searchState.kind in setOf(LibrarySearchKind.All, LibrarySearchKind.Track) &&
+        searchState.vaultAvailable && query.isNotEmpty()) {
+        rememberLibraryInternet(searchState, showLibrarySearch, actions)
+    } else null
     val searchResults: @Composable (PaddingValues, Boolean) -> Unit = { padding, embedded ->
         SearchProductScreen(
             state = when {
@@ -169,7 +189,8 @@ internal fun CoreProductRouteRenderer(
             onListAnchorChange = actions.changeSearchAnchor,
             showQueryField = !embedded,
             automaticInternet = true,
-            personalAlbums = collections?.albums.orEmpty(),
+            vaultAuto = embedded && vaultAuto,
+            personalAlbums = if (vaultAuto) autoAlbums else collections?.albums.orEmpty(),
             personalPlaylists = collections?.playlists.orEmpty(),
             onOpenCollection = actions.openCollection,
         )
@@ -181,11 +202,14 @@ internal fun CoreProductRouteRenderer(
             onPlayTrack = actions.resumeHomeQueue,
             onContinueListening = actions.continueHomeQueue,
             onStartMyWave = actions.startMyWave,
+            onStartUnfamiliarWave = actions.startUnfamiliarWave,
+            unfamiliarWaveStarting = actions.unfamiliarWaveStarting,
             onPlayWheelMix = actions.playWheelMix,
             waveQuestion = actions.waveQuestion,
             onSeek = { target -> actions.seekHome(playerState, target) },
             onTimelineObserving = actions.observeHomeTimeline,
             myWaveAllowed = actions.myWaveAllowed,
+            myWaveStarting = actions.myWaveStarting,
             firstWaveGuide = actions.firstWaveGuide,
             firstWaveSyncing = actions.firstWaveSyncing,
             onAddLocal = actions.addLocal,
@@ -197,7 +221,7 @@ internal fun CoreProductRouteRenderer(
             onOpenHeroArtist = actions.openHeroArtist,
             heroArtists = actions.heroArtists,
             onTogglePlayPause = onTogglePlayPause,
-            onLikeHeroTrack = actions.likeTrack,
+            onLikeHeroTrack = if (playerState.mediaId == null) actions.likeLibraryTrack else actions.likeTrack,
             onPreviousTrack = onPreviousTrack,
             onNextTrack = onNextTrack,
             otherPlaybackDevice = onlinePlayback?.otherDevice,
@@ -206,11 +230,9 @@ internal fun CoreProductRouteRenderer(
             onTransferOnlinePlayback = { scope.launch { playbackOwner?.dispatch(PlaybackCommand.TransferOnline) } },
             swipeTargets = homeSwipeTargets,
             onOpenRelease = { id ->
-                val release = homeState.releases.firstOrNull { it.id == id }
-                val target = if (release?.catalogueOnly == true) {
-                    DetailTarget(DetailKind.CatalogRelease, id, release.title, release.artist, release.dateText)
-                } else DetailTarget(DetailKind.Release, id)
-                actions.openDetail(target)
+                val release = homeState.releases.firstOrNull { it.id == id && !it.catalogueOnly }
+                    ?: homeState.lastRelease?.takeIf { it.id == id && !it.catalogueOnly }
+                release?.let { actions.openDetail(it.detailTarget()) }
             },
         )
         UiDestination.Search -> searchResults(contentPadding, false)
@@ -233,6 +255,7 @@ internal fun CoreProductRouteRenderer(
                 onRepairAccess = actions.repairAccess,
                 onOpenReview = actions.openReview,
                 onArtistCollapsed = onArtistCollapsed,
+                onPlaylistBack = onPlaylistBack,
                 onOpenDetail = { target ->
                     if (target.kind == DetailKind.Track) actions.playTrack(target.stableId)
                     else actions.openDetail(target)
@@ -253,7 +276,7 @@ internal fun CoreProductRouteRenderer(
                     actions.playFavorite
                 } else actions.playTrack,
                 onRemoveOrRestore = actions.removeOrRestore,
-                onLike = actions.likeTrack,
+                onLike = if (libraryState.filter == LibraryFilter.Removed) actions.likeTrack else actions.likeLibraryTrack,
                 onSectionChange = actions.changeLibrarySection,
                 onSortChange = actions.changeLibrarySort,
                 onFilterChange = actions.changeLibraryFilter,
@@ -279,7 +302,7 @@ internal fun CoreProductRouteRenderer(
                     ) {
                         LibrarySearchField(searchState.query, actions.changeQuery,
                             { if (category.field != null) actions.submitSearch() }, Modifier.weight(1f),
-                            category, actions.changeSearchCategory)
+                            category, actions.changeSearchCategory, searchState.vaultAvailable)
                         LibraryImportAction(libraryState.importingLocalTrack, actions.addLocal, actions.repairAccess,
                             actions.openReview)
                     }
@@ -290,7 +313,9 @@ internal fun CoreProductRouteRenderer(
                         WaveSearchResults(query, homeState.wheelMixes, actions.myWaveAllowed, padding, actions.playWheelMix)
                     }
                     query.isBlank() -> null
-                    else -> { padding -> searchResults(padding, true) }
+                    else -> { padding ->
+                        CompositionLocalProvider(LocalLibraryInternet provides internet) { searchResults(padding, true) }
+                    }
                 },
             )
         }

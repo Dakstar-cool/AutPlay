@@ -19,6 +19,7 @@ from autplay.adapters.postgresql.models.resource_admission import (
 from autplay.adapters.postgresql.resource_limits import lock_resource_admission
 from autplay.application.job_worker import JobExecutionContext
 from autplay.application.music_library import MusicError
+from autplay.application.subscription_release import withdraw_pending_follow
 from autplay.domain.jobs import CancelRequestResult, JobLease, JsonValue
 
 CHECK_SECONDS = 30
@@ -204,8 +205,8 @@ def cancel_consumers(
 ) -> list[str]:
     # A caller may have lost the selection response before recording its acquisition id.
     lock_resource_admission(session)
-    jobs = session.scalars(
-        select(JobRow)
+    jobs = session.execute(
+        select(JobRow, InternetAcquisitionRow.user_track_ref_id)
         .join(InternetAcquisitionRow, InternetAcquisitionRow.job_id == JobRow.job_id)
         .where(
             InternetAcquisitionRow.user_id == owner,
@@ -231,7 +232,7 @@ def cancel_consumers(
         .with_for_update(of=JobRow)
     ).all()
     waiting = []
-    for job in jobs:
+    for job, ref_id in jobs:
         data = dict(job.checkpoint) if isinstance(job.checkpoint, dict) else {}
         recipients = data.get("catalogue_consumers")
         if not isinstance(recipients, list) or str(operation) not in recipients:
@@ -244,6 +245,13 @@ def cancel_consumers(
         job.checkpoint = data
         if remaining:
             continue
+        if (
+            isinstance(operation, str)
+            and operation.startswith("follow:")
+            and job.priority == 4
+            and ref_id is not None
+        ):
+            withdraw_pending_follow(session, owner, ref_id)
         session.flush()
         result = PostgresJobRepository(session).request_cancel_for_owner(
             job_id=job.job_id, owner_user_id=owner

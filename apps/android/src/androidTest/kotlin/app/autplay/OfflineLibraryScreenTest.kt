@@ -2,6 +2,10 @@ package app.autplay
 
 import android.content.ContentValues
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.isOff
+import androidx.compose.ui.test.isOn
 import androidx.room3.useWriterConnection
 import androidx.room3.withWriteTransaction
 import android.net.Uri
@@ -49,6 +53,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
@@ -192,7 +197,7 @@ class OfflineLibraryScreenTest {
         val library = LibraryVerticalSliceRepository(database)
         val now = System.currentTimeMillis()
         repeat(2) {
-            library.recordListening(null, LocalId.random(), short, 1_770_000, 1_800_000, false, "ORGANIC", now = now)
+            library.recordListening(null, LocalId.random(), short, 1_800_000, 1_800_000, false, "ORGANIC", now = now)
         }
         library.recordListening(null, LocalId.random(), long, 7_200_000, 7_200_000, false, "ORGANIC", now = now)
         library.recordListening(null, LocalId.random(), short, 14_400_000, 14_400_000, false, "ORGANIC",
@@ -210,13 +215,14 @@ class OfflineLibraryScreenTest {
         composeRule.onNodeWithTag("library-liked-count")
             .assertTextContains(strings.resources.getQuantityString(R.plurals.ui_library_refresh_collection_track_count, 1, 1))
         val artistSection = hasTestTag("library-most-listened-artists")
+        composeRule.waitUntil(10_000) { composeRule.onAllNodes(artistSection).fetchSemanticsNodes().isNotEmpty() }
         overview.performScrollToNode(artistSection)
         val more = composeRule.onNode(hasText("More Listening") and hasAnyAncestor(artistSection), useUnmergedTree = true)
         val multiple = composeRule.onNode(hasText("Multiple Sessions") and hasAnyAncestor(artistSection), useUnmergedTree = true)
         composeRule.waitUntil(10_000) { more.isDisplayed() && multiple.isDisplayed() }
         org.junit.Assert.assertTrue(more.getUnclippedBoundsInRoot().left < multiple.getUnclippedBoundsInRoot().left)
         composeRule.onNode(hasText("#1") and hasAnyAncestor(artistSection), useUnmergedTree = true).assertIsDisplayed()
-        val durations = listOf(strings.getString(R.string.library_artist_listened_minutes, 59),
+        val durations = listOf(strings.resources.getQuantityString(R.plurals.library_artist_listened_hours, 1, 1),
             strings.resources.getQuantityString(R.plurals.library_artist_listened_hours, 2, 2))
         for (label in durations) {
             composeRule.onNode(hasText(label) and hasAnyAncestor(artistSection), useUnmergedTree = true).assertIsDisplayed()
@@ -373,7 +379,7 @@ class OfflineLibraryScreenTest {
     }
 
     @Test @SdkSuppress(minSdkVersion = 29)
-    fun hiddenSadWaveStartsFromSearchWithTheSameSkipRankingAndReturnsToTheWheel(): Unit = runBlocking {
+    fun sadWaveUsesTheSameSkipRankingFromSearchAndWheelThenCoolsDown(): Unit = runBlocking {
         val db = AutPlayRuntime.database(context)
         val library = LibraryVerticalSliceRepository(db)
         val now = System.currentTimeMillis()
@@ -385,7 +391,7 @@ class OfflineLibraryScreenTest {
 
         suspend fun seed(owner: ClientEventBinding, favorite: String): List<String> {
             val tracks = List(4) { i ->
-                val id = importPlayableSample("Song $i", owner, "Artist $i", sample = "tone")
+                val id = importPlayableSample("Song $i", owner, "Artist $i", sample = "tone", wheelTrack = true)
                 val mood = if (i < 2) "sad" else "happy"
                 db.trackMetadataDao().upsert(TrackMetadataEntity(owner.serverProfileId.value, id.value, 1,
                     """{"revision":1,"state":"READY","fields":{"moods":["$mood"]}}""", null, now))
@@ -410,7 +416,7 @@ class OfflineLibraryScreenTest {
 
         suspend fun ring(owner: ClientEventBinding, time: Long): List<String> {
             val profile = ranking.suggestions(db, owner.serverProfileId.value, null, now = time)
-            return ranking.ring(11, profile.weights, profile.mixes.keys, profile.taste)
+            return app.autplay.application.recommendation.MueWheel.roots(11, profile)
         }
         fun awaitCard(matcher: SemanticsMatcher) {
             composeRule.waitUntil(12_000) { composeRule.onAllNodesWithTag("home-product-list").fetchSemanticsNodes().isNotEmpty() }
@@ -425,7 +431,7 @@ class OfflineLibraryScreenTest {
         val fromWheel = seed(somber, "sad")
         org.junit.Assert.assertEquals("sad", ring(somber, now).first())
         org.junit.Assert.assertEquals("happy", ring(joyful, now).first())
-        org.junit.Assert.assertFalse("sad" in ring(joyful, now))
+        org.junit.Assert.assertTrue("sad" in ring(joyful, now))
 
         for ((owner, tracks) in listOf(somber to fromWheel, joyful to fromSearch)) {
             val profile = owner.serverProfileId.value
@@ -439,7 +445,6 @@ class OfflineLibraryScreenTest {
                     composeRule.onNode(sad and isSelected()).performClick()
                 } else {
                     awaitCard(happy and isSelected())
-                    composeRule.onNode(sad).assertDoesNotExist()
                     waitForNavigation(strings.getString(R.string.nav_library)).performClick()
                     composeRule.onNodeWithTag("search-kind-picker").performClick()
                     composeRule.onNodeWithTag("search-kind-wave").performClick()
@@ -477,11 +482,11 @@ class OfflineLibraryScreenTest {
                     }
                 }
                 if (owner == joyful) {
-                    org.junit.Assert.assertTrue("sad" in ring(joyful, System.currentTimeMillis()))
+                    // A recent listen leaves only one playable recording for this theme.
+                    org.junit.Assert.assertFalse("sad" in ring(joyful, System.currentTimeMillis()))
                     waitForNavigation(strings.getString(R.string.nav_home)).performClick()
                     awaitCard(happy and isSelected())
-                    awaitCard(sad)
-                    composeRule.onNode(sad).assertIsDisplayed()
+                    composeRule.onNode(sad).assertDoesNotExist()
                 }
                 scenario?.close()
                 scenario = null
@@ -599,7 +604,8 @@ class OfflineLibraryScreenTest {
             )
             val ref = requireNotNull(db.libraryDao().trackRef(track.value))
             val recording = LocalId.random().value
-            db.libraryDao().upsertTrackRef(ref.copy(serverRecordingId = recording, resolutionStatus = "RESOLVED"))
+            db.libraryDao().upsertTrackRef(ref.copy(serverRecordingId = recording, resolutionStatus = "RESOLVED",
+                rawDurationMs = if (i < 6) 1_800_000L else ref.rawDurationMs))
             if (i < 6) db.trackMetadataDao().upsert(TrackMetadataEntity(profile, track.value, 1,
                 """{"revision":1,"state":"READY","fields":{"genres":["Rock"]}}""", null, System.currentTimeMillis()))
             recording
@@ -648,11 +654,12 @@ class OfflineLibraryScreenTest {
             scenario = ActivityScenario.launch(MainActivity::class.java)
             awaitWaveHome()
             startRockDisc(strings.getString(R.string.home_wheel_rock))
-            val close = hasTestTag("home-close-wave") and isEnabled()
+            val close = hasTestTag("home-return-my-wave") and isEnabled()
             composeRule.onNodeWithTag("home-product-list").performScrollToKey("home:playback-hero")
             composeRule.waitUntil(15_000) {
                 PlaybackRuntimeState.state.value.isPlaying && composeRule.onAllNodes(close).fetchSemanticsNodes().isNotEmpty()
             }
+            composeRule.onNode(close).performScrollTo().assertIsDisplayed()
             val before = PlaybackRuntimeState.state.value
             val old = requireNotNull(before.queueSnapshotId)
             val entries = db.queueDao().entries(old, 20)
@@ -664,7 +671,7 @@ class OfflineLibraryScreenTest {
             target.set(chosen.queueEntryId)
             check(myWaveNetworkAvailable(context)) { "The phone must have an active connection" }
             // Time the network race independently of first composition and sheet layout.
-            // Device acceptance also exercises the full navigation after the physical close tap.
+            // Device acceptance also exercises the full navigation after tapping the return button.
             val navigateAfterClose = disconnect || InstrumentationRegistry.getArguments().getString("privateSamples") == "true"
             if (navigateAfterClose && !disconnect) {
                 // Warm the player and verify the opening geometry before the timed end-to-end pass.
@@ -674,6 +681,7 @@ class OfflineLibraryScreenTest {
                 composeRule.waitUntil("Wave controls restored", 10_000) {
                     composeRule.onAllNodes(close).fetchSemanticsNodes().isNotEmpty()
                 }
+                composeRule.onNode(close).performScrollTo().assertIsDisplayed()
             }
             val closeAction = if (navigateAfterClose) null else {
                 val click = requireNotNull(composeRule.onNode(close).assertIsDisplayed()
@@ -756,7 +764,7 @@ class OfflineLibraryScreenTest {
             if (disconnect) {
                 rate(tracks.drop(6), "NEUTRAL")
                 retry.set(true)
-                composeRule.onNode(close).performClick()
+                composeRule.onNode(close).performScrollTo().performClick()
                 composeRule.waitUntil(15_000) {
                     val active = PlaybackRuntimeState.state.value
                     active.isPlaying && active.queueSnapshotId != old && active.localUserTrackRefId == tracks[6].value
@@ -766,7 +774,7 @@ class OfflineLibraryScreenTest {
                 val ranked = db.queueDao().entries(personal.queueSnapshotId, 20)
                 org.junit.Assert.assertEquals(tracks.drop(6).map { it.value }, ranked.map { it.localUserTrackRefId })
                 org.junit.Assert.assertTrue(ranked.all { it.recommendationRequestId != null })
-                composeRule.waitUntil(5_000) { composeRule.onAllNodesWithTag("home-close-wave").fetchSemanticsNodes().isEmpty() }
+                composeRule.waitUntil(5_000) { composeRule.onAllNodesWithTag("home-return-my-wave").fetchSemanticsNodes().isEmpty() }
             }
         }
     }
@@ -818,7 +826,7 @@ class OfflineLibraryScreenTest {
         val db = AutPlayRuntime.database(context)
         val tracks = List(11) { i ->
             importPlayableSample("Exit song $i", binding, "Artist $i", sample = "tone",
-                waveHz = if (i < 5) 220 else 330 + 66 * (i - 5)).value
+                waveHz = if (i < 5) 220 else 330 + 66 * (i - 5), wheelTrack = i < 5).value
         }
         val recordings = tracks.map { track ->
             val ref = requireNotNull(db.libraryDao().trackRef(track))
@@ -836,11 +844,12 @@ class OfflineLibraryScreenTest {
             scenario = ActivityScenario.launch(MainActivity::class.java)
             awaitWaveHome()
             startRockDisc(localizedAppContext(context, AppLanguage.Russian).getString(R.string.home_wheel_rock))
-            val close = hasTestTag("home-close-wave") and isEnabled()
+            val close = hasTestTag("home-return-my-wave") and isEnabled()
             composeRule.onNodeWithTag("home-product-list").performScrollToKey("home:playback-hero")
             composeRule.waitUntil(15_000) {
                 PlaybackRuntimeState.state.value.isPlaying && composeRule.onAllNodes(close).fetchSemanticsNodes().isNotEmpty()
             }
+            composeRule.onNode(close).performScrollTo().assertIsDisplayed()
             val old = requireNotNull(PlaybackRuntimeState.state.value.queueSnapshotId)
             val original = db.queueDao().entries(old, 20)
             org.junit.Assert.assertEquals(tracks.take(4).toSet(), original.map { it.localUserTrackRefId }.toSet())
@@ -894,7 +903,7 @@ class OfflineLibraryScreenTest {
         val strings = localizedAppContext(context, AppLanguage.Russian)
         val tracks = List(6) { i ->
             importPlayableSample("Песня $i", artist = "Артист $i", sample = "tone",
-                waveHz = if (i < 2) 220 else 330 + 88 * (i - 2)).value
+                waveHz = if (i < 2) 220 else 330 + 88 * (i - 2), wheelTrack = i < 2).value
         }
         val tagged = tracks.take(2).toSet()
         val field = if (fromSearch) """"moods":["sleep"]""" else """"genres":["Rock"]"""
@@ -910,12 +919,12 @@ class OfflineLibraryScreenTest {
             waitForNavigation(strings.getString(R.string.nav_library)).performClick()
             composeRule.onNodeWithTag("search-kind-picker").performClick()
             composeRule.onNodeWithTag("search-kind-wave").performClick()
-            val results = composeRule.onNodeWithTag("wave-search-results")
-            results.performScrollToNode(hasTestTag("wave-search-sad"))
-            composeRule.onNodeWithTag("wave-search-sad").assert(!hasClickAction())
+            val sleep = hasTestTag("wave-search-sleep") and hasClickAction()
+            composeRule.waitUntil(12_000) { composeRule.onAllNodes(sleep).fetchSemanticsNodes().isNotEmpty() }
+            composeRule.onNodeWithTag("wave-search-sad").assertDoesNotExist()
+            composeRule.onNodeWithText(strings.getString(R.string.home_wheel_unavailable)).assertDoesNotExist()
             composeRule.onNodeWithTag("unified-search-query").performTextInput("заснуть")
             androidx.test.espresso.Espresso.closeSoftKeyboard()
-            val sleep = hasTestTag("wave-search-sleep") and hasClickAction()
             composeRule.waitUntil(12_000) { composeRule.onAllNodes(sleep).fetchSemanticsNodes().isNotEmpty() }
             composeRule.onNodeWithTag("wave-search-sad").assertDoesNotExist()
             composeRule.onNode(sleep).performClick()
@@ -944,7 +953,7 @@ class OfflineLibraryScreenTest {
             }
             // Remove all candidates without taking away the current track's readable source.
             rate(tracks, "DISLIKED")
-            composeRule.onNodeWithTag("home-close-wave").assert(isEnabled()).performClick()
+            composeRule.onNodeWithTag("home-return-my-wave").performScrollTo().assert(isEnabled()).performClick()
             val empty = strings.getString(R.string.home_my_wave_empty)
             composeRule.waitUntil(10_000) { composeRule.onAllNodesWithText(empty).fetchSemanticsNodes().isNotEmpty() }
             org.junit.Assert.assertEquals(original, runBlocking { db.queueDao().activeSnapshotOnce()?.queueSnapshotId })
@@ -953,7 +962,7 @@ class OfflineLibraryScreenTest {
             org.junit.Assert.assertEquals(before.queueEntryId, playing.queueEntryId)
             rate(tracks.drop(2), "NEUTRAL")
         }
-        composeRule.onNodeWithTag("home-close-wave").assert(isEnabled()).performClick()
+        composeRule.onNodeWithTag("home-return-my-wave").performScrollTo().assert(isEnabled()).performClick()
         composeRule.waitUntil(15_000) {
             val active = PlaybackRuntimeState.state.value
             active.isPlaying && active.queueSnapshotId != original
@@ -1005,7 +1014,7 @@ class OfflineLibraryScreenTest {
         }
         try {
             checkEntry(0)
-            composeRule.onNodeWithTag("home-close-wave").assertDoesNotExist()
+            composeRule.onNodeWithTag("home-return-my-wave").assertDoesNotExist()
             composeRule.runOnUiThread { controller.seekToNextMediaItem() }
             checkEntry(1)
             composeRule.runOnUiThread { controller.seekTo(controller.duration - 600) }
@@ -1023,8 +1032,8 @@ class OfflineLibraryScreenTest {
     @Test
     @SdkSuppress(minSdkVersion = 29)
     fun homeGenreDiscPlaysMatchingLocalTracksWithoutRecommendations() {
-        val rockOne = importPlayableSample("Северный звук", artist = "Север")
-        val rockTwo = importPlayableSample("Каменный берег", artist = "Берег")
+        val rockOne = importPlayableSample("Северный звук", artist = "Север", wheelTrack = true)
+        val rockTwo = importPlayableSample("Каменный берег", artist = "Берег", wheelTrack = true)
         val jazz = importPlayableSample("Джаз у окна", artist = "Окно")
         val database = AutPlayRuntime.database(context)
         runBlocking {
@@ -1057,9 +1066,10 @@ class OfflineLibraryScreenTest {
         val db = AutPlayRuntime.database(context)
         val library = LibraryVerticalSliceRepository(db)
         val tagged = listOf("Indie rock", "Post-rock", "Pop", "Rap/Hip Hop").associateWith { genre ->
-            (1..2).map { index ->
+            // Pop must still have two playable recordings after the recent listen below.
+            (1..(if (genre == "Pop") 3 else 2)).map { index ->
                 val artist = if (genre in listOf("Indie rock", "Post-rock")) "Northern Band" else "Performer " + genre
-                val id = importPlayableSample("Track " + genre + index, binding, artist)
+                val id = importPlayableSample("Track " + genre + index, binding, artist, wheelTrack = true)
                 db.trackMetadataDao().upsert(TrackMetadataEntity(PROFILE, id.value, 1,
                     """{"revision":1,"state":"READY","fields":{"genres":["GENRE"]}}""".replace("GENRE", genre), null, 1))
                 id
@@ -1092,7 +1102,7 @@ class OfflineLibraryScreenTest {
                 }
                 composeRule.waitUntil(15_000) { requests.get() > 0 }
                 center(R.string.home_wheel_rock)
-                for (subgenre in listOf("Indie rock", "Post-rock")) composeRule.onNode(wheel and hasText(subgenre)).assertIsDisplayed()
+                for (subgenre in listOf("Indie rock", "Post-rock")) composeRule.onNode(wheel and hasText(subgenre)).assertDoesNotExist()
                 // The two subgenres form the playable Rock mix even with no track tagged just "Rock".
                 val mix = app.autplay.application.recommendation.HomeWheelRanking.suggestions(db, PROFILE, null).mixes.getValue("rock")
                 org.junit.Assert.assertEquals((tagged.getValue("Indie rock") + tagged.getValue("Post-rock")).map { it.value }.toSet(), mix.trackIds)
@@ -1118,7 +1128,7 @@ class OfflineLibraryScreenTest {
     }
 
     @Test @SdkSuppress(minSdkVersion = 29)
-    fun favoriteArtistsShowFivePlacesForTheLastSevenDays(): Unit = runBlocking {
+    fun favoriteArtistsRequireAnHourPerArtistInTheLastSevenDays(): Unit = runBlocking {
         val db = AutPlayRuntime.database(context)
         val library = LibraryVerticalSliceRepository(db)
         val now = System.currentTimeMillis()
@@ -1144,15 +1154,18 @@ class OfflineLibraryScreenTest {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
         val section = hasTestTag("library-most-listened-artists")
+        composeRule.waitUntil(10_000) { composeRule.onAllNodes(section).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithTag("library-overview-list").performScrollToNode(section)
         val row = SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex) and hasAnyAncestor(section)
         composeRule.waitUntil(10_000) { composeRule.onAllNodes(row).fetchSemanticsNodes().isNotEmpty() }
-        for ((index, artist) in expected.withIndex()) {
+        for ((index, artist) in expected.take(3).withIndex()) {
             composeRule.onNode(row).performScrollToKey(artist)
             composeRule.onNode(hasText(artist) and hasAnyAncestor(section), useUnmergedTree = true).assertIsDisplayed()
             composeRule.onNode(hasText("#" + (index + 1)) and hasAnyAncestor(section), useUnmergedTree = true).assertIsDisplayed()
         }
-        composeRule.onAllNodes(hasText("Fern") and hasAnyAncestor(section)).assertCountEquals(0)
+        for (artist in listOf("Cedar", "Elm", "Fern")) {
+            composeRule.onAllNodes(hasText(artist) and hasAnyAncestor(section)).assertCountEquals(0)
+        }
     }
 
     @Test @SdkSuppress(minSdkVersion = 29)
@@ -1203,6 +1216,7 @@ class OfflineLibraryScreenTest {
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
         val overview = composeRule.onNodeWithTag("library-overview-list")
         val heading = hasTestTag("library-favorite-artists-open") and hasClickAction()
+        composeRule.waitUntil(10_000) { composeRule.onAllNodes(heading).fetchSemanticsNodes().isNotEmpty() }
         overview.performScrollToNode(heading)
         val overviewRanking = hasAnyAncestor(hasTestTag("library-most-listened-artists"))
         composeRule.onNode(hasText(strings.getString(R.string.library_section_artists)) and overviewRanking)
@@ -1215,6 +1229,7 @@ class OfflineLibraryScreenTest {
         val chartLeader = composeRule.onNode(hasText(mostPlayed) and chart and hasClickAction())
         composeRule.waitUntil(10_000) { chartLeader.isDisplayed() }
         composeRule.onNode(hasText(previouslyPlayed) and chart).assertDoesNotExist()
+        composeRule.onNode(hasText("Северный ветер") and chart).assertDoesNotExist()
         composeRule.onNode(hasText(likedWithoutListening) and chart).assertDoesNotExist()
         fun likedArtist(name: String) = hasTestTag("library-liked-artist-${likedArtistRoutes.getValue(name)}")
         for (name in likedArtistRoutes.keys) {
@@ -1298,8 +1313,7 @@ class OfflineLibraryScreenTest {
         composeRule.onNodeWithTag("library-overview-Tracks").assertDoesNotExist()
         val sections = listOf(LibrarySection.Albums, LibrarySection.Playlists)
         for (section in sections) {
-            val artwork = composeRule.onNodeWithTag("library-section-artwork-$section", useUnmergedTree = true)
-            composeRule.waitUntil(15_000) { artwork.isDisplayed() }
+            composeRule.onNodeWithTag("library-overview-$section").assertIsDisplayed()
         }
         if (showPortraits) {
             val featured = hasAnyAncestor(hasTestTag("library-most-listened-artists"))
@@ -1437,7 +1451,8 @@ class OfflineLibraryScreenTest {
         val db = AutPlayRuntime.database(context)
         val profile = "legacy-unscoped"
         val tracks = listOf("Озеро", "Сосны", "Ручей", "Гора").mapIndexed { i, title ->
-            importPlayableSample(title, artist = "Исполнитель $i", trackId = LocalId("00000000-0000-4000-8000-00000000000" + i)).value
+            importPlayableSample(title, artist = "Исполнитель $i", trackId = LocalId("00000000-0000-4000-8000-00000000000" + i),
+                wheelTrack = surface != "library" && i >= 2).value
         }
         val tagged = tracks.takeLast(2).toSet()
         runBlocking {
@@ -1466,20 +1481,26 @@ class OfflineLibraryScreenTest {
         val strings = localizedAppContext(context, AppLanguage.Russian)
         if (surface == "library") {
             waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-            openLibraryOverviewSection("Tracks")
+            openLibraryOverviewSection("Device")
             val row = hasTestTag("library-track-" + tracks.last())
             scrollLibraryTo(row)
             composeRule.onNode(row).performClick()
+        } else if (surface == "genre") {
+            // An owner-specific subgenre lives in search, outside the fixed first ring.
+            waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+            composeRule.onNodeWithTag("search-kind-picker").performClick()
+            composeRule.onNodeWithTag("search-kind-wave").performClick()
+            composeRule.onNodeWithTag("unified-search-query").performTextInput("Deathcore")
+            androidx.test.espresso.Espresso.closeSoftKeyboard()
+            val row = composeRule.onNode(hasTestTag("wave-search-tag:deathcore") and hasClickAction())
+            composeRule.waitUntil(12_000) { row.isDisplayed() }
+            row.performClick()
         } else {
-            val label = if (surface == "genre") "Deathcore" else strings.getString(R.string.home_wheel_calm)
+            val label = strings.getString(R.string.home_wheel_calm)
             val matcher = hasText(label) and hasAnyAncestor(hasTestTag("home-wave-wheel"))
             composeRule.onNodeWithTag("home-product-list").performScrollToNode(hasTestTag("home-wave-wheel"))
-            // The two available discs are adjacent. Select the neighbour, then play the centred disc.
             composeRule.waitUntil(10_000) { composeRule.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty() }
-            val selected = matcher and isSelected()
-            if (composeRule.onAllNodes(selected).fetchSemanticsNodes().isEmpty()) composeRule.onNode(matcher).performClick()
-            composeRule.waitUntil(10_000) { composeRule.onAllNodes(selected).fetchSemanticsNodes().isNotEmpty() }
-            composeRule.onNode(selected).performClick()
+            composeRule.onNode(matcher).performClick()
         }
         val token = androidx.media3.session.SessionToken(context, android.content.ComponentName(context, AutPlayPlaybackService::class.java))
         val controller = androidx.media3.session.MediaController.Builder(context, token)
@@ -1578,7 +1599,7 @@ class OfflineLibraryScreenTest {
         composeRule.onNode(pause).performClick()
         composeRule.waitUntil(10_000) { !PlaybackRuntimeState.state.value.isPlaying }
         composeRule.waitUntil(10_000) { rhythm.state.value == app.autplay.playback.PlaybackPulse() }
-        composeRule.onNodeWithTag("home-wave-wheel").assertIsDisplayed()
+        composeRule.onNodeWithTag("home-wave-wheel").assertDoesNotExist()
         composeRule.onNode(artist).assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("collection-details").assertExists()
         androidx.test.espresso.Espresso.pressBack()
@@ -1590,7 +1611,7 @@ class OfflineLibraryScreenTest {
         composeRule.waitUntil(15_000) { composeRule.onAllNodes(resumedSong).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithTag("home-product-list").performScrollToNode(resumedSong)
         composeRule.onNode(resumedSong).assertIsDisplayed()
-        composeRule.onNodeWithTag("home-wave-wheel").assertIsDisplayed()
+        composeRule.onNodeWithTag("home-wave-wheel").assertDoesNotExist()
         composeRule.onNodeWithTag("persistent-mini-player").assertDoesNotExist()
         org.junit.Assert.assertFalse(PlaybackRuntimeState.state.value.isPlaying)
         saveUiScreenshot("home-review-ready")
@@ -1784,7 +1805,7 @@ class OfflineLibraryScreenTest {
         composeRule.onNode(pause).performTouchInput { click() }
         composeRule.waitUntil(10_000) { !PlaybackRuntimeState.state.value.isPlaying }
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-        openLibraryOverviewSection("Tracks")
+        openLibraryOverviewSection("Device")
         composeRule.onNodeWithTag("library-product-list").assertIsDisplayed()
         val like = hasTestTag("mini-player-like")
         composeRule.onNode(like).performTouchInput { click() }
@@ -1830,7 +1851,7 @@ class OfflineLibraryScreenTest {
         val next = strings.getString(R.string.player_next_track)
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-        openLibraryOverviewSection("Tracks")
+        openLibraryOverviewSection("Device")
         val row = hasTestTag("library-track-$first")
         composeRule.waitUntil(15_000) { composeRule.onAllNodes(row).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNode(row).performClick()
@@ -1965,6 +1986,7 @@ class OfflineLibraryScreenTest {
         sample: String? = null,
         trackId: LocalId = LocalId.random(),
         waveHz: Int? = null,
+        wheelTrack: Boolean = false,
     ): LocalId {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val resolver = context.contentResolver
@@ -1987,7 +2009,8 @@ class OfflineLibraryScreenTest {
                 activeUserId = binding?.userId, activeServerProfileId = binding?.serverProfileId, deviceId = binding?.deviceId,
                 serverBaseUrl = binding?.let { "https://offline.test" },
             ))
-            LibraryVerticalSliceRepository(AutPlayRuntime.database(context)).importUri(
+            val db = AutPlayRuntime.database(context)
+            LibraryVerticalSliceRepository(db).importUri(
                 binding = binding, trackRefId = trackId, libraryEntryId = LocalId.random(),
                 audioStateId = LocalId.random(), changeId = LocalId.random(),
                 title = title, artist = artist,
@@ -1995,6 +2018,11 @@ class OfflineLibraryScreenTest {
                 // The test provider gives durable access without publishing the WAV to MediaStore.
                 persistedPermission = privateSample, now = System.currentTimeMillis(),
             )
+            // Two short playback clips stand in for one hour of tagged library audio.
+            if (wheelTrack) {
+                val ref = requireNotNull(db.libraryDao().trackRef(trackId.value))
+                db.libraryDao().upsertTrackRef(ref.copy(rawDurationMs = 1_800_000L))
+            }
         }
         return trackId
     }
@@ -2079,8 +2107,7 @@ class OfflineLibraryScreenTest {
         composeRule.onNodeWithTag("home-add-first-track").assertIsDisplayed()
         val home = composeRule.onNodeWithTag("home-product-list").fetchSemanticsNode()
         val indexOf = home.config[SemanticsProperties.IndexForKey]
-        org.junit.Assert.assertTrue(indexOf("home:new-releases") >= 0)
-        for (key in listOf("home:recent-heading", "home:recommendations-heading",
+        for (key in listOf("home:new-releases", "home:recent-heading", "home:recommendations-heading",
                 "home:playlists-heading", "home:offline-heading", "home:contexts-heading")) {
             org.junit.Assert.assertEquals(key, -1, indexOf(key))
         }
@@ -2101,7 +2128,6 @@ class OfflineLibraryScreenTest {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         composeRule.waitUntil(15_000) { composeRule.onAllNodesWithTag("home-product-list").fetchSemanticsNodes().isNotEmpty() }
         val home = composeRule.onNodeWithTag("home-product-list")
-        home.performScrollToNode(hasTestTag("home-releases-section"))
         val indexOf = home.fetchSemanticsNode().config[SemanticsProperties.IndexForKey]
         for (key in listOf("home:recent-heading", "home:downloads-heading", "home:offline-open")) {
             org.junit.Assert.assertEquals(key, -1, indexOf(key))
@@ -2121,7 +2147,7 @@ class OfflineLibraryScreenTest {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         openLibrary()
         assertEmptyLibrary()
-        runBlocking { seedLibraryTrack(PROFILE) }
+        runBlocking { seedLibraryTrack(PROFILE, onDevice = true) }
         assertSingleTrackVisible()
 
         scenario?.recreate()
@@ -2172,7 +2198,7 @@ class OfflineLibraryScreenTest {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         val strings = localizedAppContext(context, AppLanguage.Russian)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-        composeRule.onNodeWithTag("library-favorites").performClick()
+        composeRule.onNodeWithTag("library-liked-open").performClick()
         val list = composeRule.onNodeWithTag("library-product-list")
         composeRule.waitUntil(30_000) {
             composeRule.onAllNodesWithTag("library-sort").fetchSemanticsNodes().isNotEmpty()
@@ -2232,11 +2258,11 @@ class OfflineLibraryScreenTest {
     }
 
     @Test
-    fun previouslyLikedTrackWithoutMembershipAppearsInBothListsAndCanBeRemoved() = runBlocking {
+    fun previouslyLikedTrackWithoutAudioAppearsOnlyInFavoritesAndCanBeRemoved() = runBlocking {
         applicationNonSecretSettingsStore(context).update(
             NonSecretSettings(onboardingRevision = CURRENT_ONBOARDING_REVISION, pendingPublicId = "activity_fixture"),
         )
-        seedLibraryTrack("legacy-unscoped")
+        seedLibraryTrack("legacy-unscoped", onDevice = true)
         val database = AutPlayRuntime.database(context)
         val liked = LocalId.random()
         val sample = requireNotNull(database.libraryDao().trackRef(TRACK))
@@ -2245,10 +2271,11 @@ class OfflineLibraryScreenTest {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         openLibrary()
         val row = hasTestTag("library-track-${liked.value}")
-        scrollLibraryTo(row)
-        composeRule.onNode(row).assert(hasText("Liked in player"))
+        assertSingleTrackVisible()
+        composeRule.onNode(row).assertDoesNotExist()
         switchLibraryTracks(true)
         scrollLibraryTo(row)
+        composeRule.onNode(row).assert(hasText("Liked in player"))
         composeRule.onNodeWithTag("library-track-$TRACK").assertDoesNotExist()
         composeRule.onNodeWithTag("library-actions-${liked.value}").performClick()
         composeRule.onNodeWithText(defaultStrings.getString(R.string.action_remove)).performClick()
@@ -2271,7 +2298,7 @@ class OfflineLibraryScreenTest {
 
         openLibrary()
         assertEmptyLibrary()
-        seedLibraryTrack("legacy-unscoped")
+        seedLibraryTrack("legacy-unscoped", onDevice = true)
         assertSingleTrackVisible()
         scenario?.recreate()
         openLibrary()
@@ -2308,12 +2335,20 @@ class OfflineLibraryScreenTest {
         val playable = importPlayableSample("Wave fixture")
         applicationNonSecretSettingsStore(context).mutate { it.copy(appLanguage = AppLanguage.English.storedValue) }
         seedLibraryTrack("legacy-unscoped")
-        val queue = AutPlayRuntime.database(context).queueDao()
+        val database = AutPlayRuntime.database(context)
+        database.refreshTrackSearch(TRACK)
+        val queue = database.queueDao()
         val strings = defaultStrings
+        fun openMissingTrack() {
+            waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+            composeRule.onNodeWithTag("unified-search-query").performTextReplacement("Offline sample")
+            val result = composeRule.onNodeWithTag("local-result-$TRACK")
+            composeRule.waitUntil(10_000) { result.isDisplayed() }
+            result.performClick()
+        }
         val noAudio = strings.getString(R.string.player_source_unavailable)
         scenario = ActivityScenario.launch(MainActivity::class.java)
-        openLibrary()
-        tapLibraryTitle(TRACK, "Offline sample")
+        openMissingTrack()
         composeRule.waitUntil(10_000) { composeRule.onAllNodesWithText(noAudio).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithText(noAudio).assertIsDisplayed()
         org.junit.Assert.assertNull(queue.activeSnapshotOnce())
@@ -2334,7 +2369,7 @@ class OfflineLibraryScreenTest {
         }
         val selected = requireNotNull(queue.activeSnapshotOnce())
         org.junit.Assert.assertEquals("LIBRARY", selected.queueType)
-        tapLibraryTitle(TRACK, "Offline sample")
+        openMissingTrack()
         composeRule.waitUntil(10_000) { composeRule.onAllNodesWithText(noAudio).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithText(noAudio).assertIsDisplayed()
         org.junit.Assert.assertEquals(selected.queueSnapshotId, queue.activeSnapshotOnce()?.queueSnapshotId)
@@ -2427,11 +2462,12 @@ class OfflineLibraryScreenTest {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
         val overview = composeRule.onNodeWithTag("library-overview-list")
-        val art = composeRule.onNodeWithTag("library-section-artwork-Albums", useUnmergedTree = true)
+        val cover = composeRule.onNode(hasTestTag("library-shortcut-cover") and
+            hasAnyAncestor(hasTestTag("library-overview-Albums")), useUnmergedTree = true)
         overview.performScrollToKey("sections")
         composeRule.waitUntil("Saved album artwork", 12_000) {
-            if (!art.isDisplayed()) return@waitUntil false
-            val pixels = art.captureToImage().toPixelMap()
+            if (!cover.isDisplayed()) return@waitUntil false
+            val pixels = cover.captureToImage().toPixelMap()
             val sky = pixels[pixels.width / 2, pixels.height / 6]
             sky.red - sky.blue > .25f
         }
@@ -2453,7 +2489,7 @@ class OfflineLibraryScreenTest {
         androidx.test.espresso.Espresso.pressBack()
         overview.performScrollToKey("sections")
         composeRule.onNodeWithTag("library-overview-Albums").assertIsDisplayed()
-        art.assertDoesNotExist()
+        cover.assertDoesNotExist()
         checkLibrary()
     }
 
@@ -2465,7 +2501,7 @@ class OfflineLibraryScreenTest {
         val database = AutPlayRuntime.database(context)
         val recordingId = LocalId.random().value
         database.catalogProjectionDao().upsertRecordings(listOf(recording(recordingId, "Offline sample")))
-        seedLibraryTrack(PROFILE, recordingId)
+        seedLibraryTrack(PROFILE, recordingId, onDevice = true)
         val artwork = "a".repeat(64)
         val metadata = """{"revision":1,"state":"READY","artwork_sha256":"$artwork"}"""
         database.trackMetadataDao().upsert(TrackMetadataEntity(PROFILE, TRACK, 1, metadata, artwork, 1))
@@ -2485,7 +2521,7 @@ class OfflineLibraryScreenTest {
         org.junit.Assert.assertTrue(database.catalogProjectionDao().releasesForProfile(PROFILE, 10).first().all { it.artworkTrackId == TRACK })
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-        openLibraryOverviewSection("Tracks")
+        openLibraryOverviewSection("Device")
         composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("library-track-$TRACK").fetchSemanticsNodes().isNotEmpty() }
         saveUiScreenshot("library-tracks")
         composeRule.onNodeWithTag("library-sort").performClick()
@@ -2513,7 +2549,11 @@ class OfflineLibraryScreenTest {
             grid.performScrollToNode(hasTestTag(prefix + entries[2].first))
             cards[2].assertIsDisplayed()
             org.junit.Assert.assertEquals(first.left, cards[2].getUnclippedBoundsInRoot().left)
-            composeRule.onNodeWithTag("library-downloads").assertDoesNotExist()
+            composeRule.onNodeWithTag("library-downloads").assertIsDisplayed().performClick()
+            composeRule.onNodeWithTag("downloads-list").assertIsDisplayed()
+            androidx.test.espresso.Espresso.pressBack()
+            composeRule.onNodeWithTag("library-downloads").assertIsDisplayed()
+            grid.assertIsDisplayed()
             composeRule.onNodeWithTag("library-import").assertDoesNotExist()
             saveUiScreenshot(if (section == "Albums") "library-albums" else "library-playlists")
             grid.performScrollToNode(hasTestTag(prefix + entries[1].first))
@@ -2550,13 +2590,13 @@ class OfflineLibraryScreenTest {
         composeRule.onNodeWithText("Morning Walk").performClick()
         composeRule.onNodeWithTag("collection-details").assertIsDisplayed()
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-        openLibraryOverviewSection("Tracks")
+        openLibraryOverviewSection("Device")
         composeRule.onNodeWithTag("library-sections").assertDoesNotExist()
         composeRule.onNodeWithTag("library-track-$TRACK").assertIsDisplayed()
         androidx.test.espresso.Espresso.pressBack()
         composeRule.onNodeWithTag("unified-search-query").performTextInput("unmatched")
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-        openLibraryOverviewSection("Tracks")
+        openLibraryOverviewSection("Device")
         composeRule.onNodeWithTag("library-track-$TRACK").assertIsDisplayed()
     }
 
@@ -2575,7 +2615,7 @@ class OfflineLibraryScreenTest {
         catalog.upsertReleases(listOf(requireNotNull(catalog.release(pages.album)).copy(title = album)))
         db.playlistDao().upsertPlaylist(requireNotNull(db.playlistDao().playlist(pages.playlist)).copy(name = playlist))
         val waveTracks = List(2) { index ->
-            val id = importPlayableSample("Wave song $index", artist = "Band $index", sample = "tone").value
+            val id = importPlayableSample("Wave song $index", artist = "Band $index", sample = "tone", wheelTrack = true).value
             db.trackMetadataDao().upsert(TrackMetadataEntity("legacy-unscoped", id, 1,
                 """{"revision":1,"state":"LOCAL","fields":{"moods":["calm"]}}""", null, System.currentTimeMillis()))
             id
@@ -2760,7 +2800,7 @@ class OfflineLibraryScreenTest {
                     }
                 }
                 waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-                openLibraryOverviewSection("Tracks")
+                openLibraryOverviewSection("Device")
                 tap("library-track-${tracks[0]}")
                 composeRule.waitUntil(15_000) { PlaybackRuntimeState.state.value.let { it.isPlaying && it.localUserTrackRefId == tracks[0] } }
                 val queue = requireNotNull(db.queueDao().activeSnapshotOnce())
@@ -2903,16 +2943,17 @@ class OfflineLibraryScreenTest {
         val heading = hasText(artist) and hasAnyAncestor(hasTestTag("home-playback-hero"))
         composeRule.onNode(heading).assertIsDisplayed()
         composeRule.onNodeWithText(strings.getString(R.string.artist_popular_playing, artist)).assertIsDisplayed()
-        composeRule.onNodeWithTag("home-close-wave").assertIsDisplayed()
+        composeRule.onNodeWithTag("home-return-my-wave").performScrollTo().assertIsDisplayed()
         saveUiScreenshot("artist-home")
-        composeRule.onNode(heading).performClick()
+        composeRule.onNode(heading).performScrollTo().performClick()
         composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("artist-header").fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNode(like and isSelected()).assertIsDisplayed()
         waitForNavigation(strings.getString(R.string.nav_home)).performClick()
-        composeRule.onNodeWithTag("home-close-wave").assert(isEnabled()).performClick()
+        composeRule.onNodeWithTag("home-return-my-wave").performScrollTo().assert(isEnabled()).performClick()
         try {
             composeRule.waitUntil(15_000) {
                 PlaybackRuntimeState.state.value.let { it.isPlaying && it.queueSnapshotId != snapshot.queueSnapshotId } &&
+                    composeRule.onAllNodesWithTag("home-return-my-wave").fetchSemanticsNodes().isEmpty() &&
                     composeRule.onAllNodesWithText(strings.getString(R.string.home_my_wave)).fetchSemanticsNodes().isNotEmpty()
             }
         } catch (failure: androidx.compose.ui.test.ComposeTimeoutException) {
@@ -2922,7 +2963,7 @@ class OfflineLibraryScreenTest {
         }
         val personal = requireNotNull(db.queueDao().activeSnapshotOnce())
         org.junit.Assert.assertTrue(app.autplay.application.recommendation.PersonalWaveSession.isPersonalQueue(personal.sourceContextId))
-        composeRule.onNodeWithTag("home-close-wave").assertDoesNotExist()
+        composeRule.onNodeWithTag("home-return-my-wave").assertDoesNotExist()
     }
 
     @Test
@@ -3518,7 +3559,7 @@ class OfflineLibraryScreenTest {
         val strings = localizedAppContext(context, AppLanguage.Russian)
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-        openLibraryOverviewSection("Tracks")
+        openLibraryOverviewSection("Device")
         val row = hasTestTag("library-track-${cool.value}")
         scrollLibraryTo(row)
         composeRule.onNode(row).performClick()
@@ -3666,7 +3707,7 @@ class OfflineLibraryScreenTest {
         val strings = localizedAppContext(context, AppLanguage.Russian)
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-        openLibraryOverviewSection("Tracks")
+        openLibraryOverviewSection("Device")
         val row = hasTestTag("library-track-$cool")
         composeRule.waitUntil(15_000) { composeRule.onAllNodes(row).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNode(row).performClick()
@@ -3720,7 +3761,7 @@ class OfflineLibraryScreenTest {
         val strings = localizedAppContext(context, AppLanguage.Russian)
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-        openLibraryOverviewSection("Tracks")
+        openLibraryOverviewSection("Device")
         val row = hasTestTag("library-track-$withArt")
         composeRule.waitUntil(15_000) { composeRule.onAllNodes(row).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNode(row).performClick()
@@ -3818,9 +3859,7 @@ class OfflineLibraryScreenTest {
         val waveQueue = requireNotNull(PlaybackRuntimeState.state.value.queueSnapshotId)
         node("persistent-mini-player").assertDoesNotExist()
         saveUiScreenshot("journey-wave")
-        val home = node("home-product-list")
-        home.performScrollToNode(hasTestTag("home-releases-section"))
-        composeRule.onNodeWithTag("home-releases-section").assertIsDisplayed()
+        node("home-product-list").assertIsDisplayed()
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
         openLibraryOverviewSection("Albums")
         shown("library-album:${pages.album}").performClick()
@@ -3842,11 +3881,11 @@ class OfflineLibraryScreenTest {
         awaitTrack(tracks.last())
 
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-        openLibraryOverviewSection("Tracks")
+        openLibraryOverviewSection("Device")
         shown("library-track-${tracks.last()}")
         shown("library-sort")
         back()
-        shown("library-favorites")
+        shown("library-liked-open")
         openLibraryOverviewSection("Playlists")
         shown("library-playlist:${pages.playlist}").performClick()
         shown("collection-listen").performClick()
@@ -4005,8 +4044,27 @@ class OfflineLibraryScreenTest {
         composeRule.onNodeWithText(strings.getString(R.string.portable_account_title)).assertDoesNotExist()
         saveUiScreenshot("settings-profile")
         back()
+        row("downloads").performScrollTo().performClick()
+        composeRule.onNodeWithTag("downloads-list").assertIsDisplayed()
+        val mobile = composeRule.onNodeWithContentDescription(strings.getString(R.string.settings_metered_downloads))
+        mobile.assertIsDisplayed().assertIsOff().performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodes(hasContentDescription(strings.getString(R.string.settings_metered_downloads)) and isOn())
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        saveUiScreenshot("settings-downloads")
+        back()
+        row("downloads").assertTextContains(strings.getString(R.string.settings_mobile_allowed))
+        row("downloads").performScrollTo().performClick()
+        mobile.assertIsOn().performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodes(hasContentDescription(strings.getString(R.string.settings_metered_downloads)) and isOff())
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        back()
+        row("downloads").assertTextContains(strings.getString(R.string.settings_mobile_disabled))
         row("settings-music").performScrollTo().performClick()
-        composeRule.onNodeWithContentDescription(strings.getString(R.string.settings_metered_downloads)).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription(strings.getString(R.string.settings_metered_downloads)).assertDoesNotExist()
         saveUiScreenshot("settings-music")
         composeRule.onNodeWithTag("settings-add-audio").performScrollTo().assertIsDisplayed()
         back()
@@ -4015,6 +4073,18 @@ class OfflineLibraryScreenTest {
         saveUiScreenshot("settings-sound")
         scenario?.onActivity { it.onBackPressedDispatcher.onBackPressed() }
         row("profile").assertExists()
+        row("settings-appearance").performScrollTo().performClick()
+        composeRule.onNodeWithTag("settings-theme-toggle").assertIsDisplayed()
+        saveUiScreenshot("settings-appearance")
+        back()
+        row("privacy-data").performScrollTo().performClick()
+        composeRule.onNodeWithText(strings.getString(R.string.settings_transfer)).assertExists()
+        saveUiScreenshot("settings-privacy")
+        back()
+        row("settings-about").performScrollTo().performClick()
+        row("settings-diagnostics").assertIsDisplayed()
+        saveUiScreenshot("settings-about")
+        back()
         back()
         composeRule.onNodeWithText(strings.getString(R.string.library_section_albums)).assertIsDisplayed()
 
@@ -4050,7 +4120,7 @@ class OfflineLibraryScreenTest {
 
     private fun openLibrary() {
         waitForNavigation(defaultStrings.getString(R.string.nav_library)).performClick()
-        openLibraryOverviewSection("Tracks")
+        openLibraryOverviewSection("Device")
         composeRule.onNodeWithTag("library-product-list").assertIsDisplayed()
         composeRule.onNode(
             hasText(defaultStrings.getString(R.string.library_section_offline)) and hasClickAction(),
@@ -4078,15 +4148,12 @@ class OfflineLibraryScreenTest {
 
     private fun switchLibraryTracks(liked: Boolean) {
         androidx.test.espresso.Espresso.pressBack()
-        composeRule.onNodeWithTag(if (liked) "library-favorites" else "library-tab-Tracks").performClick()
+        if (liked) composeRule.onNodeWithTag("library-liked-open").performClick()
+        else openLibraryOverviewSection("Device")
     }
 
     private fun openLibraryOverviewSection(section: String) {
-        if (section == "Tracks" || section == "Artists") {
-            composeRule.onNodeWithTag("library-tab-$section").assertIsDisplayed().performClick()
-            return
-        }
-        val tile = "library-overview-$section"
+        val tile = if (section == "Device") "library-device" else "library-overview-$section"
         composeRule.onNodeWithTag("library-overview-list").performScrollToKey("sections")
         composeRule.onNodeWithTag(tile).assertIsDisplayed().performTouchInput { click() }
     }
@@ -4100,7 +4167,7 @@ class OfflineLibraryScreenTest {
     }
 
     private fun assertEmptyLibrary() {
-        val empty = defaultStrings.getString(R.string.library_empty_body)
+        val empty = defaultStrings.getString(R.string.library_on_device_empty)
         scrollLibraryTo(hasText(empty))
         composeRule.onNodeWithText(empty).assertIsDisplayed()
         composeRule.onAllNodesWithTag("library-track-$TRACK").assertCountEquals(0)
@@ -4139,7 +4206,7 @@ class OfflineLibraryScreenTest {
         }.reversed()
     }
 
-    private suspend fun seedLibraryTrack(profileId: String, recordingId: String? = null) {
+    private suspend fun seedLibraryTrack(profileId: String, recordingId: String? = null, onDevice: Boolean = false) {
         val database = AutPlayRuntime.database(context)
         database.libraryDao().upsertTrackRef(
             UserTrackRefEntity(
@@ -4178,6 +4245,13 @@ class OfflineLibraryScreenTest {
                 serverProfileId = profileId,
             ),
         )
+        if (onDevice) {
+            val id = LocalId.random().value
+            database.localAudioDao().upsertDownloadIntent(DownloadIntentEntity(
+                id, TRACK, null, id, "USER_DOWNLOAD", "BEST_AVAILABLE", "VAULT_ONLY", "COMPLETED",
+                null, 1, 2, 2, serverProfileId = profileId,
+            ))
+        }
     }
 
     private fun recording(id: String, title: String) = RecordingProjectionEntity(

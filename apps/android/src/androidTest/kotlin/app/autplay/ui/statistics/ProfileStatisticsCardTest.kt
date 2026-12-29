@@ -38,6 +38,23 @@ class ProfileStatisticsCardTest {
     )
 
     @Test
+    fun emptyHistoryShowsDurationAndOneStatusWithoutRankings() {
+        val empty = snapshot.copy(listenedMs = 0L, topGenres = emptyList(), topTracks = emptyList(), topArtists = emptyList())
+        compose.setContent {
+            AutPlayTheme { OwnerProfileStatisticsCard(OwnerProfileStatisticsState(empty), {}) }
+        }
+        compose.onNodeWithText(context.getString(R.string.profile_stats_saved_history)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.statistics_duration_minutes, 0L)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.statistics_empty)).assertIsDisplayed()
+        listOf(
+            R.string.statistics_title, R.string.profile_stats_time_note,
+            R.string.profile_stats_rank_time, R.string.profile_stats_rank_plays,
+            R.string.profile_stats_top_genres, R.string.profile_stats_top_tracks, R.string.profile_stats_top_artists,
+            R.string.profile_stats_genres_empty, R.string.profile_stats_tracks_empty, R.string.profile_stats_artists_empty,
+        ).forEach { compose.onNodeWithText(context.getString(it)).assertDoesNotExist() }
+    }
+
+    @Test
     fun ownerCardShowsOnlySavedTimeAndThreeTopsWithWorkingRefresh() {
         var refreshes = 0
         compose.setContent {

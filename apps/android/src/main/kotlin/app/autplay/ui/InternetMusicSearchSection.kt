@@ -103,8 +103,14 @@ internal val InternetResultIndex = SemanticsPropertyKey<Int>("InternetResultInde
 internal class InternetMusicRows(
     val keys: List<String>,
     val header: @Composable () -> Unit,
+    val grouped: List<SearchTrackRow>?,
     val row: @Composable (Int) -> Unit,
-)
+) {
+    val libraryRows = grouped?.filter { it.sources.isEmpty() }
+
+    constructor(keys: List<String>, header: @Composable () -> Unit, row: @Composable (Int) -> Unit) :
+        this(keys, header, null, row)
+}
 
 private data class DownloadChoice(val candidateId: String, val receipt: String)
 
@@ -142,6 +148,11 @@ internal fun rememberInternetMusicRows(
     vaultTracks: List<VaultSearchUiItem> = emptyList(),
     onPlayVault: ((String) -> Unit)? = null,
     onPlayAcquired: ((String) -> Unit)? = null,
+    localTracks: List<CoreTrackUiItem> = emptyList(),
+    offlineTrackIds: Set<String> = emptySet(),
+    serverLinkedTrackIds: Set<String> = emptySet(),
+    onPlayLocal: ((String) -> Unit)? = null,
+    onAddMatch: ((SearchTrackRow) -> Unit)? = null,
 ): InternetMusicRows {
     val context = LocalContext.current
     val settings = if (session == null && searchBarClient == null) {
@@ -222,7 +233,15 @@ internal fun rememberInternetMusicRows(
             firstPreview = null
         }
     }
-    val candidates = search?.candidates.orEmpty()
+    val grouped = remember(search, localTracks, vaultTracks, offlineTrackIds, serverLinkedTrackIds) {
+        if (search == null) emptyList() else
+            mergeSearchTracks(localTracks, vaultTracks, search.candidates, offlineTrackIds, serverLinkedTrackIds)
+    }
+    val sourceRows = grouped.filter { it.sources.isNotEmpty() }
+    // The final page can prepend a provider. Remember the user's selection by its
+    // own identity for this attempt, independently of the first preview row.
+    val preferred = remember(key, attempt.operationId) { mutableStateListOf<SearchSourceKey>() }
+    val candidates = sourceRows.map { it.source(preferred, selections.keys) }
     val pending = search?.complete == false
     val header: @Composable () -> Unit = {
         Column(Modifier.fillMaxWidth().testTag("internet-music-results")
@@ -273,7 +292,7 @@ internal fun rememberInternetMusicRows(
         }.collectAsState(initial = InternetMusicWorkStatus()).value
     }
     dialog?.let { choice ->
-        if (candidates.none { it.id == choice.candidateId }) {
+        if (search.candidates.none { it.id == choice.candidateId }) {
             SideEffect { dialog = null }
         } else {
             val work = workFor(choice.candidateId, choice.receipt)
@@ -283,17 +302,25 @@ internal fun rememberInternetMusicRows(
             }
         }
     }
-    // The parser tolerates duplicate source IDs. Only the lazy list needs unique occurrence keys.
-    val keys = remember(search) {
+    // Keep the row's key when switching between providers of this recording.
+    val keys = remember(search, sourceRows) {
         val occurrences = mutableMapOf<String, Int>()
-        candidates.map { candidate ->
+        sourceRows.map { row ->
+            val candidate = row.sources.first()
             val occurrence = occurrences[candidate.id] ?: 0
             occurrences[candidate.id] = occurrence + 1
             "search:internet:${search.id}:$occurrence:${candidate.id}"
         }
     }
-    return InternetMusicRows(keys, header) { index ->
+    return InternetMusicRows(keys, header, grouped) { index ->
         val candidate = candidates[index]
+        val match = sourceRows[index]
+        val libraryPlay = match.play(onPlayLocal, onPlayVault)
+        val libraryStatus = match.tag?.let {
+            stringResource(searchSourceLabel(match.offline, match.serverLinked, match.serverPlayable))
+        }
+        val title = match.local?.title ?: match.vault?.title ?: candidate.title
+        val artist = match.local?.artist ?: match.vault?.artist ?: candidate.artist
         val firstRow = if (index == 0 && (awaitingDraw || SearchTiming.enabled)) {
             Modifier.drawWithContent {
                 drawContent()
@@ -306,13 +333,12 @@ internal fun rememberInternetMusicRows(
         } else Modifier
         if (!search.complete && candidate.actionSearchId == null) {
             AutPlayTrackRow(
-                title = candidate.title,
-                artist = candidate.artist,
-                trackId = null,
-                onPlay = null,
-                detail = "${candidate.provider} · ${candidate.durationMs / 60000}:${(candidate.durationMs / 1000 % 60).toString().padStart(2, '0')}",
+                title = title, artist = artist, trackId = match.trackId, onPlay = libraryPlay,
+                detail = libraryStatus ?: "${candidate.provider} · ${candidate.durationMs / 60000}:${(candidate.durationMs / 1000 % 60).toString().padStart(2, '0')}",
                 modifier = Modifier.testTag("internet-preview-${candidate.id}").then(firstRow),
-            ) {}
+            ) {
+                if (libraryStatus != null && onAddMatch != null) AddToPlaylistMenu { onAddMatch(match) }
+            }
         } else rowKey(key, search.id, candidate.id) {
             val receipt = candidate.actionSearchId ?: search.id
             val workId = selections[candidate.id] ?: receipt
@@ -333,8 +359,7 @@ internal fun rememberInternetMusicRows(
                 else -> null
             }
             val duration = "${candidate.durationMs / 60000}:${(candidate.durationMs / 1000 % 60).toString().padStart(2, '0')}"
-            val vaultTrack = remember(candidate, vaultTracks) { matchingVaultTrack(candidate, vaultTracks) }
-            val local = rememberTrackArtwork(vaultTrack?.localTrackId)
+            val local = rememberTrackArtwork(match.trackId)
             var visible by remember { mutableStateOf(false) }
             val latestReceipt by rememberUpdatedState(receipt)
             val own = covers.getOrPut(candidate.id) { SearchCover(candidate.id) }
@@ -367,21 +392,21 @@ internal fun rememberInternetMusicRows(
             val acquiredId = work.localTrackId
             val canDownload = profile != null && work.canDownload()
             val play: (() -> Unit)? = when {
-                vaultTrack != null && onPlayVault != null -> ({ onPlayVault(vaultTrack.id) })
+                libraryPlay != null -> libraryPlay
                 acquiredId != null && onPlayAcquired != null -> ({ onPlayAcquired(acquiredId) })
                 else -> null
             }
             AutPlayTrackRow(
-                title = candidate.title,
-                artist = candidate.artist,
+                title = title,
+                artist = artist,
                 trackId = null,
                 searchArtwork = local ?: rememberArtworkPainter(own.image ?: originalImage),
                 usesOriginalCover = originalImage != null,
                 onPlay = play,
-                detail = listOfNotNull(candidate.provider, duration, status,
+                detail = listOfNotNull(candidate.provider, duration, libraryStatus, status,
                     transfer?.let { it.fraction?.let { fraction -> progressPercent(fraction) } ?: transferredSize(it) }
                 ).joinToString(" · "),
-                emphasizeDetail = completed && !active && !downloading && work.downloadState !in setOf("FAILED", "PAUSED"),
+                emphasizeDetail = (match.offline || completed) && !active && !downloading && work.downloadState !in setOf("FAILED", "PAUSED"),
                 modifier = Modifier.onVisibilityChanged(minFractionVisible = 0.01f) { visible = it }
                     .testTag("internet-cover-$coverState-${candidate.id}")
                     .then(firstRow)
@@ -407,10 +432,14 @@ internal fun rememberInternetMusicRows(
                 }
                 if (play != null) {
                     IconButton(onClick = play) {
-                        AutPlayPlatformIcon(AutPlayIcon.Play, stringResource(R.string.library_play_track, candidate.title))
+                        AutPlayPlatformIcon(AutPlayIcon.Play, stringResource(R.string.library_play_track, title))
                     }
                 }
                 TrackActionsMenu(Modifier.testTag("source-actions-${candidate.id}")) { dismiss ->
+                    if (libraryStatus != null && onAddMatch != null) {
+                        DropdownMenuItem(text = { Text(stringResource(R.string.playlist_add_selected)) },
+                            onClick = { dismiss(); onAddMatch(match) })
+                    }
                     DropdownMenuItem(text = { Text(stringResource(R.string.music_add_vault)) },
                         enabled = !active && !completed && !failed && profile != null, onClick = { dismiss(); acquire(candidate.id, workId, false) })
                     DropdownMenuItem(text = { Text(stringResource(R.string.music_add_download)) },
@@ -422,6 +451,17 @@ internal fun rememberInternetMusicRows(
                                 retrySearch(true)
                             })
                     }
+                    match.sources.filter { it.id != candidate.id && (search.complete || it.actionSearchId != null) }
+                        .forEach { other ->
+                            DropdownMenuItem(text = { Text(stringResource(R.string.search_use_source, other.provider)) },
+                                modifier = Modifier.testTag("source-switch-${other.id}"),
+                                onClick = {
+                                    dismiss()
+                                    val choice = other.searchKey()
+                                    preferred.remove(choice)
+                                    preferred.add(0, choice)
+                                })
+                        }
                 }
             }
         }
@@ -435,13 +475,3 @@ internal fun rememberInternetMusicRows(
 private fun InternetMusicWorkStatus.canDownload(): Boolean =
     states.none { !it.isFinished } && (WorkInfo.State.FAILED !in states || WorkInfo.State.SUCCEEDED in states) &&
         downloadState !in setOf("REQUESTED", "QUEUED", "DOWNLOADING", "COMPLETED", "PAUSED")
-
-internal fun matchingVaultTrack(candidate: InternetMusicCandidate, tracks: List<VaultSearchUiItem>): VaultSearchUiItem? {
-    fun key(text: String?) = text?.trim()?.replace(Regex("\\s+"), " ")?.lowercase(java.util.Locale.ROOT)
-    if (candidate.durationMs <= 0 || candidate.title.isBlank() || candidate.artist.isBlank()) return null
-    return tracks.singleOrNull { row ->
-        val duration = row.durationMs ?: return@singleOrNull false
-        row.playable && duration > 0 && kotlin.math.abs(duration - candidate.durationMs) <= 2_000 &&
-            key(row.title) == key(candidate.title) && key(row.artist) == key(candidate.artist)
-    }
-}

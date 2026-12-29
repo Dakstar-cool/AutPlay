@@ -97,6 +97,7 @@ def verify_account_proof(
         "register",
         "claim",
         "reauth",
+        "deferred-logout",
         "backup",
         "password-change",
         "rotate",

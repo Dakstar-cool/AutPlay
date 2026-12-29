@@ -8,7 +8,13 @@ from uuid import UUID, uuid4
 
 import pytest
 from autplay.application.device_compatibility import DeviceCompatibilityService
-from autplay.domain.auth import AccessTokenClaims, AccountRole, InvalidAccessTokenError, Principal
+from autplay.domain.auth import (
+    AccessAuthenticationUnavailableError,
+    AccessTokenClaims,
+    AccountRole,
+    InvalidAccessTokenError,
+    Principal,
+)
 from autplay.domain.device_compatibility import DeviceCompatibilityError
 from autplay.entrypoints.device_compatibility_http import create_device_compatibility_router
 from autplay.runtime.http import install_error_handlers
@@ -25,6 +31,8 @@ class UnavailableService:
 
 
 def authenticate(token: str) -> tuple[Principal, AccessTokenClaims]:
+    if token == "synthetic-store-timeout":
+        raise AccessAuthenticationUnavailableError
     if token != "synthetic-valid-bearer":
         raise InvalidAccessTokenError()
     principal = Principal(UUID(int=1), UUID(int=2), UUID(int=3), AccountRole.USER)
@@ -45,6 +53,17 @@ def _client(service: DeviceCompatibilityService | None) -> TestClient:
     install_error_handlers(app)
     app.include_router(create_device_compatibility_router(service, authenticate=authenticate))
     return TestClient(app)
+
+
+def test_device_capabilities_does_not_reject_a_token_when_storage_times_out() -> None:
+    with _client(cast(DeviceCompatibilityService, UnavailableService())) as client:
+        response = client.get(
+            "/device-compatibility/v2/capabilities",
+            headers={"Authorization": "Bearer synthetic-store-timeout"},
+        )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "device_contract_unavailable"
+    assert "www-authenticate" not in response.headers
 
 
 @pytest.mark.parametrize("configured", [False, True])

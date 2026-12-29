@@ -26,7 +26,8 @@ import app.autplay.work.TrackMetadataWork
 import kotlinx.serialization.json.*
 
 @Composable
-internal fun rememberTrackArtwork(trackId: String?): Painter? = rememberArtworkPainter(rememberTrackArtworkBitmap(trackId))
+internal fun rememberTrackArtwork(trackId: String?, confirmedReleaseMbid: String? = null): Painter? =
+    rememberArtworkPainter(rememberTrackArtworkBitmap(trackId, confirmedReleaseMbid))
 
 @Composable
 internal fun rememberArtworkPainter(bitmap: android.graphics.Bitmap?): Painter? =
@@ -35,7 +36,7 @@ internal fun rememberArtworkPainter(bitmap: android.graphics.Bitmap?): Painter? 
 private val trackCoverSources = android.util.LruCache<String, app.autplay.data.local.dao.CoverSource>(512)
 
 @Composable
-internal fun rememberTrackArtworkBitmap(trackId: String?): android.graphics.Bitmap? {
+internal fun rememberTrackArtworkBitmap(trackId: String?, confirmedReleaseMbid: String? = null): android.graphics.Bitmap? {
     if (trackId == null) return null
     val context = LocalContext.current
     val activeSettings = artworkSettings() ?: return null
@@ -55,7 +56,7 @@ internal fun rememberTrackArtworkBitmap(trackId: String?): android.graphics.Bitm
         app.autplay.application.sync.ClientEventBinding(activeSettings.activeUserId, activeSettings.deviceId, activeSettings.activeServerProfileId) else null
     val cached = photo.sha?.takeUnless { it == MUZMO_PLACEHOLDER_ARTWORK_SHA256 }
         ?.let { rememberMetadataBitmap(profile, it, photo.ref, binding, photo.path) }
-    return cached ?: rememberCatalogBitmap(photo.releaseMbid)
+    return cached ?: rememberCatalogBitmap(confirmedReleaseMbid ?: photo.releaseMbid)
 }
 
 @Composable

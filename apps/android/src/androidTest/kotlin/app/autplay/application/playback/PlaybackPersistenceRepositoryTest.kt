@@ -50,6 +50,23 @@ class PlaybackPersistenceRepositoryTest {
         context.deleteDatabase(databaseName)
     }
 
+    @Test fun changedSelectionRollsBackTheWholeNestedQueueWrite() = runBlocking {
+        val repository = PlaybackPersistenceRepository(database)
+        database.libraryDao().upsertTrackRef(track(id(401), uuid(402)))
+        fun entries(seed: Int) = listOf(NewPlaybackQueueEntry(id(seed), id(401), "LIBRARY", "LOCAL_THEN_VAULT"))
+        repository.activateQueue(id(403), entries(404), "LIBRARY", null, null, "GENERAL", 1)
+        val previous = database.queueDao().activeSnapshotOnce()
+        val selection = AtomicLong(1)
+        val committed = repository.selectedQueues.activate(id(405), { selection.get() == 1L }) {
+            repository.activateQueue(id(405), entries(406), "LIBRARY", null, null, "GENERAL", 2)
+            selection.incrementAndGet()
+        }
+        assertEquals(false, committed)
+        assertEquals(previous, database.queueDao().activeSnapshotOnce())
+        assertNull(database.queueDao().snapshot(id(405).value))
+        assertNull(database.queueDao().entry(id(406).value))
+    }
+
     @Test fun myWaveReplacementRejectsChangedAuthorityWithoutWritingAndAcceptsOrdinaryQueues() = runBlocking {
         val repository = PlaybackPersistenceRepository(database)
         database.libraryDao().upsertTrackRef(track(id(401), uuid(402)))
@@ -116,6 +133,11 @@ class PlaybackPersistenceRepositoryTest {
             assertEquals("ALL", queue.snapshot.repeatMode)
             assertEquals("calm", PersonalWaveSession.restore(queue.snapshot.sourceContextId, owner)?.genre)
         }
+        val unfamiliar = state.copy(waveMode = null, genre = null, unfamiliarOnly = true)
+        requireNotNull(repo.activateOnlineCheckpoint(unfamiliar, owner) { it == id(2) })
+        val transferred = requireNotNull(repo.restoreActive())
+        assertTrue(transferred.entries.all { it.sourceOrigin == "WAVE" })
+        assertTrue(requireNotNull(PersonalWaveSession.restore(transferred.snapshot.sourceContextId, owner)).unfamiliarOnly)
         val stale = repo.activateOnlineCheckpoint(state, owner) {
             repo.activateQueue(id(453), listOf(NewPlaybackQueueEntry(id(454), id(1), "LIBRARY", "LOCAL_THEN_VAULT")),
                 "LIBRARY", null, profile, "GENERAL", 10)
@@ -155,6 +177,42 @@ class PlaybackPersistenceRepositoryTest {
         assertNull(requireNotNull(repo.prepareWaveContinuation(active, binding)).session.genre)
     }
 
+    @Test fun unsentPersonalWaveRestoresThePreviousSourceAndPositionUnlessSuperseded() = runBlocking {
+        val repo = PlaybackPersistenceRepository(database)
+        val library = CoreProductRepository(database)
+        val profile = uuid(481)
+        database.libraryDao().upsertTrackRef(track(id(1), uuid(11), profile))
+        suspend fun activate(type: String, source: String?) {
+            repo.activateQueue(LocalId.random(), listOf(NewPlaybackQueueEntry(
+                LocalId.random(), id(1), "LIBRARY", "LOCAL_THEN_VAULT",
+            )), type, source, profile, "GENERAL", 1, startPositionMs = 321)
+        }
+        for ((type, source) in listOf(
+            "USER" to PersonalWaveSession.start("GENERAL", genre = "rock").queueContext(null),
+            "LIBRARY" to ArtistPlayback("artist", "Artist", true).source(),
+        )) {
+            activate(type, source)
+            val prior = requireNotNull(repo.restoreActive())
+            val guard = requireNotNull(library.ordinaryPlaybackReplacementGuard(profile))
+            val wave = PersonalWaveSession.start("GENERAL")
+            repo.activateQueue(wave.id, listOf(NewPlaybackQueueEntry(
+                LocalId.random(), id(1), "WAVE", "LOCAL_THEN_VAULT",
+            )), "USER", wave.queueContext(null), profile, "GENERAL", 2, ordinaryReplacementGuard = guard)
+            repo.restoreAfterUnsentWave(wave.id, guard) { false }
+            assertEquals(wave.id.value, database.queueDao().activeSnapshotOnce()?.queueSnapshotId)
+            repo.restoreAfterUnsentWave(wave.id, guard) { true }
+            val restored = requireNotNull(repo.restoreActive())
+            assertEquals(prior.snapshot.queueSnapshotId, restored.snapshot.queueSnapshotId)
+            assertEquals(source, restored.snapshot.sourceContextId)
+            assertEquals(321L, restored.snapshot.currentPositionMs)
+            assertEquals(prior.entries, restored.entries)
+            activate("SEARCH", null)
+            val newer = database.queueDao().activeSnapshotOnce()
+            repo.restoreAfterUnsentWave(wave.id, guard) { true }
+            assertEquals(newer, database.queueDao().activeSnapshotOnce())
+        }
+    }
+
     @Test fun returningFromNamedWaveIgnoresLateRefillAndRespectsANewerSelection() = runBlocking {
         val repo = PlaybackPersistenceRepository(database)
         val library = CoreProductRepository(database)
@@ -189,6 +247,13 @@ class PlaybackPersistenceRepositoryTest {
             }.exceptionOrNull()
             assertEquals("WAVE_OWNER_CHANGED", failure?.message)
             assertEquals(named.id.value, database.queueDao().activeSnapshotOnce()?.queueSnapshotId)
+            // Invalidate only at the final check, after Room has written the replacement rows.
+            var checks = 0
+            val lateSelection = runCatching {
+                waves.start(binding, guard, true, { ++checks < 3 }) { _, _ -> response(467, 3, 4) }
+            }.exceptionOrNull()
+            assertEquals("WAVE_OWNER_CHANGED", lateSelection?.message)
+            assertEquals(original.snapshot, requireNotNull(repo.restoreActive()).snapshot)
             val general = requireNotNull(waves.start(binding, guard, true, beginWaveSelection(selection) { true }) { _, _ ->
                 response(464, 3, 4)
             })

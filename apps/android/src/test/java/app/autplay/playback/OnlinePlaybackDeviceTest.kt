@@ -174,6 +174,34 @@ class OnlinePlaybackDeviceTest {
         assertEquals(0, starts)
     }
 
+    @Test fun disconnectWhileCancellingAnAcquireCannotFallBackToLateOfflinePlay() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        var connected = true
+        var starts = 0
+        val device = OnlinePlaybackDevice(this, { binding(1) }, { uuid(20) }, { connected },
+            System::currentTimeMillis, { false }, {}, { starts++ }, { null }, { _, _ -> false },
+            { _, _, _, _ ->
+                entered.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    cancelled.complete(Unit)
+                    throw java.io.IOException("socket closed")
+                }
+            }, {},
+        )
+        device.start()
+        withTimeout(2_000) { entered.await() }
+        connected = false
+        device.cancelStart()
+        withTimeout(2_000) { cancelled.await() }
+        yield()
+        assertEquals(0, starts)
+        device.start()
+        assertEquals(1, starts)
+    }
+
     @Test fun rapidRestartsKeepAuthorizationPendingUntilOnlyTheLatestStartPlays() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         try {
@@ -247,6 +275,28 @@ class OnlinePlaybackDeviceTest {
             assertEquals(1, starts)
             assertEquals(1, requests)
         } finally { scope.cancel() }
+    }
+
+    @Test fun lossOfNetworkDuringCheckpointResumesOnlyTheCurrentSelection() = runBlocking {
+        for (superseded in listOf(false, true)) {
+            val owner = binding(1)
+            var connected = true
+            var current = true
+            var started = 0
+            val reading = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val device = OnlinePlaybackDevice(this, { owner }, { uuid(20) }, { connected },
+                System::currentTimeMillis, { false }, {}, { error("Unexpected default play") },
+                { reading.complete(Unit); release.await(); null }, { _, _ -> false },
+                { _, _, _, _ -> error("Disconnected player contacted Sona") }, {})
+            val attempt = checkNotNull(device.startWhile({ current }) { started++ })
+            withTimeout(2_000) { reading.await() }
+            connected = false
+            current = !superseded
+            release.complete(Unit)
+            attempt.join()
+            assertEquals(if (superseded) 0 else 1, started)
+        }
     }
 
     @Test fun offlinePlaybackNeverNeedsTheAccountLease() = runBlocking {

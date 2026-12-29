@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="profile_invitation_qr_description">QR-код приглашения для подключения</string>
-    <string name="profile_join_server">Подключиться к серверу AutPlay</string>
-    <string name="profile_account_invite_hint">Отсканируйте QR-код приглашения или откройте файл .autplayinvite. Секрет хранится только до завершения регистрации.</string>
-    <string name="profile_account_invite_document">Документ приглашения в аккаунт</string>
+    <string name="profile_join_server">Приглашение на сервер</string>
+    <string name="profile_account_invite_hint">Секрет приглашения хранится только до конца регистрации.</string>
+    <string name="profile_account_invite_document">Текст приглашения</string>
     <string name="profile_account_invite_manual_hint">Введённое приглашение не сохраняется.</string>
-    <string name="profile_account_scan_qr">Сканировать QR-код</string>
-    <string name="profile_account_open_file">Открыть файл</string>
+    <string name="profile_account_scan_qr">Сканировать приглашение</string>
+    <string name="profile_account_open_file">Открыть файл .autplayinvite</string>
     <string name="profile_account_check_invite">Проверить приглашение</string>
     <string name="profile_account_verify_server">Проверьте сервер перед отправкой секрета приглашения.</string>
     <string name="profile_account_create_connect">Создать аккаунт и подключиться</string>
@@ -38,7 +38,6 @@
     <string name="training_consent_summary">Участие в улучшении рекомендаций</string>
     <string name="profile_share_contact_title">Отправить карточку контакта AutPlay</string>
     <string name="profile_share_account_title">Отправить приглашение AutPlay</string>
-    <string name="settings_theme">Тема</string>
     <string name="settings_switch_to_light">Включить светлую тему</string>
     <string name="settings_switch_to_dark">Включить тёмную тему</string>
 </resources>

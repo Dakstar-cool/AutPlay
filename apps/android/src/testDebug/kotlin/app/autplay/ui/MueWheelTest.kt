@@ -6,6 +6,7 @@ import app.autplay.application.recommendation.HomeWheelSuggestions
 import app.autplay.application.recommendation.HomeWheelTaste
 import app.autplay.application.recommendation.MueWheel
 import app.autplay.application.recommendation.PersonalWaveSession
+import app.autplay.application.recommendation.PlaylistThemes
 import app.autplay.application.recommendation.WaveActivities
 import app.autplay.application.recommendation.WaveActivitySignal
 import org.junit.Assert.*
@@ -15,8 +16,29 @@ class MueWheelTest {
     private val aggressive = "aggressive"
     private val pair = "mue:aggressive+genre:rock"
     private val triple = "mue:aggressive+running+genre:rock"
-    private fun mix(id: String) = HomeWheelMix(id, null, setOf("track1","track2"))
+    private fun mix(id: String) = HomeWheelMix(id, null, setOf("track1","track2"), durationMs = 3_600_000L)
     private val all = (MueWheel.axes + MueWheel.branches.keys).associateWith(::mix)
+
+    @Test fun allPairAndTripleNamesAreSearchableWithoutRootsOrArtworkInBothLanguages() {
+        val branches = all.filterKeys { it in MueWheel.branches }
+        assertTrue(MueWheel.roots(12, HomeWheelSuggestions(mixes = branches)).isEmpty())
+        val names = PlaylistThemes.searchNames(branches.keys)
+        assertEquals(mapOf(2 to 40, 3 to 47), names.keys.groupingBy { MueWheel.branches.getValue(it).size }.eachCount())
+        val playlists = PlaylistThemes.Index(emptyMap())
+        for (russian in listOf(true, false)) {
+            // Resolve every label and run the actual query before asking the UI to decode any signs.
+            val titles = branches.keys.associateWith { id ->
+                val title = requireNotNull(PlaylistThemes.label(id, russian)) { id }
+                assertTrue(title.isNotBlank())
+                assertTrue(title, id in WaveActivities.search(title.uppercase(), names))
+                assertFalse(title, playlists.direct(title).any { it in MueWheel.branches })
+                title
+            }
+            val art = loadPulseSigns(russian)
+            for ((id, title) in titles) assertEquals(id, art.getValue(MueWheel.sign(id)).title, title)
+        }
+        assertEquals(setOf("rock"), playlists.direct("Heavy Rock"))
+    }
 
     @Test fun eachChipOwnsBothSidesAcrossLocalesReorderingAndLevelChanges() {
         val ru = loadPulseSigns(true)

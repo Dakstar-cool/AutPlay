@@ -4,6 +4,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from threading import Barrier
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -29,10 +30,18 @@ from autplay.entrypoints.wave_answers_http import wave_answers_router
 from autplay.runtime.http import ApiError, install_error_handlers
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from psycopg import Connection
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 from .conftest import DatabaseHarness
+from .test_core_invariants import (
+    _append_applied_auto_match,
+    _insert_recording,
+    _insert_user,
+    _insert_user_track_ref,
+    _prepare_active_policy,
+)
 from .test_resource_admission_runtime import AdmissionHarness, admission
 from .test_wave_answer_authority import _library
 
@@ -181,6 +190,34 @@ def test_reject_ambiguous_or_private_inputs_before_write(admission: AdmissionHar
     epoch = str(_bind(admission, owner))
     headers = {"Content-Type": "application/json", _EPOCH: epoch}
     with TestClient(app) as client:
+        page = f"{_ROOT}/page"
+        for invalid in (
+            client.request("GET", _ROOT, content=b"{}"),
+            client.get(_ROOT + "?profile=private"),
+            client.get(_ROOT, headers={"Content-Encoding": "gzip"}),
+            client.post(page + "?profile=private", json={"offset": 0}),
+            client.post(
+                page,
+                json={"offset": 0},
+                headers={"Content-Type": "application/json;charset=latin1"},
+            ),
+            client.post(
+                page,
+                json={"offset": 0},
+                headers={"Content-Type": "application/json;charset=utf-8;charset=utf-8"},
+            ),
+        ):
+            assert invalid.status_code == 400
+            assert "no-store" in invalid.headers["Cache-Control"]
+            assert "AutPlay-Wave-Result" not in invalid.headers and "private" not in invalid.text
+        assert (
+            client.post(
+                page,
+                content=b'{"offset":0}'.ljust(8192),
+                headers={"Content-Type": 'application/json; charset="UTF-8"'},
+            ).status_code
+            == 200
+        )
         for values in (
             (),
             (epoch, epoch),
@@ -272,22 +309,54 @@ def test_failed_receipt_rolls_back_state(admission: AdmissionHarness) -> None:
     assert service.write(owner, request, epoch)[0] is WaveAnswerStatus.APPLIED
 
 
-def test_reset_is_scoped_including_shared_event_ids(admission: AdmissionHarness) -> None:
-    first, a, _ = _library(admission)
-    other, b, _ = _library(admission)
+def test_reset_is_scoped_including_shared_recording_and_event_ids(
+    admission: AdmissionHarness, database_connection: Connection[Any]
+) -> None:
+    first, recording, _ = _library(admission)
+    other = admission.actor()
+    # Give both profiles legitimate access to the exact same recording and theme.
+    db = database_connection
+    matcher, calibrator, threshold = _prepare_active_policy(db, _insert_user(db, role="OWNER"))
+    ref = _insert_user_track_ref(db, other.user_id)
+    _append_applied_auto_match(
+        db,
+        user_id=other.user_id,
+        user_track_ref_id=ref,
+        selected_recording_id=recording,
+        second_recording_id=_insert_recording(db, "Alternative"),
+        matcher=matcher,
+        calibrator=calibrator,
+        threshold=threshold,
+    )
+    db.execute(
+        "INSERT INTO library.library_entry (user_id,user_track_ref_id,source,availability_status) "
+        "VALUES (%s,%s,'LOCAL','LOCAL')",
+        (other.user_id, ref),
+    )
+    db.commit()
     service = WaveAnswers(admission.sessions)
-    original = _answer(a)
-    another = replace(original, recording_id=str(b), choice="PARTIAL")
+    original = _answer(recording)
+    another = replace(original, choice="PARTIAL")
+    target = WaveAnswerTarget(str(recording), original.theme)
     first_epoch, other_epoch = _bind(admission, first), _bind(admission, other)
     assert service.write(first, original, first_epoch)[0] is WaveAnswerStatus.APPLIED
+    assert service.read(other, target) is None
+    assert service.page(other, 0) == ([], None)
     assert service.write(other, another, other_epoch)[0] is WaveAnswerStatus.APPLIED
+    for actor, expected in ((first, original), (other, another)):
+        state = WaveAnswerState(1, expected)
+        assert service.read(actor, target) == state
+        assert service.page(actor, 0) == ([state], None)
     MusicAccountReset(admission.sessions).start(first, uuid4(), None)
     with pytest.raises(WaveAnswerAccessDenied):
         service.write(first, original, first_epoch)
     with admission.sessions() as s:
         assert s.scalars(select(WaveAnswerRow.user_id)).all() == [other.user_id]
         assert s.scalars(select(WaveAnswerReceiptRow.user_id)).all() == [other.user_id]
-    assert service.write(other, another, other_epoch)[0] is WaveAnswerStatus.REPLAY
+    assert service.write(other, another, other_epoch) == (
+        WaveAnswerStatus.REPLAY,
+        WaveAnswerState(1, another),
+    )
 
 
 def test_write_requires_this_devices_current_bound_journal(admission: AdmissionHarness) -> None:

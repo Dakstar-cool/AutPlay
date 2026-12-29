@@ -26,7 +26,7 @@ _HISTORY = text("""
                j.payload->'track'->>'title' AS title, j.payload->'track'->>'artist' AS artist,
                NULL AS scope, NULL AS evidence_url
         FROM jobs.job j
-        WHERE j.user_id = :owner AND j.job_type = :release_job
+        WHERE j.user_id = :owner AND j.job_type IN (:release_job, 'music.personal-release.track')
           AND j.schema_version = :release_version
           AND j.state = 'COMPLETED' AND j.checkpoint->>'result' = 'PUBLISHED'
           AND j.completed_at BETWEEN :cutoff AND :now

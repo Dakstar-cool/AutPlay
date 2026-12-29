@@ -34,6 +34,7 @@ from autplay.application.artist_portraits import (
     deezer_artist_link,
     wikidata_portrait,
 )
+from autplay.application.artist_release_index import ArtistReleaseIndex
 from autplay.application.music_library import MusicError
 from autplay.domain.auth import Principal
 from autplay.domain.catalog_artwork import commons_thumbnail, discogs_thumbnail, image_url
@@ -69,11 +70,13 @@ class MusicDiscoveryService:
         page_cache: CatalogPageCache | None = None,
         read_public: Callable[[Principal, str], bytes | None] | None = None,
         discogs_search: bool = False,
+        release_index: ArtistReleaseIndex | None = None,
     ) -> None:
         self.provider_factory = provider_factory
         self.page_cache = page_cache
         self.read_public = read_public
         self.discogs_search = discogs_search
+        self.release_index = release_index
         self._artwork_prefetch_slots = BoundedSemaphore(1)
 
     def _image(self, principal: Principal, url: str) -> bytes | None:
@@ -562,7 +565,7 @@ class MusicDiscoveryService:
             prior_cursor: object = -1
             for _ in range(4):
                 try:
-                    updated = cache.update(key, refresh, pending=pending)
+                    updated = cache.update(key, refresh, pending=pending, ttl=timedelta(hours=6))
                 except MetadataProviderError:
                     return
                 cursor = updated.get("delta_offset")
@@ -584,7 +587,7 @@ class MusicDiscoveryService:
             else:
                 data, observed = saved
                 due = pending(data) or (
-                    "retry_at" not in data and datetime.now(UTC) - observed >= timedelta(hours=12)
+                    "retry_at" not in data and datetime.now(UTC) - observed >= timedelta(hours=6)
                 )
             view = artist_overview_view(data, known_baseline)
             rows: list[object] = [{"entity_type": "artist", "entity_id": str(artist)}]
@@ -595,6 +598,21 @@ class MusicDiscoveryService:
             self._observe_cards(principal, rows, schedule)
             if due and cache is not None:
                 schedule(update_saved)
+            if self.release_index is not None and self.read_public is not None:
+                try:
+                    view.update(
+                        self.release_index.supplement(
+                            artist,
+                            data,
+                            lambda: self._public_document(
+                                principal,
+                                f"https://musicbrainz.org/ws/2/artist/{artist}?inc=url-rels&fmt=json",
+                            ),
+                            schedule,
+                        )
+                    )
+                except Exception:
+                    logging.getLogger(__name__).warning("Supplementary release cache unavailable")
             return {
                 **view,
                 "artist_mbid": str(artist),

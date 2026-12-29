@@ -9,7 +9,7 @@ from typing import cast
 from uuid import UUID
 
 from sqlalchemy import exists, func, select, text, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
@@ -30,6 +30,7 @@ from autplay.ports.auth import (
     NewSession,
 )
 from autplay.ports.portable_access import PortableAccessReader
+from autplay.runtime.database_failures import transient_database_failure
 
 from .device_identifier_reservations import device_v2_identifier_reserved
 from .device_platform_evidence import device_has_macos_evidence
@@ -313,6 +314,10 @@ class SqlAlchemyAuthRepository:
             )
         except OperationalError, PoolTimeoutError:
             raise AccessAuthenticationUnavailableError from None
+        except DBAPIError as error:
+            if transient_database_failure(error) is not None:
+                raise AccessAuthenticationUnavailableError from None
+            raise
 
     def _load_active_principal(
         self,

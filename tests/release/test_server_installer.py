@@ -227,10 +227,12 @@ def test_release_packager_emits_both_apks_and_the_server_installer() -> None:
     assert "installer.zip" in packager
     assert "compose.public-edge.yaml" in packager
     assert "compose.discogs.yaml" in packager
+    assert "compose.jamendo.yaml" in packager
     assert "compose.r15-capture.yaml" in packager
     installer_copy_loop = packager.split("foreach ($composeInput in @(", 1)[1]
     for overlay in (
         "$composeDiscogs,",
+        "$composeJamendo,",
         "$composeDispatchB,",
         "$composeDispatchMetadataB,",
         "$composeR15Capture,",

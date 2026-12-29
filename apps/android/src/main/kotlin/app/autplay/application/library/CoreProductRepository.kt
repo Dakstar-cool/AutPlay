@@ -48,12 +48,21 @@ class CoreProductRepository(
     ): Flow<List<CoreLibraryEntrySummary>> {
         require(limit > 0)
         return database.libraryDao().browseLibrary(effectiveProfile(profileId), if (limit == Int.MAX_VALUE) -1 else limit, removed)
-            .mapLatest { rows -> withContext(Dispatchers.Default) { withoutPortablePreferenceReplays(rows, ownerUserId).map { row ->
-                val names = trackNames(row.nameInput, row.artistName, row.title, row.hasTitle, row.hasArtist,
-                    row.cleanSourceTitle, row.cleanSourceArtist,
-                    projectedSourceTitle = row.projectedSourceTitle, displayOnly = true)
-                row.copy(title = names.title, artistName = names.artist)
-            } } }
+            .mapLatest { rows -> withContext(Dispatchers.Default) {
+                val entries = rows.map { row ->
+                    val names = trackNames(row.nameInput, row.artistName, row.title, row.hasTitle, row.hasArtist,
+                        row.cleanSourceTitle, row.cleanSourceArtist,
+                        projectedSourceTitle = row.projectedSourceTitle, displayOnly = true)
+                    CoreLibraryEntrySummary(
+                        row.localLibraryEntryId, row.localUserTrackRefId, names.title, names.artist,
+                        row.addedAtMs, row.availabilityStatus, row.removed, row.serverPlaybackCandidate,
+                        row.loved, row.onDevice, row.serverUserTrackRefId, row.preferenceOnly, row.likedAtMs,
+                        row.genre, row.serverProfileId, row.serverRecordingId,
+                    )
+                }
+                // Removed saves still have independent restoration commands.
+                if (removed) entries else libraryRecordings(withoutPortablePreferenceReplays(entries, ownerUserId))
+            } }
     }
 
     fun recentlyAdded(profileId: String?, limit: Int = 12): Flow<List<CoreHomeTrackSummary>> {
@@ -195,14 +204,15 @@ class CoreProductRepository(
             val summaries = editions.map { (id, rows) ->
                 val edition = rows.first()
                 CoreReleaseSummary(legacyIds[id] ?: editionTargetId(id), edition.album, edition.albumArtist,
-                    edition.releaseDate, rows.size, coverTracks[id], mbid = edition.releaseMbid)
+                    edition.releaseDate, rows.size, coverTracks[id], mbid = edition.releaseMbid, releaseGroup = edition.releaseGroupId)
             }
             (groups.filterNot { it.group.provider == "MUSICBRAINZ" && it.group.releaseId in matched }
                 .map { album -> CoreReleaseSummary(album.group.stableId, album.group.title, album.group.albumArtist,
                     album.group.releaseDate, album.members.size, album.artworkTrackId,
                     mbid = album.group.releaseId.takeIf { album.group.provider == "MUSICBRAINZ" }) } +
                 summaries + canonical.filterNot { it.release.serverReleaseId in editions }.map { (release, artworkTrackId) ->
-                    CoreReleaseSummary(release.localReleaseId, release.title, release.displayArtist, release.releaseDateText, artworkTrackId = artworkTrackId)
+                    CoreReleaseSummary(release.localReleaseId, release.title, release.displayArtist, release.releaseDateText,
+                        artworkTrackId = artworkTrackId, releaseGroup = release.serverReleaseGroupId)
                 }).sortedWith(compareByDescending<CoreReleaseSummary> { it.releaseDateText }
                 .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }.thenBy { it.stableId })
         }
@@ -499,16 +509,23 @@ class CoreProductRepository(
             .map { CorePlaylistOrderEntry(it.entryId, it.trackRefId, it.unavailable) }
         val count = if (completeOrder || order.size < PLAYLIST_PAGE_SIZE) order.size else dao.activeEntryCount(localPlaylistId)
         val resolved = if (completeOrder) viewport.aroundAnchor(order).pages(order.size).flatMap { order.page(it) } else order
-        val loaded = resolvePlaylistRows(resolved.filter { it.localPlaylistEntryId !in previewRows }, profile)
+        val loaded = resolvePlaylistRows(resolved.filter {
+            previewRows[it.localPlaylistEntryId]?.localUserTrackRefId != it.localUserTrackRefId
+        }, profile)
             .associateBy { it.localPlaylistEntryId }
         val rows = resolved.map { entry ->
-            val row = previewRows[entry.localPlaylistEntryId] ?: loaded.getValue(entry.localPlaylistEntryId)
+            val row = loaded[entry.localPlaylistEntryId] ?: previewRows.getValue(entry.localPlaylistEntryId)
             row.copy(unavailable = entry.unavailable)
         }
+        val artwork = if (completeOrder) {
+            firstPlaylistArtwork { trackArtwork, size ->
+                dao.playlistArtworkCandidates(localPlaylistId, profile, trackArtwork, MUZMO_PLACEHOLDER_ARTWORK_SHA256, size)
+            }
+        } else rows.preferredPlaylistArtwork()
         CorePlaylistDetail(
             localPlaylistId, playlist.name, playlist.description, playlist.playlistType, rows,
-            artworkTrackId = if (completeOrder) dao.firstArtworkTrack(localPlaylistId, profile)
-                else rows.firstOrNull { it.hasArtwork }?.localUserTrackRefId,
+            artworkTrackId = artwork?.trackId,
+            artworkReleaseMbid = artwork?.releaseMbid,
             order = order,
             totalEntries = count,
         )
@@ -526,7 +543,7 @@ class CoreProductRepository(
             .map { CorePlaylistOrderEntry(it.entryId, it.trackRefId, it.unavailable) }
         val entries = resolvePlaylistRows(order, profile)
         return CorePlaylistDetail(localPlaylistId, playlist.name, playlist.description, playlist.playlistType,
-            entries, entries.firstOrNull { it.hasArtwork }?.localUserTrackRefId, order)
+            entries, entries.preferredPlaylistArtwork()?.trackId, order)
     }
 
     private suspend fun resolvePlaylistRows(entries: List<CorePlaylistOrderEntry>, profile: String): List<CorePlaylistDetailEntry> {
@@ -549,10 +566,14 @@ class CoreProductRepository(
                 val metadataRow = metadata[trackId]
                 val overlay = metadataRow?.let { runCatching { it.decoded() }.getOrNull() }
                 val names = overlay.names(track?.rawTitle ?: recording?.title, track?.rawArtist ?: recording?.displayArtist)
-                val hasArtwork = track != null && track.deletedAtMs == null &&
-                    (metadataRow?.artworkSha256 != null || overlay?.text("mb_release_id") != null)
+                // A verified edition can be present without an applied mb_release_id field.
+                val available = track != null && track.deletedAtMs == null
+                val release = if (available) overlay?.playlistArtworkRelease() else null
                 CorePlaylistDetailEntry("", trackId, names.title, names.artist, recording?.durationMs ?: track?.rawDurationMs,
-                    unavailable = false, hasArtwork = hasArtwork)
+                    unavailable = false, hasTrackArtwork = available && metadataRow?.artworkSha256?.let {
+                        it != MUZMO_PLACEHOLDER_ARTWORK_SHA256
+                    } == true,
+                    artworkReleaseMbid = release)
             }
             entries.map { entry ->
                 currentCoroutineContext().ensureActive()
@@ -645,7 +666,57 @@ internal fun withoutPortablePreferenceReplays(
     return entries.filterNot { it.preferenceOnly && it.serverUserTrackRefId in projectedChildren }
 }
 
-typealias CoreLibraryEntrySummary = app.autplay.data.local.dao.LibraryBrowseRow
+data class CoreLibraryEntrySummary(
+    val localLibraryEntryId: String?,
+    val localUserTrackRefId: String,
+    val title: String?,
+    val artistName: String?,
+    val addedAtMs: Long,
+    val availabilityStatus: String,
+    val removed: Boolean,
+    val serverPlaybackCandidate: Boolean,
+    val loved: Boolean = false,
+    val onDevice: Boolean = false,
+    val serverUserTrackRefId: String? = null,
+    val preferenceOnly: Boolean = false,
+    val likedAtMs: Long? = null,
+    val genre: String? = null,
+    val serverProfileId: String = "legacy-unscoped",
+    val serverRecordingId: String? = null,
+    // Original references stay distinct for edits, playlist membership and search.
+    val sources: List<CoreLibraryEntrySummary> = emptyList(),
+) {
+    fun includes(ref: String): Boolean = localUserTrackRefId == ref || sources.any { it.localUserTrackRefId == ref }
+}
+
+/** Only combine confirmed identities. Retain the newest position and use the best available source. */
+internal fun libraryRecordings(rows: List<CoreLibraryEntrySummary>): List<CoreLibraryEntrySummary> {
+    val positions = HashMap<Pair<String, String>, Int>()
+    val copies = mutableMapOf<Int, MutableList<CoreLibraryEntrySummary>>()
+    val distinct = ArrayList<CoreLibraryEntrySummary>(rows.size)
+    for (row in rows) {
+        val recording = row.serverRecordingId?.takeIf { it.isNotBlank() && !row.removed }
+        val index = recording?.let { positions.getOrPut(row.serverProfileId to it) { distinct.size } }
+        if (index == null || index == distinct.size) distinct.add(row)
+        else copies.getOrPut(index) { mutableListOf(distinct[index]) }.add(row)
+    }
+    val priority = compareBy<CoreLibraryEntrySummary>(
+        { it.onDevice }, { it.serverPlaybackCandidate && it.availabilityStatus == "VAULT" },
+        { it.serverPlaybackCandidate }, { it.loved }, { it.localLibraryEntryId != null },
+    )
+    for ((index, group) in copies) {
+        val source = group.maxWith(priority)
+        val favorite = group.filter { it.loved }.maxByOrNull { it.likedAtMs ?: Long.MIN_VALUE }
+        distinct[index] = source.copy(
+            addedAtMs = group.first().addedAtMs,
+            loved = favorite != null,
+            likedAtMs = favorite?.likedAtMs,
+            genre = favorite?.genre ?: group.firstNotNullOfOrNull { it.genre },
+            sources = group,
+        )
+    }
+    return distinct
+}
 data class CoreHomeTrackSummary(
     val stableId: String,
     val title: String?,
@@ -750,6 +821,8 @@ data class CorePlaylistDetail(
         CorePlaylistOrderEntry(it.localPlaylistEntryId, it.localUserTrackRefId, it.unavailable)
     },
     val totalEntries: Int = order.size,
+    // Keep the header independent of the current viewport when a page is evicted.
+    val artworkReleaseMbid: String? = entries.firstOrNull { it.localUserTrackRefId == artworkTrackId }?.artworkReleaseMbid,
 ) {
     val rowsById: Map<String, CorePlaylistDetailEntry> = entries.associateBy { it.localPlaylistEntryId }
 }
@@ -761,7 +834,8 @@ data class CorePlaylistDetailEntry(
     val artistName: String?,
     val durationMs: Long?,
     val unavailable: Boolean,
-    val hasArtwork: Boolean = false,
+    val hasTrackArtwork: Boolean = false,
+    val artworkReleaseMbid: String? = null,
 )
 
 data class CoreTechnicalDetails(

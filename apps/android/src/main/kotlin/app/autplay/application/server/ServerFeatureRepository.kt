@@ -78,6 +78,7 @@ data class RemoteLibraryEntry(
     val title: String? = null,
     val artist: String? = null,
     val durationMs: Long? = null,
+    val album: String? = null,
 )
 
 data class RemotePlaylist(
@@ -505,9 +506,11 @@ class ServerFeatureRepository(
         musicPost("/artist-onboarding/finish", WelcomeArtist.choices(selected, requireMinimum))
     }
 
-    internal suspend fun playlistThemes(titles: JsonObject): JsonObject =
-        musicPost("/artist-onboarding/playlist-themes", buildJsonObject { put("titles", titles) })
-            .getValue("playlists").jsonObject
+    internal suspend fun playlistThemes(titles: JsonObject, readOnly: Boolean): JsonObject =
+        musicPost("/artist-onboarding/playlist-themes", buildJsonObject {
+            put("titles", titles)
+            if (readOnly) put("read_only", true)
+        }).getValue("playlists").jsonObject
 
     internal suspend fun wheelProfile(): JsonObject = try {
         authorized(Request.Builder().url("$apiBaseUrl/artist-onboarding/wheel-profile").get().build()).jsonObject
@@ -787,23 +790,36 @@ class ServerFeatureRepository(
         return version
     }
 
-    internal suspend fun subscribedArtists(): List<String> {
-        val result = mutableListOf<String>()
+    internal suspend fun subscribedArtists(): List<String> = releaseArtistPages(false).keys.toList()
+
+    /** Confirmed MusicBrainz IDs only. Listening is never a write to the follow list. */
+    internal suspend fun releaseAudience(): Map<String, Boolean> = releaseArtistPages(true)
+
+    private suspend fun releaseArtistPages(includeListening: Boolean): Map<String, Boolean> {
+        val result = linkedMapOf<String, Boolean>()
+        val path = if (includeListening) "artist-release-audience" else "artist-subscriptions"
         var after: String? = null
+        var previous = ""
         do {
-            val url = "$apiBaseUrl/music/discovery/artist-subscriptions".toHttpUrl().newBuilder()
+            val url = "$apiBaseUrl/music/discovery/$path".toHttpUrl().newBuilder()
             after?.let { url.addQueryParameter("after", it) }
             val response = authorized(Request.Builder().url(url.build()).build()).jsonObject
             val page = response.getValue("artists").jsonArray
             require(page.size <= 100)
             for (entry in page) {
-                val id = catalogueUuid(entry.jsonPrimitive.content)
-                require(id > result.lastOrNull().orEmpty())
-                result.add(id)
+                val artist = if (includeListening) entry.jsonObject else null
+                val id = catalogueUuid((artist?.getValue("artist_mbid") ?: entry).jsonPrimitive.content)
+                require(id > previous)
+                previous = id
+                result[id] = if (artist == null) true else {
+                    val flag = artist.getValue("subscribed").jsonPrimitive
+                    require(!flag.isString)
+                    requireNotNull(flag.booleanOrNull)
+                }
             }
             val cursor = response.getValue("next")
             after = if (cursor == JsonNull) null else catalogueUuid(cursor.jsonPrimitive.content)
-            require(after == null || (page.size == 100 && after == result.last()))
+            require(after == null || (page.size == 100 && after == previous))
         } while (after != null)
         return result
     }
@@ -931,6 +947,7 @@ class ServerFeatureRepository(
                     recordingId = value.optionalString("recording_id", UUID_TEXT_LENGTH),
                     title = value.optionalString("title", MAX_DISPLAY_TEXT),
                     artist = value.optionalString("artist", MAX_DISPLAY_TEXT),
+                    album = value.optionalString("album", MAX_DISPLAY_TEXT),
                     durationMs = (value["duration_ms"] as? JsonPrimitive)?.longOrNull,
                     userTrackRefId = value.requiredString("user_track_ref_id", UUID_TEXT_LENGTH),
                     source = value.requiredString("source", MAX_SHORT_TEXT),
@@ -1282,6 +1299,9 @@ class ServerFeatureRepository(
                 .build(),
         ).jsonObject
         if (wave != null) {
+            if (wave.unfamiliarOnly) {
+                require(root["unfamiliar_only"] == JsonPrimitive(true)) { "SERVER_RESPONSE_INVALID" }
+            }
             val requestId = root.requiredString("recommendation_request_id", UUID_TEXT_LENGTH)
             require(root.requiredArray("items", limit).all {
                 it.requiredString("recommendation_request_id", UUID_TEXT_LENGTH) == requestId
@@ -1301,6 +1321,7 @@ class ServerFeatureRepository(
         put("pipeline_key", "cpu-baseline")
         put("pipeline_version", JsonNull)
         put("shadow", false)
+        if (wave?.unfamiliarOnly == true) put("unfamiliar_only", true)
         if (!excludedRecordingIds.isNullOrEmpty()) {
             put("exclude_recording_ids", JsonArray(excludedRecordingIds.map(::JsonPrimitive)))
         }

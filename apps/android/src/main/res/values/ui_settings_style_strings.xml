@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="profile_invitation_qr_description">Enrollment invitation QR code</string>
-    <string name="profile_join_server">Join an AutPlay server</string>
-    <string name="profile_account_invite_hint">Scan the invitation QR or open an .autplayinvite file. The secret is kept only for this registration.</string>
-    <string name="profile_account_invite_document">Account invitation document</string>
+    <string name="profile_join_server">Server invitation</string>
+    <string name="profile_account_invite_hint">The invitation secret is only kept during registration.</string>
+    <string name="profile_account_invite_document">Invitation text</string>
     <string name="profile_account_invite_manual_hint">Manual entry is volatile and is not saved.</string>
-    <string name="profile_account_scan_qr">Scan QR</string>
-    <string name="profile_account_open_file">Open file</string>
+    <string name="profile_account_scan_qr">Scan account invitation</string>
+    <string name="profile_account_open_file">Open .autplayinvite file</string>
     <string name="profile_account_check_invite">Check invitation</string>
     <string name="profile_account_verify_server">Verify this server before sending the invitation secret.</string>
     <string name="profile_account_create_connect">Create account and connect</string>
@@ -38,7 +38,6 @@
     <string name="training_consent_summary">Choose whether to help improve recommendations</string>
     <string name="profile_share_contact_title">Share AutPlay contact card</string>
     <string name="profile_share_account_title">Share AutPlay account invitation</string>
-    <string name="settings_theme">Theme</string>
     <string name="settings_switch_to_light">Switch to light theme</string>
     <string name="settings_switch_to_dark">Switch to dark theme</string>
 </resources>

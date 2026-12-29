@@ -69,8 +69,9 @@
     <string name="library_empty_body">Choose a music folder or add a local track to get started.</string>
     <string name="library_unknown_artist">Unknown artist</string>
     <string name="library_untitled_track">Title unavailable</string>
+    <string name="library_shortcut_empty">Empty</string>
     <string name="library_on_device">On device</string>
-    <string name="library_on_device_empty">No audio files from this device yet</string>
+    <string name="library_on_device_empty">No downloads or local audio files yet</string>
     <string name="library_favorites_shortcut">Favorites</string>
     <string name="library_liked_title">Liked songs</string>
     <string name="library_collection_wave">My collection wave</string>
@@ -391,10 +392,8 @@
 
     <string name="profile_local_body">No account is needed for music stored on this phone.</string>
     <string name="profile_open_sync">Synchronization</string>
-    <string name="profile_logout">Sign out on this device</string>
-    <string name="profile_logout_all">Sign out on all devices</string>
-    <string name="profile_revoke_device">Remove this device</string>
-    <string name="profile_disconnect">Disconnect server from this phone</string>
+    <string name="profile_logout_all">End all sessions</string>
+    <string name="profile_revoke_device">Unlink this phone</string>
     <string name="profile_personal_server">Personal server</string>
     <string name="admission_request_intro">Send a request, then approve and name this device in the server admin panel.</string>
     <string name="admission_request_approval">Request approval</string>
@@ -405,7 +404,7 @@
     <string name="profile_server_origin">Server address</string>
     <string name="profile_server_origin_hint">Use the private address supplied by your server administrator.</string>
     <string name="profile_check_server">Connect to server</string>
-    <string name="profile_scan_server_qr">Scan server QR</string>
+    <string name="profile_scan_server_qr">Scan server QR code</string>
     <string name="profile_connection_checking">Checking server</string>
     <string name="profile_connection_trust">Confirm server trust</string>
     <string name="profile_trust_explanation">An address finds a server but does not prove its identity. Confirm only the server you expect.</string>
@@ -430,10 +429,9 @@
         <item quantity="one">%1$d local change waiting to synchronize</item>
         <item quantity="other">%1$d local changes waiting to synchronize</item>
     </plurals>
-    <string name="profile_connected_devices">Connected devices</string>
-    <string name="profile_connected_sessions">Sign-ins on listed Android devices</string>
-    <string name="profile_authorizations_explained">Only active sign-ins for the listed installations are counted. A sign-in can remain valid when the app is closed. Registration and sync times do not show when music played.</string>
-    <string name="device_last_seen">Last server check-in on %1$s</string>
+    <string name="profile_connected_devices">My devices</string>
+    <string name="profile_authorizations_explained">Each session is a separate sign-in. It can stay active even when AutPlay is closed.</string>
+    <string name="device_last_seen">Last contact · %1$s</string>
     <string name="profile_account_named">Account: %1$s</string>
     <string name="profile_device_named">This device: %1$s</string>
     <string name="profile_local_data_choice_title">Choose what to do with local changes</string>
@@ -451,16 +449,16 @@
         <item quantity="other">Apply %1$d selected local changes to this connection? This cannot be undone from this screen.</item>
     </plurals>
     <string name="profile_apply">Apply</string>
-    <string name="profile_invitation_management_title">Invite another device</string>
-    <string name="profile_invitation_management_body">Create a short-lived invitation for a device you trust.</string>
+    <string name="profile_invitation_management_title">One-time invitation</string>
+    <string name="profile_invitation_management_body">Only use this code on a device you trust. The time limit applies to the invitation. The device stays signed in after it expires.</string>
     <string name="profile_invitation_expiry_minutes">Expires in minutes</string>
     <string name="profile_invitation_expiry_bounds">Allowed minute range: %1$d–%2$d.</string>
     <string name="profile_create_invitation">Create invitation</string>
     <string name="profile_invitation_created_title">Invitation created</string>
-    <string name="profile_invitation_qr_scan_hint">Scan this QR on the other phone. No photo is needed.</string>
+    <string name="profile_invitation_qr_scan_hint">On your other device, open “Personal server”, confirm the server and scan this invitation.</string>
     <string name="profile_show_manual_invitation">Show manual code</string>
     <string name="profile_hide_manual_invitation">Hide manual code</string>
-    <string name="profile_scan_invitation_qr">Scan device invitation QR</string>
+    <string name="profile_scan_invitation_qr">Scan one-time invitation</string>
     <string name="qr_scan_hint">Point the camera at the AutPlay QR code. It scans automatically.</string>
     <string name="qr_scan_cancel">Cancel</string>
     <string name="qr_scan_camera_permission_required">Camera access is needed to scan the QR code.</string>
@@ -473,15 +471,12 @@
     <string name="profile_incompatible">This server version is not compatible with this app.</string>
     <string name="profile_identity_changed">The server identity changed. Remove this connection and complete a new trust and enrollment ceremony.</string>
     <string name="profile_flow_replaced">This connection attempt was replaced. Start again if needed.</string>
-    <string name="profile_confirm">Confirm</string>
-    <string name="profile_confirm_logout_title">Sign out on this device?</string>
-    <string name="profile_confirm_logout_body">This signs out the current server session on this device.</string>
-    <string name="profile_confirm_logout_all_title">Sign out on all devices?</string>
-    <string name="profile_confirm_logout_all_body">This signs out every active session for this account, including this device.</string>
-    <string name="profile_confirm_revoke_title">Remove this device?</string>
-    <string name="profile_confirm_revoke_body">This revokes this device’s access to the account.</string>
-    <string name="profile_confirm_disconnect_title">Disconnect this phone?</string>
-    <string name="profile_confirm_disconnect_body">This only removes the local connection. It does not claim that a remote session was signed out.</string>
+    <string name="profile_confirm_logout_title">Sign out?</string>
+    <string name="profile_confirm_logout_body">Your current server session will end. This phone stays on the device list and other sessions stay active.</string>
+    <string name="profile_confirm_logout_all_title">End all sessions?</string>
+    <string name="profile_confirm_logout_all_body">You’ll need to sign in to the server again on every device, including this phone. Your device list will stay the same.</string>
+    <string name="profile_confirm_revoke_title">Unlink this phone?</string>
+    <string name="profile_confirm_revoke_body">All sessions for this copy of AutPlay will end. Removing it from the device list frees up a spot for a new connection.</string>
 
     <string name="settings_language">Application language</string>
     <string name="settings_language_russian">Russian</string>
@@ -495,10 +490,10 @@
     <string name="settings_folder_privacy">This folder is used for library updates. Searching the phone requests separate access to audio files. You can revoke permissions in Android settings.</string>
     <string name="settings_metered_downloads">Download tracks using mobile data</string>
     <string name="settings_stream_quality">Streaming quality</string>
-    <string name="settings_stream_original">Maximum quality</string>
-    <string name="settings_stream_original_hint">Play the original. If the connection struggles, data saver takes over for the rest of the track.</string>
+    <string name="settings_stream_original">Original</string>
+    <string name="settings_stream_original_hint">On a poor connection, data saver takes over for the rest of the track.</string>
     <string name="settings_stream_economy">Data saver</string>
-    <string name="settings_stream_economy_hint">Stream Opus at 128 kbps. Downloads and files on your phone keep their original quality.</string>
+    <string name="settings_stream_economy_hint">Opus at 128 kbps. Files on your phone keep their original quality.</string>
     <string name="settings_smooth_track_transitions">Preload the next track</string>
     <string name="settings_transfer">Transfer settings</string>
     <string name="settings_export">Save settings to a file</string>
@@ -583,7 +578,6 @@
     <string name="statistics_unavailable">Statistics unavailable</string>
     <string name="statistics_close">Close statistics</string>
     <string name="statistics_view">View statistics</string>
-    <string name="settings_statistics_privacy">Statistics privacy</string>
     <string name="settings_statistics_share">Share listening statistics with friends</string>
     <string name="settings_statistics_share_explanation">Off by default. Only confirmed friends on this personal server can see a limited summary of your listening for completed days.</string>
     <string name="settings_statistics_loading">Checking the server setting…</string>
@@ -667,10 +661,8 @@
     <string name="personal_library_search">Search my music</string>
     <string name="personal_search_clear">Clear</string>
     <string name="device_this_phone">%1$s · this phone</string>
-    <string name="device_disconnect">Disconnect device</string>
-    <string name="device_disconnect_explanation">Revoke access for the selected installation?</string>
-    <string name="device_other_installations">Other installations (%1$d)</string>
-    <string name="device_session_count">%1$s (%2$d)</string>
+    <string name="device_disconnect">Revoke access</string>
+    <string name="device_disconnect_explanation">This ends all sessions for this copy of AutPlay. Other connections will stay linked.</string>
     <string name="sync_playlist_conflicts">Playlist order conflicts</string>
     <string name="sync_playlist_conflict_item">%1$s · %2$s</string>
     <string name="sync_playlist_conflict_title">Choose playlist order</string>

@@ -132,18 +132,26 @@ def test_answer_respects_owner_preference_and_portable_veto(admission: Admission
                 {"id": ref},
             )
             require_wave_answer_access(session, actor, recording)
-    for signal in ("DISLIKE", "EXCLUDE", "SKIP"):
+    for signal in ("DISLIKE", "EXCLUDE", "SKIP", "COMPLETE"):
         with admission.sessions() as session:
             session.execute(
                 text(
                     "INSERT INTO library.portable_taste_signal "
                     "(user_id,record_id,user_track_ref_id,interaction,weight,"
                     "occurred_at_ms,updated_at) "
-                    "VALUES (:owner,uuidv7(),:ref,:signal,-1,1,now())"
+                    "VALUES (:owner,uuidv7(),:ref,:signal,:weight,1,now())"
                 ),
-                {"owner": actor.user_id, "ref": ref, "signal": signal},
+                {
+                    "owner": actor.user_id,
+                    "ref": ref,
+                    "signal": signal,
+                    "weight": 1000 if signal == "COMPLETE" else -1,
+                },
             )
-            _denied(session, actor, recording)
+            if signal in ("SKIP", "COMPLETE"):
+                require_wave_answer_access(session, actor, recording)
+            else:
+                _denied(session, actor, recording)
 
 
 def test_answer_holds_authority_and_target_until_commit(admission: AdmissionHarness) -> None:

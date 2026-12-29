@@ -78,6 +78,8 @@ class HomeInteractionTest {
                         listOf(HomeReleaseUiItem("new", "New album", "Artist", null)),
                         listOf(HomeRecommendationUiItem("rec", "Joji", "Joji", "discover", true)),
                         recentlyPlayed = tracks.take(3), recentlyAdded = tracks, offlineReady = tracks,
+                        wheelOrder = listOf("rock"), wheelMixes = mapOf(
+                            "rock" to app.autplay.application.recommendation.HomeWheelMix("rock", null, setOf("a", "b"), durationMs = 3_600_000L)),
                         problems = listOf(HomeProblemUiItem("problem", "Check downloads")),
                     ),
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(),

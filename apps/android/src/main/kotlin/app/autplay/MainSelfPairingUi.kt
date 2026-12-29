@@ -1,7 +1,6 @@
 package app.autplay
 
 import android.app.Activity
-import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
@@ -59,7 +58,7 @@ internal fun rememberSelfPairingUi(
         SelfPairingUiState(sourceState, recipientState, canAddPhone = canAdd, canScan = canScan),
         SelfPairingActions(
             start = { scope.launch { source.start() } },
-            scan = { scanner.launch(Intent(context, EnrollmentQrScannerActivity::class.java)) },
+            scan = { scanner.launch(EnrollmentQrScannerActivity.intent(context, QrScanPurpose.Phone)) },
             trust = { scope.launch { recipient.confirmTrust() } },
             confirmAccount = { account -> scope.launch { recipient.confirmAccount(account) } },
             decide = { action, code -> scope.launch { source.decide(action, code) } },

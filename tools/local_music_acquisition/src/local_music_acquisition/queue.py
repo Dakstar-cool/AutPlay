@@ -530,7 +530,7 @@ def _process(
         state.update(state="downloaded")
     elif outcome.status == "not_found":
         state.update(state="not_found")
-    elif outcome.status == "invalid_input":
+    elif outcome.status in {"invalid_input", "needs_review"}:
         state.update(state="needs_review")
     elif outcome.deferred:
         # attempts is also the staging sequence. Credit only an explicitly deferred

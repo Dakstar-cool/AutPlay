@@ -12,14 +12,14 @@
     <string name="moments_interval">Интервальный</string>
     <string name="moments_seconds">Отдых в секундах (1–3600)</string>
     <string name="moments_rest">Отдых · %1$d с</string>
-    <string name="moments_wait">Следующий момент готов. Нажмите Play.</string>
     <string name="moments_cancel_rest">Отменить отсчёт</string>
-    <string name="moments_set_hint">Каждый следующий момент начинается по нажатию Play.</string>
     <string name="moments_empty">Чтобы добавить отрывок, сохраните его из плеера.</string>
     <string name="moments_unavailable">Запись недоступна или изменилась. Выберите участок заново.</string>
     <string name="moments_error">Не удалось выполнить действие. Откройте список заново и повторите.</string>
     <string name="moments_choose">Выберите плейлист</string>
-    <string name="moments_last">Последние 30 секунд</string>
+    <string name="moments_last">Последние 30 с</string>
+    <string name="moments_custom_title">Название момента (необязательно)</string>
+    <string name="moments_name_hint">Название момента</string>
     <string name="moments_start">Начало · %1$s</string>
     <string name="moments_end">Конец · %1$s</string>
     <string name="moments_range">%1$s – %2$s  ·  %3$s</string>
@@ -37,4 +37,8 @@
     <string name="moments_cut">Выбранный участок</string>
     <string name="moments_fine">%1$s · %2$s с</string>
     <string name="moments_finish">Закрыть</string>
+    <string name="moments_edit_title">Изменить момент</string>
+    <string name="moments_clip_duration">Отрывок · %1$s</string>
+    <string name="moments_start_label">Начало</string>
+    <string name="moments_end_label">Конец</string>
 </resources>

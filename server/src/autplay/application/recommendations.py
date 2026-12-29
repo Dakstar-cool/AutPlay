@@ -16,6 +16,11 @@ from uuid import UUID
 
 import rfc8785
 
+from autplay.application.recommendation_selection import (
+    rotate_opening,
+    select_diverse_page,
+    spread_continuation,
+)
 from autplay.domain.artist_affinity import liked_credit_weights
 from autplay.domain.recommendations import (
     FAVORITES_PLAYBACK_SOURCE,
@@ -63,10 +68,26 @@ RECOMMENDATION_MAX_SNAPSHOT_TRACKS: Final = 5_000
 _COMPONENT_CONFIG_SHA256: Final = sha256(b"{}").hexdigest()
 _SHORT_TERM_PEAK_BOOST: Final = 0.30
 _SHORT_TERM_SOURCE: Final = "short_term_interest"
+_STARTER_PRIOR_PLAYS: Final = 20
+_STARTER_END_PLAYS: Final = 100
+_ARTIST_LIKE_CEILING: Final = 0.20
+_RELEASE_LIKE_CEILING: Final = 0.24
+_RELATED_LIMIT: Final = 0.36
+_LIKED_RELATED_SCALE: Final = 0.125
+_LIKED_DRAW_SCALE: Final = 0.125
+_ROTATION_LIKED_SCALE: Final = 0.40
+_ROTATION_NEUTRAL_SCALE: Final = 0.60
+_ROTATION_FRESHNESS_CAP: Final = 0.40
+_ROTATION_FULL_EFFECT: Final = 0.20
+_AUDIO_WEIGHT: Final = 0.20
+_EXPLORATION_SCALE: Final = 0.5
+_EXPLORATION_LIMIT: Final = 8.0
 _SOURCE_REASON: Final = {
     "preferences": "LIKED_TRACK",
     "history": "LISTENING_HISTORY",
     "artist_release_metadata": "RELATED_ARTIST_RELEASE_METADATA",
+    "related_likes": "RELATED_ARTIST_RELEASE_METADATA",
+    "audio_similarity": "AUDIO_SIMILARITY",
     "freshness": "FRESH_CATALOG_ITEM",
     "exploration": "CONTROLLED_EXPLORATION",
     _SHORT_TERM_SOURCE: "RECENT_FAVORITES_PLAY",
@@ -106,7 +127,7 @@ class BaselineUserRepresentationProvider:
             version=self.version,
             liked_artists=(
                 liked_credit_weights(snapshot.tracks, liked)
-                if self.version == "2"
+                if self.version in {"2", "3"}
                 else dict.fromkeys((track.artist_key for track in liked), 1.0)
             ),
             listened_artists=frozenset(track.artist_key for track in listened),
@@ -159,6 +180,70 @@ class PreferenceCandidateGenerator(_BaseGenerator):
                 (track, 1.0 + 0.05 * min(track.play_count, 5), {"preference": "LIKE"})
                 for track in snapshot.tracks
                 if track.preference == "LIKED"
+            ),
+            limit,
+        )
+
+
+class RelatedLikesCandidateGenerator(_BaseGenerator):
+    """Reward distinct sibling likes with diminishing returns."""
+
+    key = "related_likes"
+
+    def generate(
+        self,
+        query: RecommendationQuery,
+        snapshot: RecommendationInputSnapshot,
+        representation: PreparedUserRepresentation,
+        limit: int,
+    ) -> Sequence[Candidate]:
+        del query
+        prepared = cast(BaselineUserRepresentation, representation)
+        include_liked = snapshot.policy_version == "11"
+
+        def rows() -> Iterable[tuple[SnapshotTrack, float, dict[str, JsonValue]]]:
+            for track in snapshot.tracks:
+                # The metadata generator already rewards a matching structured
+                # credit in the current page. Avoid paying for that signal twice.
+                liked = include_liked and track.preference == "LIKED"
+                artist = track.other_artist_likes
+                if not liked and track.artist_key in prepared.liked_artists:
+                    artist = 0
+                release = track.other_release_likes
+                if (track.preference != "NEUTRAL" and not liked) or not (artist or release):
+                    continue
+                affinity = _ARTIST_LIKE_CEILING * artist / (artist + 3)
+                affinity += _RELEASE_LIKE_CEILING * release / (release + 1)
+                yield (
+                    track,
+                    min(affinity, _RELATED_LIMIT) * (_LIKED_RELATED_SCALE if liked else 1.0),
+                    {
+                        "artist_affinity": bool(artist),
+                        "release_affinity": bool(release),
+                    },
+                )
+
+        return self._batch(rows(), limit, version="2" if include_liked else "1")
+
+
+class AudioSimilarityCandidateGenerator(_BaseGenerator):
+    """Only positive audio evidence earns a bonus. Missing scores have no effect."""
+
+    key = "audio_similarity"
+
+    def generate(
+        self,
+        query: RecommendationQuery,
+        snapshot: RecommendationInputSnapshot,
+        representation: PreparedUserRepresentation,
+        limit: int,
+    ) -> Sequence[Candidate]:
+        del query, representation
+        return self._batch(
+            (
+                (track, track.audio_similarity_ppm / 1_000_000, {"model": "QA167"})
+                for track in snapshot.tracks
+                if track.audio_similarity_ppm is not None and track.audio_similarity_ppm > 0
             ),
             limit,
         )
@@ -252,8 +337,18 @@ class ArtistReleaseMetadataCandidateGenerator(_BaseGenerator):
         del query
         prepared = cast(BaselineUserRepresentation, representation)
 
-        plays = sum(track.organic_play_count for track in snapshot.tracks)
-        cold_start_factor = 20 / (20 + plays)
+        if prepared.version == "3":
+            # CPU 6 retires onboarding evidence as the account accumulates
+            # independent listens. Changing the page or seed cannot revive it.
+            plays = snapshot.owner_organic_play_count
+            if plays is None:
+                raise ReplayInputUnavailable
+            prior = _STARTER_PRIOR_PLAYS / (_STARTER_PRIOR_PLAYS + plays)
+            cold_start_factor = prior * max(0, _STARTER_END_PLAYS - plays) / _STARTER_END_PLAYS
+        else:
+            # Historical manifests use the original page-local decay.
+            plays = sum(track.organic_play_count for track in snapshot.tracks)
+            cold_start_factor = 20 / (20 + plays)
 
         def rows() -> Iterable[tuple[SnapshotTrack, float, dict[str, JsonValue]]]:
             for track in snapshot.tracks:
@@ -273,7 +368,11 @@ class ArtistReleaseMetadataCandidateGenerator(_BaseGenerator):
                     score,
                     {
                         "artist_affinity": bool(artist_match or history_artist or starter),
-                        **({"artist_like_weight": artist_match} if prepared.version == "2" else {}),
+                        **(
+                            {"artist_like_weight": artist_match}
+                            if prepared.version in {"2", "3"}
+                            else {}
+                        ),
                         **(
                             {"starter_artist_weight": track.starter_artist_weight}
                             if starter
@@ -440,6 +539,8 @@ class DeterministicHeuristicRanker:
     version = "1"
     _WEIGHTS: Final = {
         "preferences": 1.0,
+        "related_likes": 1.0,
+        "audio_similarity": _AUDIO_WEIGHT,
         "history": 0.6,
         "artist_release_metadata": 0.8,
         "freshness": 0.5,
@@ -459,9 +560,32 @@ class DeterministicHeuristicRanker:
             reasons: list[str] = []
             for contribution in candidate.contributions:
                 weight = self._source_weight(contribution.source_key)
+                score = contribution.raw_score
                 if contribution.source_key == "exploration":
                     weight *= query.exploration
-                total += weight * contribution.raw_score
+                    if self.version in {"3", "4"} and candidate.track.preference == "LIKED":
+                        scale = _ROTATION_LIKED_SCALE if self.version == "4" else _LIKED_DRAW_SCALE
+                        weight = query.exploration * scale
+                    if self.version in {"2", "3", "4"} and candidate.track.preference == "NEUTRAL":
+                        # The deterministic uniform draw may round to exactly one.
+                        # Keep the original ranking signal for explicit likes.
+                        # Only discovery candidates need the wider spread.
+                        score = min(-math.log(max(1.0 - score, 1e-12)), _EXPLORATION_LIMIT)
+                        scale = (
+                            _ROTATION_NEUTRAL_SCALE if self.version == "4" else _EXPLORATION_SCALE
+                        )
+                        weight = query.exploration * scale
+                elif (
+                    self.version == "4"
+                    and contribution.source_key == "freshness"
+                    and candidate.track.preference == "LIKED"
+                    and score > _ROTATION_FRESHNESS_CAP
+                ):
+                    # The recency premium can otherwise outweigh every new draw.
+                    # Keep lower scores intact and preserve exact zero-exploration replay.
+                    blend = min(1.0, query.exploration / _ROTATION_FULL_EFFECT)
+                    score -= blend * (score - _ROTATION_FRESHNESS_CAP)
+                total += weight * score
                 reason = _SOURCE_REASON.get(contribution.source_key)
                 if reason is not None and reason not in reasons:
                     reasons.append(reason)
@@ -471,6 +595,24 @@ class DeterministicHeuristicRanker:
                 reasons.append("REPEAT_SUPPRESSED")
             results.append(ScoredCandidate(candidate, round(total, 8), tuple(reasons)))
         return tuple(results)
+
+
+class DiscoveryHeuristicRanker(DeterministicHeuristicRanker):
+    """CPU 8 uses a capped exponential draw controlled by the request."""
+
+    version = "2"
+
+
+class AudioHeuristicRanker(DiscoveryHeuristicRanker):
+    """CPU 9 keeps discovery for neutral tracks and reduces jitter among likes."""
+
+    version = "3"
+
+
+class RotationHeuristicRanker(AudioHeuristicRanker):
+    """CPU 10 uses the same frozen evidence and rotates liked candidates more widely."""
+
+    version = "4"
 
 
 class DeterministicDiversityReranker:
@@ -494,6 +636,33 @@ class DeterministicDiversityReranker:
                 sha256(f"{query.seed}:{item.candidate.recording_id}".encode()).hexdigest(),
             ),
         )
+        version = next((c.version for c in pipeline.components if c.kind == "reranker"), "1")
+        if version in {"3", "4", "5"}:
+            selected = select_diverse_page(ordered, limit=limit, pipeline=pipeline)
+            if version in {"4", "5"} and query.exploration > 0:
+                selected = rotate_opening(selected, seed=query.seed)
+                if version == "5":
+                    selected = spread_continuation(selected)
+        else:
+            selected = self._legacy_page(ordered, limit, pipeline)
+        return tuple(
+            RankedRecommendation(
+                recording_id=item.candidate.recording_id,
+                source_rank=rank,
+                score=item.score,
+                reason_code=item.reason_codes[0] if item.reason_codes else "BASELINE_AFFINITY",
+                reason_codes=item.reason_codes or ("BASELINE_AFFINITY",),
+                contributions=item.candidate.contributions,
+                artist_key=item.candidate.track.artist_key,
+                release_key=item.candidate.track.release_key,
+            )
+            for rank, item in enumerate(selected, 1)
+        )
+
+    @staticmethod
+    def _legacy_page(
+        ordered: Sequence[ScoredCandidate], limit: int, pipeline: PipelineDefinition
+    ) -> list[ScoredCandidate]:
         group_performers = any(
             c.kind == "reranker" and c.version == "2" for c in pipeline.components
         )
@@ -515,22 +684,15 @@ class DeterministicDiversityReranker:
                 release_counts[track.release_key] += 1
             if len(selected) == limit:
                 break
-        return tuple(
-            RankedRecommendation(
-                recording_id=item.candidate.recording_id,
-                source_rank=rank,
-                score=item.score,
-                reason_code=item.reason_codes[0] if item.reason_codes else "BASELINE_AFFINITY",
-                reason_codes=item.reason_codes or ("BASELINE_AFFINITY",),
-                contributions=item.candidate.contributions,
-                artist_key=item.candidate.track.artist_key,
-                release_key=item.candidate.track.release_key,
-            )
-            for rank, item in enumerate(selected, 1)
-        )
+        return selected
 
 
-_BASELINE_VERSIONS = frozenset({"1", "2", "3", "4", "5"})
+_BASELINE_VERSIONS = frozenset({"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"})
+
+
+def required_snapshot_policies(cpu_version: str) -> tuple[str, ...]:
+    """Only newer baselines require an explicit set of compatible input schemas."""
+    return {"7": ("8",), "8": ("9", "10"), "9": ("11",), "10": ("11",)}.get(cpu_version, ())
 
 
 class StaticRecommendationVersionRegistry:
@@ -563,7 +725,12 @@ def baseline_pipeline_definition(version: str = "1") -> PipelineDefinition:
     if version not in _BASELINE_VERSIONS:
         raise ValueError("unsupported recommendation pipeline version")
     budget = 1_000 if version == "1" else recommendation_snapshot_limit(version)
-    credit_version = "2" if version in {"3", "4", "5"} else "1"
+    credit_version = (
+        "3" if version in {"6", "7", "8", "9", "10"} else "2" if version in {"3", "4", "5"} else "1"
+    )
+    diversity_version = "3" if version == "7" else "2" if version in {"5", "6"} else "1"
+    if version in {"8", "9", "10"}:
+        diversity_version = "4" if version == "8" else "5"
     filter_version = "1" if version == "1" else "2"
     component_specs: tuple[tuple[str, str, str], ...] = (
         ("preferences", "candidate_generator", "1"),
@@ -572,12 +739,23 @@ def baseline_pipeline_definition(version: str = "1") -> PipelineDefinition:
         ("freshness", "candidate_generator", credit_version),
         ("exploration", "candidate_generator", "1"),
         ("mandatory-filters", "filter", filter_version),
-        ("deterministic-heuristic-ranker", "ranker", "1"),
-        ("deterministic-diversity-reranker", "reranker", "2" if version == "5" else "1"),
+        (
+            "deterministic-heuristic-ranker",
+            "ranker",
+            {"8": "2", "9": "3", "10": "4"}.get(version, "1"),
+        ),
+        ("deterministic-diversity-reranker", "reranker", diversity_version),
         ("baseline-user-representation", "representation", credit_version),
     )
-    if version in {"4", "5"}:
+    if version in {"4", "5", "6", "7", "8", "9", "10"}:
         component_specs += ((_SHORT_TERM_SOURCE, "candidate_generator", "1"),)
+    if version == "8":
+        component_specs += (("related_likes", "candidate_generator", "1"),)
+    if version in {"9", "10"}:
+        component_specs += (
+            ("related_likes", "candidate_generator", "2"),
+            ("audio_similarity", "candidate_generator", "1"),
+        )
     short_term_config_sha256 = sha256(
         _canonical_bytes(
             {
@@ -589,6 +767,74 @@ def baseline_pipeline_definition(version: str = "1") -> PipelineDefinition:
             }
         )
     ).hexdigest()
+    starter_config_sha256 = sha256(
+        _canonical_bytes(
+            {
+                "count": "owner_organic_play_count",
+                "prior_plays": _STARTER_PRIOR_PLAYS,
+                "decay": "prior_share_times_linear_fade",
+                "end_plays": _STARTER_END_PLAYS,
+                "weight_scale": 0.16,
+            }
+        )
+    ).hexdigest()
+    diversity_config_sha256 = sha256(
+        _canonical_bytes(
+            {
+                "liked_budget": "ceil(min(limit,20)/4)",
+                "fill": "additional_likes_if_needed",
+                "snapshot": "seeded_release_rotation_v8",
+                "like_candidate_fraction": "1/16",
+            }
+        )
+    ).hexdigest()
+    discovery_configs: dict[str, dict[str, JsonValue]] = {
+        "related_likes": {
+            "source": "other_verified_likes_v9",
+            "artist_ceiling": _ARTIST_LIKE_CEILING,
+            "artist_prior": 3,
+            "release_ceiling": _RELEASE_LIKE_CEILING,
+            "release_prior": 1,
+            "limit": _RELATED_LIMIT,
+        },
+        "deterministic-heuristic-ranker": {
+            "exploration": "capped_exponential_for_neutral",
+            "liked_exploration": "uniform_v1",
+            "scale": _EXPLORATION_SCALE,
+            "limit": _EXPLORATION_LIMIT,
+        },
+        "deterministic-diversity-reranker": {
+            "page_policy": diversity_config_sha256,
+            "window": 20,
+            "different_artists": 7,
+            "rotation": "seeded_like_spacing_rank_weighted",
+        },
+    }
+    if version in {"9", "10"}:
+        discovery_configs["audio_similarity"] = {
+            "source": "qa167_other_songs_v11",
+            "blend": [0.65, 0.35],
+            "weight": _AUDIO_WEIGHT,
+            "positive_only": True,
+        }
+        discovery_configs["related_likes"]["liked_scale"] = _LIKED_RELATED_SCALE
+        discovery_configs["deterministic-heuristic-ranker"]["liked_exploration"] = _LIKED_DRAW_SCALE
+        discovery_configs["deterministic-diversity-reranker"].update(
+            {
+                "page_policy": "independent_quarter_per_segment_v11",
+                "continuation": "spaced_likes_preserve_lane_order",
+                "snapshot": "audio_similarity_v11",
+            }
+        )
+    if version == "10":
+        discovery_configs["deterministic-heuristic-ranker"].update(
+            {
+                "liked_exploration": _ROTATION_LIKED_SCALE,
+                "scale": _ROTATION_NEUTRAL_SCALE,
+                "liked_freshness_cap": _ROTATION_FRESHNESS_CAP,
+                "full_cap_at_exploration": _ROTATION_FULL_EFFECT,
+            }
+        )
     components = tuple(
         ComponentVersionRef(
             key,
@@ -606,6 +852,12 @@ def baseline_pipeline_definition(version: str = "1") -> PipelineDefinition:
             if kind == "filter" and filter_version == "2"
             else short_term_config_sha256
             if key == _SHORT_TERM_SOURCE
+            else starter_config_sha256
+            if key == "artist_release_metadata" and component_version == "3"
+            else diversity_config_sha256
+            if kind == "reranker" and component_version == "3"
+            else sha256(_canonical_bytes(discovery_configs[key])).hexdigest()
+            if version in {"8", "9", "10"} and key in discovery_configs
             else _COMPONENT_CONFIG_SHA256,
         )
         for key, kind, component_version in component_specs
@@ -658,6 +910,25 @@ def pipeline_manifest_document(pipeline: PipelineDefinition) -> dict[str, JsonVa
     }
 
 
+def _excluded_recordings(
+    query: RecommendationQuery, snapshot: RecommendationInputSnapshot
+) -> set[UUID]:
+    excluded = set(query.excluded_recording_ids)
+    if query.unfamiliar_only:
+        # A missing QA167 profile is not evidence of similarity. Keep this check
+        # on frozen inputs so replay and external scorers respect the same choice.
+        excluded.update(
+            track.recording_id
+            for track in snapshot.tracks
+            if track.preference != "NEUTRAL"
+            or track.excluded
+            or track.play_count
+            or track.last_played_at_ms is not None
+            or (track.audio_similarity_ppm or 0) <= 0
+        )
+    return excluded
+
+
 class RecommendationPipelineRunner:
     """Run configured pure stages in the only permitted order."""
 
@@ -678,18 +949,23 @@ class RecommendationPipelineRunner:
             FreshnessCandidateGenerator(),
             ExplorationCandidateGenerator(),
             ShortTermInterestCandidateGenerator(),
+            RelatedLikesCandidateGenerator(),
+            AudioSimilarityCandidateGenerator(),
         )
         self._generators = {generator.key: generator for generator in configured}
         self._composer = composer or DeterministicCandidatePoolComposer()
         self._filter = mandatory_filter
         self._ranker = ranker or DeterministicHeuristicRanker()
+        self._discovery_ranker = ranker or DiscoveryHeuristicRanker()
+        self._audio_ranker = ranker or AudioHeuristicRanker()
+        self._rotation_ranker = ranker or RotationHeuristicRanker()
         self._reranker = reranker or DeterministicDiversityReranker()
         self._representation = representation_provider
 
     def _mandatory_filter(self, version: str) -> RecommendationFilter:
         if self._filter is not None:
             return self._filter
-        if version in {"2", "3", "4", "5", "6"}:
+        if version in {"2", "3", "4", "5", "6", "7", "8", "9", "10", "11"}:
             return OwnerVerifiedRecommendationFilter()
         if version != "1":
             raise ReplayInputUnavailable
@@ -720,7 +996,7 @@ class RecommendationPipelineRunner:
     ) -> tuple[SnapshotTrack, ...]:
         """Apply the production mandatory filter to an external model's snapshot universe."""
 
-        excluded = set(query.excluded_recording_ids)
+        excluded = _excluded_recordings(query, snapshot)
         candidates = tuple(
             Candidate(track, ()) for track in snapshot.tracks if track.recording_id not in excluded
         )
@@ -764,7 +1040,7 @@ class RecommendationPipelineRunner:
             )
             for source_rank, (recording_id, score) in enumerate(scores, 1)
         )
-        excluded = set(query.excluded_recording_ids)
+        excluded = _excluded_recordings(query, snapshot)
         allowed = self._mandatory_filter(snapshot.policy_version).apply(
             query,
             tuple(candidate for candidate in candidates if candidate.recording_id not in excluded),
@@ -783,14 +1059,28 @@ class RecommendationPipelineRunner:
         pipeline: PipelineDefinition,
     ) -> tuple[ScoredCandidate, ...]:
         """Return the bounded scored union used by candidate evaluation metrics."""
+        if (
+            pipeline.pipeline_key == DEFAULT_PIPELINE_KEY
+            and (policies := required_snapshot_policies(pipeline.version))
+            and (
+                snapshot.policy_version not in policies or snapshot.owner_organic_play_count is None
+            )
+        ):
+            raise ReplayInputUnavailable
         provider = self._representation or BaselineUserRepresentationProvider(
             next(c.version for c in pipeline.components if c.kind == "representation")
         )
         representation = provider.prepare(query, snapshot)
         # Keep the full taste representation, but let each generator spend its budget on new tracks.
-        excluded = set(query.excluded_recording_ids)
+        excluded = _excluded_recordings(query, snapshot)
         candidate_snapshot = snapshot
-        if excluded and pipeline.pipeline_key == DEFAULT_PIPELINE_KEY and pipeline.version == "5":
+        if excluded and (
+            query.unfamiliar_only
+            or (
+                pipeline.pipeline_key == DEFAULT_PIPELINE_KEY
+                and pipeline.version in {"5", "6", "7", "8", "9", "10"}
+            )
+        ):
             candidate_snapshot = replace(
                 snapshot,
                 tracks=tuple(
@@ -808,7 +1098,13 @@ class RecommendationPipelineRunner:
             pool = tuple(candidate for candidate in pool if candidate.recording_id not in excluded)
         filter_version = next(c.version for c in pipeline.components if c.kind == "filter")
         filtered = self._mandatory_filter(filter_version).apply(query, pool)
-        scored = self._ranker.score(query, filtered)
+        version = next((c.version for c in pipeline.components if c.kind == "ranker"), "1")
+        ranker = {
+            "2": self._discovery_ranker,
+            "3": self._audio_ranker,
+            "4": self._rotation_ranker,
+        }.get(version, self._ranker)
+        scored = ranker.score(query, filtered)
         return tuple(
             sorted(
                 scored,
@@ -885,6 +1181,9 @@ class RecommendationService:
             include_short_term_interest=include_short_term_interest,
             offline_pack=query.surface is RecommendationSurface.OFFLINE_PACK,
             excluded_recording_ids=query.excluded_recording_ids,
+            unfamiliar_only=query.unfamiliar_only,
+            seed=query.seed,
+            page_size=query.limit,
         )
         return self._serve(query, pipeline, snapshot, self._ids(), now, persist=True)
 
@@ -1066,6 +1365,7 @@ def request_document(
         "exploration": query.exploration,
         "seed": query.seed,
         "shadow": query.shadow,
+        **({"unfamiliar_only": True} if query.unfamiliar_only else {}),
         **(
             {"exclude_recording_ids": [str(item) for item in query.excluded_recording_ids]}
             if query.excluded_recording_ids
@@ -1091,7 +1391,7 @@ def recommendation_snapshot_limit(policy_version: str) -> int:
     """Versioned capture bound; V2 freezes the complete Sona-sized universe."""
     if policy_version == "1":
         return RECOMMENDATION_MAX_SNAPSHOT_TRACKS
-    if policy_version in {"2", "3", "4", "5", "6"}:
+    if policy_version in {"2", "3", "4", "5", "6", "7", "8", "9", "10", "11"}:
         return 1024
     raise ValueError("unsupported recommendation snapshot policy")
 
@@ -1102,14 +1402,34 @@ def recommendation_input_snapshot_document(
     interaction_watermark: int,
     tracks: tuple[SnapshotTrack, ...],
     policy_version: str = "1",
+    owner_organic_play_count: int | None = None,
 ) -> dict[str, JsonValue]:
     """Build the exact canonical baseline snapshot document persisted by P11."""
 
     limit = recommendation_snapshot_limit(policy_version)
+    if owner_organic_play_count is not None and (
+        policy_version not in {"7", "8", "9", "10", "11"}
+        or type(owner_organic_play_count) is not int
+        or owner_organic_play_count < 0
+    ):
+        raise ValueError("invalid owner listening history")
     if interaction_watermark < 0 or len(tracks) > limit:
         raise ValueError("recommendation snapshot bounds are invalid")
     starter = any(track.starter_artist_weight for track in tracks)
-    if policy_version == "6":
+    if policy_version in {"8", "9", "10", "11"}:
+        if owner_organic_play_count is None:
+            raise ValueError("missing owner listening history")
+        selection_policy = {
+            "8": "seeded_release_rotation_v8",
+            "9": "related_likes_v9",
+            "10": "balanced_liked_rotation_v10",
+            "11": "audio_similarity_v11",
+        }[policy_version]
+    elif policy_version == "7":
+        selection_policy = "balanced_library_v7"
+        if starter:
+            selection_policy = "starter_artist_then_" + selection_policy
+    elif policy_version == "6":
         selection_policy = "artist_reserve_then_recent_added_v6"
         if starter:
             selection_policy = "starter_artist_then_" + selection_policy
@@ -1124,8 +1444,18 @@ def recommendation_input_snapshot_document(
         "user_id": str(owner_user_id),
         "interaction_watermark": interaction_watermark,
         "selection_policy": selection_policy,
+        **(
+            {"owner_organic_play_count": owner_organic_play_count}
+            if owner_organic_play_count is not None
+            else {}
+        ),
         "max_tracks": limit,
-        "tracks": [recommendation_snapshot_track_document(track) for track in tracks],
+        "tracks": [
+            recommendation_snapshot_track_document(
+                track, related=policy_version in {"9", "10", "11"}, audio=policy_version == "11"
+            )
+            for track in tracks
+        ],
     }
 
 
@@ -1166,7 +1496,9 @@ def recommendation_policy_snapshot_document(
     }
 
 
-def recommendation_snapshot_track_document(track: SnapshotTrack) -> dict[str, JsonValue]:
+def recommendation_snapshot_track_document(
+    track: SnapshotTrack, *, related: bool = False, audio: bool = False
+) -> dict[str, JsonValue]:
     """Serialize every persisted baseline snapshot track field."""
 
     return {
@@ -1175,6 +1507,22 @@ def recommendation_snapshot_track_document(track: SnapshotTrack) -> dict[str, Js
             None if track.user_track_ref_id is None else str(track.user_track_ref_id)
         ),
         "artist_key": track.artist_key,
+        **(
+            {
+                "audio_profile": track.audio_profile,
+                "audio_similarity_ppm": track.audio_similarity_ppm,
+            }
+            if audio
+            else {}
+        ),
+        **(
+            {
+                "other_artist_likes": track.other_artist_likes,
+                "other_release_likes": track.other_release_likes,
+            }
+            if related
+            else {}
+        ),
         **({"artist_acts": list(track.artist_acts)} if track.artist_acts else {}),
         **(
             {"diversity_artist_key": track.diversity_artist_key}

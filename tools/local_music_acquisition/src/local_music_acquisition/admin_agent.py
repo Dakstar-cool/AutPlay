@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from uuid import UUID
 
+from . import network_budget, network_game
 from .orchestrator import PlaylistDownloadError
 from .playlist import SHARED_HEADER
 from .providers.base import HTTP_SOURCES, queue_source_order
@@ -26,6 +27,9 @@ _PROVIDERS = frozenset(
 _PROVIDER_COUNTS = ("requests", "downloaded", "misses", "failures", "deferred")
 _CATALOGUE_LAUNCH_FAILURE_LIMIT = 3
 _CATALOGUE_LAUNCH_RETRY_SECONDS = 60
+_BUDGET_PREFLIGHT_EXIT = 78
+_BUDGET_UNAVAILABLE = "network_budget_unavailable"
+_BUDGET_LAUNCH_FAILED = "network_budget_launch_failed"
 
 
 class AcquisitionAgent:
@@ -138,6 +142,10 @@ class AcquisitionAgent:
         if self.active_id is not None:
             self._publish(self.active_id)
         enabled = self.enabled_sources
+        game_path = self.control / "requests" / "network-game.request"
+        game, captured = network_game.poll(
+            game_path, self.launcher_environment.get(network_budget.ENV)
+        )
         self._write_control_json(
             self.control / "agent.json",
             {
@@ -154,8 +162,10 @@ class AcquisitionAgent:
                 "catalogue_version": 1,
                 "catalogue_cancel_version": 1,
                 "catalogue_execution_version": 1,
+                **({"network_game": game} if game is not None else {}),
             },
         )
+        network_game.acknowledge(game_path, captured)
 
     def _handle_request(self, path: Path) -> None:
         queue_id: UUID | None = None
@@ -348,6 +358,9 @@ class AcquisitionAgent:
             and not environment.get("ACQUISITION_EXPAND_SOURCE")
         ):
             ordering = ["--source-order", self.source_order]
+        # Older launchers forward argv but drop the new container environment.
+        # Require the CLI handshake here too, before any provider can be used.
+        budget = ["--require-network-budget-v1"] if network_budget.ENV in environment else []
         self.process = subprocess.Popen(
             [
                 str(self.launcher),
@@ -361,6 +374,7 @@ class AcquisitionAgent:
                 "--soundcloud-concurrency",
                 str(soundcloud),
                 *ordering,
+                *budget,
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -369,18 +383,24 @@ class AcquisitionAgent:
             env=environment,
         )
         self.active_id = queue_id
-        self._publish(queue_id, state="running")
+        self._publish(queue_id, state="running", clear_error=bool(budget))
 
     def _action(self, queue_id: UUID, action: str) -> None:
         queue = self.queues / str(queue_id)
-        catalogue = self._is_catalogue(queue_id)
+        status = read_json(self.control / "status" / f"{queue_id}.json", max_bytes=16_384)
+        catalogue = status.get("catalogue") is True
         if catalogue and action == "resume" and not (queue / "pause").exists():
             return  # Do not relaunch a queue on replay of the same resume.
-        # A catalogue can be paused before the first child writes queue.json.
-        if not (queue / "queue.json").is_file() and not (
-            catalogue
-            and (action == "pause" or (action == "resume" and (queue / "pause").is_file()))
-        ):
+        # Both a pause and a local budget error can precede the first queue.json.
+        retry_manual = (
+            not catalogue
+            and action == "run"
+            and status.get("last_error") in (_BUDGET_UNAVAILABLE, _BUDGET_LAUNCH_FAILED)
+        )
+        early_control = catalogue and (
+            action == "pause" or (action == "resume" and (queue / "pause").is_file())
+        )
+        if not (queue / "queue.json").is_file() and not (early_control or retry_manual):
             raise ValueError("queue missing")
         if action == "run":
             if self.active_id is not None:
@@ -506,7 +526,13 @@ class AcquisitionAgent:
         status = read_json(self.control / "status" / f"{queue_id}.json", max_bytes=16_384)
         if "shared_sources" in status:
             allowed = self._shared_sources(status)
-            receipts = {key: row for key, row in receipts.items() if row.get("provider") in allowed}
+            # A local rejection carries no provider or audio. Do not lose that marker:
+            # absence of a receipt can send the same item to another download path.
+            receipts = {
+                key: row
+                for key, row in receipts.items()
+                if row == {"needs_review": True} or row.get("provider") in allowed
+            }
         self._write_control_json(
             path, {"schema_version": 1, "finished_unix": time.time(), "receipts": receipts}
         )
@@ -594,6 +620,25 @@ class AcquisitionAgent:
             last_error="acquisition_run_failed",
         )
 
+    def _budget_launch_error(self, queue_id: UUID, *, transient: bool) -> None:
+        # A completed catalogue receipt would allow the server to try other sources.
+        # Local configuration failures must never produce such a receipt.
+        path = self.control / "status" / f"{queue_id}.json"
+        status = read_json(path, max_bytes=16_384)
+        error = _BUDGET_UNAVAILABLE if transient else _BUDGET_LAUNCH_FAILED
+        if status.get("catalogue") is not True:
+            self._publish(queue_id, state="failed", last_error=error)
+            return
+        queue = self.queues / str(queue_id)
+        if transient:
+            status["catalogue_restart_at"] = time.time() + _CATALOGUE_LAUNCH_RETRY_SECONDS
+            self._write_control_json(path, status)
+        elif not (queue / "cancelled").exists():
+            # Exit 2 includes an older image rejecting the required CLI switch.
+            # Wait for explicit resume after the operator has fixed the configuration.
+            write_json(queue / "pause", {"paused": True})
+        self._publish(queue_id, state="queued", last_error=error)
+
     def _finish_active(self) -> None:
         process, queue_id = self.process, self.active_id
         if process is None or queue_id is None:
@@ -608,6 +653,12 @@ class AcquisitionAgent:
         result = process.returncode
         self.process = None
         self.active_id = None
+        if network_budget.ENV in self.launcher_environment and result in (
+            2,
+            _BUDGET_PREFLIGHT_EXIT,
+        ):
+            self._budget_launch_error(queue_id, transient=result == _BUDGET_PREFLIGHT_EXIT)
+            return
         successful_pass = result in {0, 1, 75}
         if self._is_catalogue(queue_id):
             self._finish_catalogue_pass(queue_id, successful_pass)

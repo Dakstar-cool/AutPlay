@@ -21,7 +21,7 @@ from autplay.adapters.postgresql.catalog_view import PostgresCatalogViewRead
 from autplay.adapters.postgresql.sync_binding_v2 import BindingDatabaseRuntime, DatabaseDeadline
 from autplay.application.auth import AuthService
 from autplay.application.catalog_view import CatalogViewService
-from autplay.domain.auth import InvalidAccessTokenError
+from autplay.domain.auth import AccessAuthenticationUnavailableError, InvalidAccessTokenError
 from autplay.domain.catalog_view import CatalogViewError, CatalogViewKind, CatalogViewQuery
 from autplay.domain.sync_binding_v2 import SyncBindingV2Error
 from autplay.runtime.http import MAX_REQUEST_BODY_FRAMES, error_response
@@ -244,6 +244,8 @@ def create_catalog_view_router(
             if monotonic() - started >= 10:
                 raise CatalogViewError()
             return Response(body, media_type="application/json", headers=_HEADERS)
+        except AccessAuthenticationUnavailableError:
+            return _error(CatalogViewError(), request_id)
         except InvalidAccessTokenError:
             return _error(CatalogViewError("authentication_required", 401), request_id)
         except CatalogViewError as error:

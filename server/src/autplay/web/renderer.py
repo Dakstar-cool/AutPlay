@@ -14,12 +14,15 @@ from markupsafe import Markup
 
 SUPPORTED_LOCALES: Final = ("en", "ru")
 STATIC_ASSET_DIGESTS: Final = {
+    "game-mode-v1.css": "4b2fc0bace02050d4680d16fb5b8bac1547f6bc30404a49159cae534f7155e8a",
+    "game-mode-v1.js": "38d1f512d6be80635b77100ecf1e493e3418500330fbd4fd1341247a800f0d71",
     "dispatch-status-v1.js": "8354a19c5be3b0a19e91bd2ca4c0c1fc3816ddddc2cdc75057ec3200963912dd",
-    "admin-local-time-v1.js": "27f22ab590e1c6b170edf6e8a38d6da3e05da943dd8268d2dd4c8c7e2997c6e4",
+    "admin-local-time-v1.js": "7d71fb9042df0b02d6566ff8381a4145aad696eae30ce4355a5f4215e6a71723",
     "vault-disk-v1.css": "8da59cf38522c55e64bc04b1a47c27845c1abaaac3c8e8a2e762214907cf5c0c",
     "vault-v1.js": "ffd036c58086c095206173342269a616a2911702ef4146ebbe294752c067b7f3",
     "vault-v1.css": "60447f7eb6401441d1144e1759774fc90512cc2350bce9219a92bd111775288f",
-    "dashboard-health-v1.js": "904f38e4df629c89efdd02e772264ce81b519f56e085afcea8c38816d7444078",
+    "dashboard-health-v1.js": "b380f92ce2193f2fbf671f64eb19c3f804d5691d40b1a4a13cdc15859ab968e3",
+    "diagnostics-v1.css": "e2eb6646af97cc69eea31156e1f00e3fb02dfb912c90019628eb9fd47d7c0f57",
     "pending-devices-v1.js": "90452832f3611ee128c4c1d2cb27ba78813cf9cd0e318d3a308e5aa576eab405",
     "server-connection-v1.js": "49c106551e5f5cbafbbf070e21a28953d60606203b0bf0240e273b852cffd7f7",
     "qrcodegen-v1.js": "2511bc17f40a3c41d4a0578995db956b38997334d3d20113a5d4dc5c49c69480",
@@ -64,18 +67,23 @@ class LocalTimeText(str):
     """UTC fallback text carrying its instant for browser-local presentation."""
 
     instant: datetime
+    seconds: bool
 
-    def __new__(cls, value: str, instant: datetime) -> Self:
+    def __new__(cls, value: str, instant: datetime, *, seconds: bool = False) -> Self:
         result = super().__new__(cls, value)
         result.instant = instant
+        result.seconds = seconds
         return result
 
 
 def _finalize(value: object) -> object:
     if isinstance(value, LocalTimeText):
-        return Markup('<time datetime="{}" data-local-time>{}</time>').format(
-            value.instant.isoformat(), str(value)
+        tag = (
+            '<time datetime="{}" data-local-time="seconds">{}</time>'
+            if value.seconds
+            else '<time datetime="{}" data-local-time>{}</time>'
         )
+        return Markup(tag).format(value.instant.isoformat(), str(value))
     return value
 
 
@@ -113,7 +121,9 @@ class AdminTemplateRenderer:
             "locale": selected,
             "other_locale": "ru" if selected == "en" else "en",
             "t": translate,
-            "format_datetime": lambda value: format_datetime(value, selected),
+            "format_datetime": lambda value, seconds=False: format_datetime(
+                value, selected, seconds=seconds
+            ),
             "local_time": lambda value: local_time(value, selected),
             "format_count": lambda value: format_count(value, selected),
             "format_bytes": lambda value: format_bytes(value, selected),
@@ -136,17 +146,18 @@ def resolve_locale(explicit: str | None, accept_language: str | None) -> str:
     return "en"
 
 
-def format_datetime(value: datetime | None, locale: str) -> str:
+def format_datetime(value: datetime | None, locale: str, *, seconds: bool = False) -> str:
     if value is None:
         return "—"
     normalized = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
     normalized = normalized.astimezone(UTC)
     month = _MONTHS[locale][normalized.month - 1]
+    clock = normalized.strftime("%H:%M:%S" if seconds else "%H:%M")
     if locale == "ru":
-        text = f"{normalized.day} {month} {normalized.year}, {normalized:%H:%M} UTC"
+        text = f"{normalized.day} {month} {normalized.year}, {clock} UTC"
     else:
-        text = f"{month} {normalized.day}, {normalized.year}, {normalized:%H:%M} UTC"
-    return LocalTimeText(text, normalized)
+        text = f"{month} {normalized.day}, {normalized.year}, {clock} UTC"
+    return LocalTimeText(text, normalized, seconds=seconds)
 
 
 def local_time(value: datetime | str | None, locale: str) -> str:

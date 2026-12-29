@@ -1,5 +1,6 @@
 package app.autplay.ui
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
@@ -16,6 +17,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -24,15 +26,16 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import app.autplay.R
+import app.autplay.application.recommendation.WaveAnswerConflict
 import app.autplay.application.recommendation.WaveAnswerExchange
 import app.autplay.application.recommendation.WaveAnswerQueue
 import app.autplay.application.recommendation.WaveAnswerSession
 import app.autplay.application.recommendation.WaveAnswerTarget
+import app.autplay.application.recommendation.WaveConflictAction
 import app.autplay.application.recommendation.WaveQuestions
 import app.autplay.application.recommendation.matchesWaveTarget
 import app.autplay.application.sync.WaveAnswerAuthority
 import app.autplay.data.local.AutPlayDatabase
-import app.autplay.data.local.entity.WaveFit
 import app.autplay.data.network.OkHttpWaveAnswerTransport
 import app.autplay.data.settings.NonSecretSettings
 import kotlinx.coroutines.CancellationException
@@ -61,12 +64,16 @@ internal class WaveConflictDeferrals {
 
 private class AnswerConflict(
     val session: WaveAnswerSession, val key: WaveConflictKey,
-    val track: String, val local: WaveFit?, val remote: WaveFit?,
-)
+    val track: String, val pair: WaveAnswerConflict,
+) {
+    val local get() = pair.local.choice
+    val remote get() = pair.remote.mutation.choice
+}
 
 /** A dismissed conflict stays in Room. Never silently resolve one by device time or by retry. */
 private suspend fun nextConflict(
-    db: AutPlayDatabase, queue: WaveAnswerQueue, start: WaveAnswerSession, postponed: WaveConflictDeferrals,
+    db: AutPlayDatabase, queue: WaveAnswerQueue, exchange: WaveAnswerExchange,
+    start: WaveAnswerSession, postponed: WaveConflictDeferrals,
 ): AnswerConflict? {
     val profile = start.binding.profileId.toString()
     for (target in queue.targets(start)) {
@@ -77,8 +84,9 @@ private suspend fun nextConflict(
         val ref = db.waveAnswerQueueDao().tracks(profile, target.serverRecordingId)
             .firstOrNull { it.matchesWaveTarget(profile, target) } ?: continue
         val label = listOfNotNull(ref.rawArtist, ref.rawTitle).filter { it.isNotBlank() }.joinToString(" — ")
-        if (label.isBlank() || queue.conflict(start, target) != other) continue
-        return AnswerConflict(start, key, label, local.choice, other.mutation.choice)
+        val pair = WaveAnswerConflict(local, other)
+        if (label.isBlank() || !exchange.review(start, pair, WaveConflictAction.SHOW)) continue
+        return AnswerConflict(start, key, label, pair)
     }
     return null
 }
@@ -119,7 +127,7 @@ internal fun WaveAnswerDelivery(
                             if (parents.isNotEmpty() && !queue.rotate(parents, key)) return@withContext null
                             if (parents.size > 1) authority.queueCommitted(key)
                             val start = exchange.synchronize(key, refresh) ?: return@withContext null
-                            nextConflict(db, queue, start, postponed)
+                            nextConflict(db, queue, exchange, start, postponed)
                         }
                         // The user may have pressed Later after this scan selected the same row.
                         question = candidate?.takeIf { postponed.allows(it.key) }
@@ -139,6 +147,7 @@ internal fun WaveAnswerDelivery(
     }
 
     val item = question ?: return
+    val context = LocalContext.current
     val theme = homeWaveGenreLabel(item.key.target.theme) ?: return
     if (binding.sessionId != item.session.binding.sessionId) return
     fun later() {
@@ -148,21 +157,28 @@ internal fun WaveAnswerDelivery(
         changed.trySend(Unit)
     }
     fun resolve(keep: Boolean) {
-        if (busy) return
+        if (busy || question?.key != item.key || lifecycle.currentState != Lifecycle.State.RESUMED) return
         busy = true
         scope.launch {
-            try {
-                if (lifecycle.currentState == Lifecycle.State.RESUMED) {
-                    if (keep) queue.keepLocal(item.session, item.key.target, item.key.revision)
-                    else queue.acceptRemote(item.session, item.key.target, item.key.revision)
-                }
-                question = null
+            val applied = try {
+                val action = if (keep) WaveConflictAction.KEEP_LOCAL else WaveConflictAction.ACCEPT_REMOTE
+                withContext(Dispatchers.IO) { exchange.review(item.session, item.pair, action) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                // Leave both choices available until a transaction succeeds.
+                false
             } finally {
                 busy = false
+            }
+            if (question?.key == item.key) {
+                question = null
+                if (!applied) {
+                    // A stale conflict or expired session must be revalidated before another choice.
+                    if (lifecycle.currentState == Lifecycle.State.RESUMED) {
+                        Toast.makeText(context, R.string.wave_fit_error, Toast.LENGTH_SHORT).show()
+                    }
+                    changed.trySend(Unit)
+                }
             }
         }
     }

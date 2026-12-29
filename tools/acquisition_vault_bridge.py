@@ -217,6 +217,13 @@ class Backend:
         # local writes otherwise queue repeatedly for the same commit guard.
         self._upload_lane = threading.Lock()
         self.playlist_downloads_enabled = settings.internet_music_enabled
+        self.personal_releases_enabled = (
+            settings.internet_music_enabled and settings.artist_subscriptions_enabled
+        )
+        self.release_yandex_enabled = settings.yandex_artist_lookup
+        self.release_jamendo_id = (
+            settings.jamendo_client_id.get_secret_value() if settings.jamendo_client_id else None
+        )
         self.engine = create_engine(
             settings.database_url.get_secret_value(),
             pool_pre_ping=True,
@@ -235,8 +242,10 @@ class Backend:
             if root is not None and settings.catalogue_acquisition_owner_id == owner else None
         )
         self.bridge = LocalBridgeClaim(self.owner, self.device)
-        self.resource = ResourceIoRuntime(settings, maximum=16)
-        self.resource.start()
+        self.resource = None
+        if not settings.direct_vault_upload_enabled:
+            self.resource = ResourceIoRuntime(settings, maximum=16)
+            self.resource.start()
 
     def schedule_metadata(self, receipt: Receipt, checkpoint: dict[str, Any]) -> None:
         """A separate transaction schedules existing deferred work without provider I/O."""
@@ -254,8 +263,7 @@ class Backend:
         )
 
     def close(self) -> None:
-        pending = asyncio.run(self.resource.shutdown())
-        if pending:
+        if self.resource is not None and asyncio.run(self.resource.shutdown()):
             raise ReceiptError("resource_execution_unconfirmed")
         self.engine.dispose()
 
@@ -295,14 +303,133 @@ class Backend:
         # Local operator authority, never a fabricated network token or login session.
         return Principal(self.owner, self.device, UUID(int=0), AccountRole.OWNER)
 
-    def advance(self, receipt: Receipt, checkpoint: dict[str, Any], *, preservation: bool = False) -> dict[str, Any]:
+    def resume_receipt(self, receipt: Receipt, checkpoint: dict[str, Any]) -> dict[str, Any]:
+        """One private Vault step for a saved import. Never search, import or retire audio.
+
+        Persist the returned checkpoint before the next step. An unchanged INGESTING
+        checkpoint waits for the ordinary Vault worker. An old checkpoint can be
+        replayed even if the renewal committed before the caller saved its result.
+        """
+        self._check_receipt_upload(receipt, checkpoint)
+        if checkpoint["state"] == "PUBLISHED":
+            return checkpoint
+        return self.advance(receipt, checkpoint)
+
+    def _check_receipt_upload(
+        self, receipt: Receipt, state: dict[str, Any], *, expired: bool = False
+    ) -> None:
+        """Bind the untrusted file checkpoint to the original owner, import and bytes."""
+        from autplay.application.playlist_vault import in_vault
+        from sqlalchemy import text
+
+        if receipt.policy_reasons:
+            raise ReceiptError(receipt.policy_reasons[0])
+        if (
+            state.get("state") not in ("UPLOADING", "INGESTING", "PUBLISHED")
+            or "previous_variant_id" in state
+            or state.get("sha256", receipt.sha256) != receipt.sha256
+            or state.get("signature", list(receipt.signature)) != list(receipt.signature)
+        ):
+            raise ReceiptError("receipt_checkpoint_invalid")
+        try:
+            fields = ("import_id", "recording_id", "ref_id", "library_id", "upload_id")
+            params = {name: UUID(state[name]) for name in fields}
+            original_key = "acquisition:" + receipt.identity
+            key = original_key
+            if "renewed_from" in state:
+                key += ":renew:" + UUID(state["renewed_from"]).hex
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise ReceiptError("receipt_checkpoint_invalid") from error
+        self.authorize()
+        with self.sessions() as session:
+            row = session.execute(text("""
+                SELECT s.state, s.received_size, s.chunk_count, s.job_id, s.sealed_at,
+                       s.audio_variant_id, s.computed_sha256, l.availability_status,
+                       s.expires_at <= now() AS due,
+                       EXISTS(SELECT FROM vault.upload_chunk ch
+                              WHERE ch.upload_session_id=s.upload_session_id) AS has_chunks
+                FROM vault.upload_session s
+                JOIN catalog.recording r ON r.recording_id=s.target_recording_id
+                JOIN library.user_track_ref u ON u.recording_id=r.recording_id
+                JOIN library.library_entry l ON l.user_track_ref_id=u.user_track_ref_id
+                JOIN importing.import_entry e ON e.user_track_ref_id=u.user_track_ref_id
+                     AND e.selected_recording_id=r.recording_id
+                JOIN importing.import_job i USING (import_job_id)
+                WHERE s.upload_session_id=:upload_id AND s.target_recording_id=:recording_id
+                  AND s.user_id=:owner AND s.device_id=:device AND s.actor_kind='DEVICE'
+                  AND s.idempotency_key=:key AND s.declared_sha256=:digest AND s.expected_size=:size
+                  AND u.user_track_ref_id=:ref_id AND u.user_id=:owner AND u.deleted_at IS NULL
+                  AND l.library_entry_id=:library_id AND l.user_id=:owner AND l.removed_at IS NULL
+                  AND i.import_job_id=:import_id AND i.user_id=:owner AND i.mode='LIBRARY_ONLY'
+                  AND i.input_sha256=:input AND e.raw_external_id=:external
+                  AND r.deleted_at IS NULL AND NOT EXISTS (
+                      SELECT FROM identity.recording_redirect
+                      WHERE source_recording_id=r.recording_id)
+            """), dict(
+                params, owner=self.owner, device=self.device, key=key, external=original_key,
+                digest=bytes.fromhex(receipt.sha256), size=receipt.byte_size,
+                input=hashlib.sha256(receipt.payload).digest(),
+            )).one_or_none()
+            if row is None:
+                raise ReceiptError("receipt_upload_mismatch")
+            if state["state"] == "PUBLISHED":
+                if (
+                    row.state not in ("COMMITTED", "REUSED")
+                    or row.availability_status != "VAULT"
+                    or row.computed_sha256 != bytes.fromhex(receipt.sha256)
+                    or str(row.audio_variant_id) != state.get("variant_id")
+                    or self.vault.resolve_playback_variant(self.principal, params["ref_id"])
+                    != row.audio_variant_id
+                ):
+                    raise ReceiptError("committed_upload_mismatch")
+                return
+            if expired and (
+                row.state != "EXPIRED" or not row.due or row.received_size or row.chunk_count
+                or row.has_chunks or row.job_id or row.sealed_at or state["state"] != "UPLOADING"
+            ):
+                raise ReceiptError("upload_not_empty_or_expired")
+            if row.state not in ("EXPIRED", "OPEN"):
+                return
+            if row.state == "EXPIRED" and not expired:
+                return  # Recheck after status() has confirmed terminal expiry.
+            if expired and session.scalar(text("""
+                SELECT EXISTS(SELECT FROM vault.upload_session
+                  WHERE user_id=:owner AND idempotency_key=:key)
+            """), {"owner": self.owner, "key": original_key + ":renew:" + params["upload_id"].hex}):
+                # The exact request will be replayed via create(), including its hash/device guard.
+                return
+            item = json.loads(receipt.payload)[0]
+            if (
+                row.availability_status != "PENDING"
+                or in_vault(session, item["artist"], item["title"])
+                or session.scalar(text("""
+                    SELECT EXISTS(SELECT FROM vault.vault_object WHERE sha256=:digest)
+                        OR EXISTS(SELECT FROM vault.audio_variant
+                            WHERE recording_id=:recording_id AND deleted_at IS NULL)
+                        OR EXISTS(SELECT FROM vault.upload_session
+                            WHERE upload_session_id<>:upload_id
+                              AND (target_recording_id=:recording_id OR declared_sha256=:digest)
+                              AND state NOT IN ('CANCELLED', 'EXPIRED'))
+                """), dict(params, digest=bytes.fromhex(receipt.sha256)))
+            ):
+                raise ReceiptError("receipt_recording_conflict")
+
+    def advance(
+        self, receipt: Receipt, checkpoint: dict[str, Any], *, preservation: bool = False
+    ) -> dict[str, Any]:
         from autplay.adapters.postgresql.library_runtime import LibraryRepository
-        from autplay.adapters.postgresql.models import ImportEntryRow, LibraryEntryRow, UserTrackRefRow
+        from autplay.adapters.postgresql.models import (
+            ImportEntryRow,
+            LibraryEntryRow,
+            UserTrackRefRow,
+        )
+        from autplay.adapters.postgresql.recording_upgrade import UpgradeReview, route
         from autplay.application.sync import _acquire_sync_owner_publish_lock
         from autplay.application.vault_names import project_owner_names
-        from autplay.adapters.postgresql.recording_upgrade import UpgradeReview, route
         from autplay.domain.resource_admission import ResourceAdmissionError
+        from autplay.domain.vault import UploadOffsetError
         from autplay.domain.vault_rules import BRIDGE_BATCH_CHUNKS
+        from autplay.entrypoints.composition import _DirectVaultHttpService
         from sqlalchemy import select
 
         state = dict(checkpoint)
@@ -401,6 +528,18 @@ class Backend:
             return {**state, "upload_id": str(upload.upload_id)}
         upload_id = UUID(state["upload_id"])
         upload = self.vault.status(self.principal, upload_id)
+        if upload.state == "EXPIRED" and not preservation:
+            self._check_receipt_upload(receipt, state, expired=True)
+            verify_audio(receipt)
+            replacement, _ = self.vault.create(
+                self.principal, recording_id=UUID(state["recording_id"]),
+                expected_size=receipt.byte_size, declared_sha256=receipt.sha256,
+                idempotency_key="acquisition:" + receipt.identity + ":renew:" + upload_id.hex,
+            )
+            state.pop("retry_offset", None)
+            state.pop("chunk_attempt", None)
+            state.update(renewed_from=str(upload_id), upload_id=str(replacement.upload_id))
+            return state
         if upload.state == "OPEN":
             verify_audio(receipt)
             offset = upload.offset
@@ -413,22 +552,33 @@ class Backend:
                 handle.seek(offset)
                 # Bounded work keeps newly completed tracks responsive during backfill.
                 chunk_bytes = self.chunk_bytes
-                for _ in range(0, 32, BRIDGE_BATCH_CHUNKS):
+                direct = isinstance(self.vault, _DirectVaultHttpService)
+                batch = 1 if direct else BRIDGE_BATCH_CHUNKS
+                for _ in range(0, 32, batch):
                     attempt = state.get("chunk_attempt", 0)
                     try:
                         with self._upload_lane:
-                            payload = handle.read(chunk_bytes * BRIDGE_BATCH_CHUNKS)
+                            payload = handle.read(chunk_bytes * batch)
                             if not payload:
                                 break
-                            offset = asyncio.run(
-                                self._append_chunk(
-                                    upload_id,
-                                    offset=offset,
-                                    chunk_index=offset // chunk_bytes,
-                                    payload=payload,
-                                    attempt=attempt,
+                            if direct:
+                                # Only the configured Direct adapter can use this path. Its
+                                # transaction rechecks the server's writer policy for every chunk.
+                                next_offset = self.vault.append(
+                                    self.principal, upload_id, offset=offset,
+                                    chunk_index=offset // chunk_bytes, payload=payload,
+                                    payload_sha256=hashlib.sha256(payload).hexdigest(),
                                 )
-                            )
+                            else:
+                                next_offset = asyncio.run(
+                                    self._append_chunk(
+                                        upload_id, offset=offset, chunk_index=offset // chunk_bytes,
+                                        payload=payload, attempt=attempt,
+                                    )
+                                )
+                            if next_offset != offset + len(payload):
+                                raise UploadOffsetError()
+                            offset = next_offset
                             del payload
                     except ResourceAdmissionError as error:
                         if error.code == "bridge_chunk_waiting":
@@ -506,6 +656,12 @@ class Backend:
                     )
                     .on_conflict_do_nothing(index_elements=[RecordingCanonicalVariantRow.recording_id])
                 )
+            if "renewed_from" in state and session.scalar(
+                select(RecordingCanonicalVariantRow.audio_variant_id).where(
+                    RecordingCanonicalVariantRow.recording_id == committed.target_recording_id
+                )
+            ) != committed.audio_variant_id:
+                raise ReceiptError("receipt_recording_conflict")
             session.commit()
         variant = self.vault.resolve_playback_variant(self.principal, UUID(state["ref_id"]))
         with self.sessions() as session:
@@ -581,12 +737,11 @@ class Backend:
             ResourceKind,
             ResourceRequest,
         )
-        from autplay.entrypoints.composition import _DirectVaultHttpService
         from autplay.entrypoints.vault_http import AdmittedChunk
 
         vault = self.vault
-        if isinstance(vault, _DirectVaultHttpService):
-            raise ReceiptError("bridge_requires_admitted_vault")
+        if self.resource is None:
+            raise ResourceAdmissionError("capability_missing")
 
         operation_id = uuid5(
             NAMESPACE_URL,
@@ -972,7 +1127,7 @@ class PlaylistCatalogPublisher:
         })
 
 
-def playlist_worker(backend, root, stop, watcher, release_config=None):
+def playlist_worker(backend, root, stop, watcher, release_config=None, personal=None):
     from autplay.application.music_preservation import PRESERVE
     from autplay.adapters.postgresql.jobs_uow import SqlAlchemyJobUnitOfWorkFactory
     from autplay.adapters.system import Uuid7Generator
@@ -1000,6 +1155,14 @@ def playlist_worker(backend, root, stop, watcher, release_config=None):
         agent=getattr(backend, "agent", None), authorize=backend.authorize,
     )
     release_worker = None
+    personal_worker = None
+    if personal is not None and personal.agent is not None:
+        from autplay.application.personal_releases import PERSONAL_RELEASE_JOB
+
+        personal_worker = build_cpu_worker(
+            uow_factory=SqlAlchemyJobUnitOfWorkFactory(backend.sessions, claim_owner=backend.owner),
+            ids=Uuid7Generator(), handlers={PERSONAL_RELEASE_JOB: personal.acquire},
+        )
     if release_config is not None:
         from autplay.adapters.postgresql.popular_releases import PostgresPopularReleaseQueue
         from autplay.application.popular_releases import (
@@ -1043,10 +1206,12 @@ def playlist_worker(backend, root, stop, watcher, release_config=None):
             with backend.sessions() as session:
                 enabled = session.scalar(text("""SELECT EXISTS(SELECT FROM identity.source_provider
                     WHERE provider_key='autplay.server-catalog' AND enabled AND deleted_at IS NULL AND 'STREAM'=ANY(capabilities))"""))
+            if enabled and personal_worker is not None:
+                personal_worker.run_once()
             if originals_worker.run_once().outcome.value == "IDLE" and enabled:
-                if (worker.run_once().outcome.value == "IDLE" and release_worker is not None
-                        and release_enabled()):
-                    release_worker.run_once()
+                if worker.run_once().outcome.value == "IDLE":
+                    if release_worker is not None and release_enabled():
+                        release_worker.run_once()
         except OperationalError:
             enabled = False
             print("playlist catalog database unavailable", file=sys.stderr, flush=True)
@@ -1100,6 +1265,26 @@ def popular_release_scans(backend, config, report, stop):
         stop.wait(60)
 
 
+def personal_release_watcher(backend, state: Path, mode: str):
+    """Only the continuous owner bridge may opt into delivery."""
+    if mode == "off":
+        return None
+    from autplay.adapters.postgresql.personal_release_queue import PersonalReleaseQueue
+    from autplay.application.personal_release_watcher import PersonalReleaseWatcher
+
+    if mode not in {"metadata", "vault"} or not backend.personal_releases_enabled or (
+        mode == "vault" and backend.agent is None
+    ):
+        raise ReceiptError("personal_release_settings_incomplete")
+    return PersonalReleaseWatcher(
+        PersonalReleaseQueue(backend.sessions, backend.owner),
+        state / "personal-releases" / "report.json", backend.authorize,
+        agent=backend.agent if mode == "vault" else None,
+        jamendo_client_id=backend.release_jamendo_id,
+        yandex_enabled=backend.release_yandex_enabled,
+    )
+
+
 def main() -> int:
     if sys.platform == "win32":
         raise ReceiptError("bridge_platform_unsupported")
@@ -1113,6 +1298,7 @@ def main() -> int:
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--max-active", type=int, default=16, choices=range(1, 65))
     parser.add_argument("--popular-releases-config", type=Path)
+    parser.add_argument("--personal-releases", choices=("off", "metadata", "vault"), default="off")
     args = parser.parse_args()
     if args.popular_releases_config is not None:
         from autplay.application.popular_releases import read_release_settings
@@ -1122,6 +1308,13 @@ def main() -> int:
     lock = (args.state / "bridge.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     backend = Backend(args.owner, provision=args.provision_device)
+    try:
+        personal = personal_release_watcher(
+            backend, args.state, "off" if args.once else args.personal_releases,
+        )
+    except Exception:
+        backend.close()
+        raise
     # Each command owns its SQLAlchemy session; at most eight independent identities
     # use I/O concurrently. PostgreSQL still owns leases, replay and publish ordering.
     executor = ThreadPoolExecutor(max_workers=8)
@@ -1129,7 +1322,10 @@ def main() -> int:
     from autplay.application.music_preservation import PreservationWatcher
 
     watcher = PreservationWatcher(backend.sessions, backend.owner, args.state / "preservation")
-    playlist_executor = ThreadPoolExecutor(max_workers=3)
+    playlist_executor = ThreadPoolExecutor(max_workers=4)
+    personal_monitor = (
+        playlist_executor.submit(personal.run, playlist_stop) if personal is not None else None
+    )
     monitor = None if args.once else playlist_executor.submit(preservation_scans, watcher, playlist_stop)
     release_monitor = None
     if args.popular_releases_config is not None and not args.once:
@@ -1141,7 +1337,7 @@ def main() -> int:
     if backend.playlist_downloads_enabled and not args.once:
         playlist_task = playlist_executor.submit(
             playlist_worker, backend, args.state / "playlist-audio", playlist_stop, watcher,
-            args.popular_releases_config,
+            args.popular_releases_config, personal,
         )
     stopping = False
 
@@ -1171,6 +1367,8 @@ def main() -> int:
             monitor.result()
         if release_monitor is not None and release_monitor.done():
             release_monitor.result()
+        if personal_monitor is not None and personal_monitor.done():
+            personal_monitor.result()
         if playlist_task is not None and playlist_task.done():
             playlist_task.result()
         now = time.monotonic()

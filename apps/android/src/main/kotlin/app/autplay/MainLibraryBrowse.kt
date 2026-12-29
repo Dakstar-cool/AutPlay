@@ -13,6 +13,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.autplay.ui.CoreCollectionUiItem
 import androidx.lifecycle.repeatOnLifecycle
 import app.autplay.application.artist.ArtistDetail
 import app.autplay.application.artist.ArtistSummary
@@ -61,6 +63,17 @@ internal fun rememberLibraryBrowseState(
     val sort = state.librarySort
     val filter = state.libraryFilter
     val monthlyArtistRanking = section == LibrarySection.FavoriteArtists
+    val context = LocalContext.current
+    val momentLists = if (overviewVisible && section == LibrarySection.Overview) key(profile) {
+        val summaries by remember(context, profile) {
+            AutPlayRuntime.database(context).momentDao().summaries(profile ?: "legacy-unscoped")
+        }.collectAsStateWithLifecycle(initialValue = emptyList())
+        remember(summaries) {
+            summaries.take(2).map {
+                CoreCollectionUiItem(it.playlist.id, it.playlist.name, null, artworkTrackId = it.artworkRef)
+            }
+        }
+    } else emptyList()
     val mostListenedArtists = if (overviewVisible && (section == LibrarySection.Overview || monthlyArtistRanking)) {
         key(library, profile, accountId, monthlyArtistRanking) {
             val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -90,8 +103,8 @@ internal fun rememberLibraryBrowseState(
     } else tracks
     return remember(profile, visibleTracks, section, sort, filter, selectedTrackRefId, playlists, releases,
         repositorySnapshot.artists, repositorySnapshot.artistBrowseStatus, reviewCount, importing,
-        lastImportedTitle, error, favorites, mostListenedArtists, listenedArtists) {
-        buildLibraryScreenUiState(
+        lastImportedTitle, error, favorites, mostListenedArtists, listenedArtists, momentLists) {
+        val screen = buildLibraryScreenUiState(
             localMode = profile == null,
             tracks = visibleTracks,
             section = section,
@@ -114,6 +127,7 @@ internal fun rememberLibraryBrowseState(
             mostListenedArtists = mostListenedArtists,
             listenedArtistSummaries = listenedArtists.orEmpty(),
         ).withSavedCollections(favorites, likedAlbumsOnly = true)
+        if (momentLists.isEmpty()) screen else screen.copy(overview = screen.overview.copy(momentLists = momentLists))
     }
 }
 

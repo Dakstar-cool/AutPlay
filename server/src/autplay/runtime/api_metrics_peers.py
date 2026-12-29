@@ -12,11 +12,14 @@ from time import time
 
 from prometheus_client import Histogram
 
-from .metrics import ApiMetricPoint, ApiWindowBucket, api_window_points
+from .api_diagnostics import REASONS, STAGES, ApiDiagnostic
+from .metrics import MAX_DIAGNOSTIC_GROUPS, ApiMetricPoint, ApiWindowBucket, api_window_points
 
 METRICS_PATH = "/metrics/api-window"
 METRICS_HEADER = "X-AutPlay-Metrics-Window"
-_MAX_RESPONSE_BYTES = 16_384
+# 30 histograms plus at most 24 compact [stage, reason, status, count, second, ms]
+# rows per minute. This limit also bounds parsing if a private peer is misconfigured.
+_MAX_RESPONSE_BYTES = 65_536
 
 
 def metrics_window_proof(secret: bytes, minute: int) -> str:
@@ -103,5 +106,45 @@ def _parse_buckets(document: object) -> tuple[ApiWindowBucket, ...]:
         ):
             raise ValueError("invalid metrics bucket")
         seen.add(minute)
-        points.append(ApiWindowBucket(minute, errors, tuple(counts), maximum))
+        omitted = row.get("omitted", 0)
+        if type(omitted) is not int or not 0 <= omitted <= sum(counts):
+            raise ValueError("invalid omitted count")
+        diagnostics = _parse_diagnostics(row.get("diagnostics"), sum(counts) - omitted)
+        points.append(ApiWindowBucket(minute, errors, tuple(counts), maximum, diagnostics, omitted))
     return tuple(points)
+
+
+def _parse_diagnostics(data: object, requests: int) -> tuple[ApiDiagnostic, ...] | None:
+    if data is None:
+        return None
+    if not isinstance(data, list) or len(data) > MAX_DIAGNOSTIC_GROUPS:
+        raise ValueError("invalid API diagnostics")
+    rows = []
+    seen = set()
+    for row in data:
+        if not isinstance(row, list) or len(row) != 6:
+            raise ValueError("invalid diagnostic row")
+        stage, reason, status, count, second, ms = row
+        if (
+            not isinstance(stage, str)
+            or stage not in STAGES
+            or not isinstance(reason, str)
+            or reason not in REASONS
+            or type(status) is not int
+            or not 100 <= status <= 599
+            or (reason == "ok" and not 200 <= status < 300)
+            or (reason == "login_probe" and (stage != "login" or status != 403))
+            or (status < 400 and reason not in {"ok", "disconnect", "server"})
+            or type(count) is not int
+            or not 1 <= count <= requests
+            or type(second) is not int
+            or not 0 <= second <= 59
+            or type(ms) is not int
+            or not 0 <= ms <= 86_400_000
+            or (stage, reason, status) in seen
+        ):
+            raise ValueError("invalid API diagnostic")
+        requests -= count
+        seen.add((stage, reason, status))
+        rows.append(ApiDiagnostic(stage, reason, status, count, second, ms))
+    return tuple(rows)

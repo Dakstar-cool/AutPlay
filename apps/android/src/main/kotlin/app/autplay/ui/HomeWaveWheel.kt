@@ -24,9 +24,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -97,17 +95,21 @@ internal fun HomeWaveWheel(
 ) {
     // Keep the visible order as soon as the listener engages, including across lazy item disposal.
     var frozen by rememberSaveable { mutableStateOf<List<String>?>(null) }
-    val roots = remember(frozen, order) {
-        frozen?.let { previous -> previous.filter { it in order } + order.filterNot { it in previous } } ?: order
+    val available = remember(mixes) {
+        mixes.filterValues { it.isAvailable }
+    }
+    val roots = remember(frozen, order, available) {
+        val playable = order.filter(available::containsKey)
+        frozen?.let { previous -> previous.filter { it in playable } + playable.filterNot { it in previous } } ?: playable
     }
     if (roots.isEmpty()) return
     var trail by rememberSaveable { mutableStateOf(listOf<String>()) }
     var returnTo by rememberSaveable { mutableStateOf<String?>(null) }
-    val path = trail.takeWhile { it in mixes }
+    val path = trail.takeWhile(available::containsKey)
     LaunchedEffect(path) { if (trail != path) trail = path }
     val parent = path.lastOrNull()
-    val choices = remember(parent, roots, mixes) {
-        if (parent == null) roots else MueWheel.level(parent, mixes)
+    val choices = remember(parent, roots, available) {
+        if (parent == null) roots else MueWheel.level(parent, available)
     }
     fun up() {
         returnTo = parent
@@ -116,11 +118,14 @@ internal fun HomeWaveWheel(
     BackHandler(enabled = parent != null) { up() }
     key(parent, choices.size <= 2) {
         val anchor = choices.indexOf(returnTo).coerceAtLeast(0)
-        WheelLevel(choices, mixes, playbackAllowed, playing, playingGenre, anchor, parent != null || returnTo != null,
+        WheelLevel(choices, available, playbackAllowed, playing, playingGenre, anchor, parent != null || returnTo != null,
             freeze = { if (frozen == null) frozen = order.toList() },
-            onPlay = onPlay,
+            onPlay = { mix ->
+                // A three-tag chip can be reached through different parents.
+                onPlay(mix.copy(ancestors = if (mix.genre == parent) path.dropLast(1) else path))
+            },
             descend = { mix ->
-                if (mix.genre != parent && MueWheel.children(mix.genre, mixes).isNotEmpty()) {
+                if (mix.genre != parent && MueWheel.children(mix.genre, available).isNotEmpty()) {
                     returnTo = null
                     trail = path + mix.genre
                 }
@@ -195,12 +200,11 @@ private fun WheelLevel(
                 items(if (choices.size <= 2) choices.size else Int.MAX_VALUE) { index ->
                     val id = idAt(index)
                     val selected = index == centerIndex
-                    val mix = mixes[id]
-                    val playSelected = mix != null
+                    val mix = mixes.getValue(id)
                     val tint = colors[Math.floorMod(index - start, colors.size)]
                     val symbol = symbols[id]
                     val name = (cards[id] ?: namedCards[id])?.label?.let { stringResource(it) }
-                        ?: symbol?.title ?: HomeWheelTags.customLabel(id).orEmpty()
+                        ?: symbol?.title ?: homeWaveGenreLabel(id).orEmpty()
                     val title = symbol?.takeIf { '+' in it.key && it.title in uniqueTitles }?.title ?: name
                     Column(
                         Modifier.width(width).graphicsLayer {
@@ -220,23 +224,23 @@ private fun WheelLevel(
                             .semantics { if (title != name) stateDescription = name }
                             .selectable(
                                 selected = selected,
-                                enabled = !centering && (!playSelected || playbackAllowed),
-                                role = if (playSelected) Role.Button else Role.RadioButton,
+                                enabled = !centering && playbackAllowed,
+                                role = Role.Button,
                                 onClick = {
-                                    if (centering || wheel.isScrollInProgress) return@selectable
+                                    if (!playbackAllowed || centering || wheel.isScrollInProgress) return@selectable
                                     freeze()
                                     // Dispatch once on a tap. Dragging, centering and going back are silent.
-                                    if (playbackAllowed && mix != null) onPlay(mix)
+                                    onPlay(mix)
                                     if (index != centerIndex) {
                                         centering = true
                                         scope.launch {
                                             try {
                                                 if (animateScroll) wheel.animateScrollToItem(index)
                                                 else wheel.scrollToItem(index)
-                                                if (playbackAllowed && mix != null) descend(mix)
+                                                descend(mix)
                                             } finally { centering = false }
                                         }
-                                    } else if (playbackAllowed && mix != null) descend(mix)
+                                    } else descend(mix)
                                 },
                             )
                             .heightIn(min = 96.dp).padding(top = unit * 30, bottom = 22.dp),
@@ -251,17 +255,6 @@ private fun WheelLevel(
                     }
                 }
             }
-        }
-        // Announce only a settled choice, never the items passing through the centre.
-        if (!centering && !wheel.isScrollInProgress && centerIndex?.let { idAt(it) !in mixes } == true) {
-            Text(
-                text = stringResource(R.string.home_wheel_unavailable),
-                modifier = Modifier.widthIn(max = 510.dp).padding(horizontal = 24.dp)
-                    .padding(bottom = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
-                style = MaterialTheme.typography.bodyMedium,
-                textAlign = TextAlign.Center,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 }

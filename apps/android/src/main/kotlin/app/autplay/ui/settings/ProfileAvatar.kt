@@ -5,10 +5,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -29,18 +32,21 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.autplay.R
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.ProfilePhotoStore
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayPlatformIcon
-import app.autplay.ui.TrackActionsMenu
+import app.autplay.ui.AutPlayDialog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun SettingsProfileAvatar(settings: NonSecretSettings) {
+internal fun SettingsProfileAvatar(settings: NonSecretSettings, modifier: Modifier = Modifier) {
     val store = rememberProfilePhotoStore(settings)
     key(store) {
         var bitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -69,36 +75,51 @@ internal fun SettingsProfileAvatar(settings: NonSecretSettings) {
                 }
             }
         }
-        Box(Modifier.size(112.dp), contentAlignment = Alignment.Center) {
-            ProfileAvatar(bitmap, Modifier.size(88.dp).testTag("settings-profile-avatar"))
-            if (loaded && !saving) {
-                Box(Modifier.align(Alignment.BottomEnd)) {
-                    TrackActionsMenu(Modifier.testTag("settings-avatar-actions"), R.string.settings_avatar_actions) { dismiss ->
-                        DropdownMenuItem(text = { Text(stringResource(R.string.settings_avatar_choose)) }, onClick = {
-                            dismiss()
-                            picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly))
-                        })
-                        if (bitmap != null) DropdownMenuItem(
-                            text = { Text(stringResource(R.string.settings_avatar_remove)) },
-                            onClick = {
-                                dismiss()
-                                saving = true
-                                scope.launch {
-                                    try {
-                                        store.remove()
-                                        bitmap = store.read()
-                                        failed = bitmap != null
-                                    } finally {
-                                        saving = false
-                                    }
-                                }
-                            },
-                        )
-                    }
-                }
+        var menuOpen by remember { mutableStateOf(false) }
+        val label = stringResource(R.string.settings_avatar_actions)
+        Box(modifier.size(56.dp).testTag("settings-avatar-actions")
+            .clickable(enabled = loaded && !saving, role = Role.Button) { menuOpen = true }
+            .semantics { contentDescription = label }) {
+            ProfileAvatar(bitmap, Modifier.fillMaxSize().testTag("settings-profile-avatar"))
+            Surface(
+                modifier = Modifier.align(Alignment.BottomEnd).size(22.dp),
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primary,
+            ) {
+                AutPlayPlatformIcon(AutPlayIcon.Edit, null, Modifier.padding(4.dp))
+            }
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                DropdownMenuItem(text = { Text(stringResource(R.string.settings_avatar_choose)) }, onClick = {
+                    menuOpen = false
+                    picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly))
+                })
+                if (bitmap != null) DropdownMenuItem(
+                    text = { Text(stringResource(R.string.settings_avatar_remove)) },
+                    onClick = {
+                        menuOpen = false
+                        saving = true
+                        scope.launch {
+                            try {
+                                store.remove()
+                                bitmap = store.read()
+                                failed = bitmap != null
+                            } finally {
+                                saving = false
+                            }
+                        }
+                    },
+                )
             }
         }
-        if (failed) Text(stringResource(R.string.settings_avatar_error), color = MaterialTheme.colorScheme.error)
+        if (failed) AutPlayDialog(
+            onDismissRequest = { failed = false },
+            title = { Text(stringResource(R.string.settings_avatar_error)) },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = { failed = false }) {
+                    Text(stringResource(R.string.music_close))
+                }
+            },
+        )
     }
 }
 

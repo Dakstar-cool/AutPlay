@@ -15,6 +15,7 @@ from autplay.runtime.http import ApiError
 
 class PlaylistProofs(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    read_only: bool = Field(False, strict=True)
     titles: dict[UUID, Annotated[str, Field(pattern="^[a-f0-9]{64}$")]] = Field(
         min_length=1, max_length=100
     )
@@ -79,7 +80,9 @@ def artist_onboarding_router(
 
     @router.post("/playlist-themes")
     def playlist_themes(request: Request, body: PlaylistProofs) -> JSONResponse:
-        topics = playlist_snapshot(service.sessions, request.state.principal.user_id, body.titles)
+        topics = playlist_snapshot(
+            service.sessions, request.state.principal.user_id, body.titles, read_only=body.read_only
+        )
         return JSONResponse({"playlists": topics}, headers=headers)
 
     @router.get("/preferences")

@@ -13,7 +13,11 @@ from time import time
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, Histogram
 from prometheus_client.exposition import generate_latest
 
+from .api_diagnostics import ApiDiagnostic, classify_api_request
+from .diagnostic_history import DiagnosticRecorder
+
 _API_WINDOW_MINUTES = 30
+MAX_DIAGNOSTIC_GROUPS = 24
 _BUCKETS = Histogram.DEFAULT_BUCKETS
 
 
@@ -23,6 +27,9 @@ class ApiMetricPoint:
     requests: int
     server_errors: int
     p95_ms: float | None
+    diagnostics: tuple[ApiDiagnostic, ...] = ()
+    omitted: int = 0
+    diagnostics_available: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +38,9 @@ class ApiWindowBucket:
     errors: int
     counts: tuple[int, ...]
     maximum_seconds: float
+    # None identifies an older service that only sent the latency histogram.
+    diagnostics: tuple[ApiDiagnostic, ...] | None = None
+    omitted: int = 0
 
 
 @dataclass(slots=True)
@@ -40,6 +50,20 @@ class _ApiMinute:
     server_errors: int = 0
     buckets: list[int] = field(default_factory=lambda: [0] * len(_BUCKETS))
     maximum_seconds: float = 0.0
+    diagnostics: dict[tuple[str, str, int], ApiDiagnostic] = field(default_factory=dict)
+    omitted: int = 0
+    diagnostics_available: bool = True
+
+    def add_diagnostic(self, item: ApiDiagnostic) -> None:
+        key = (item.stage, item.reason, item.status)
+        previous = self.diagnostics.get(key)
+        if previous is not None:
+            item = item._replace(
+                requests=previous.requests + item.requests,
+                last_second=max(previous.last_second, item.last_second),
+                max_ms=max(previous.max_ms, item.max_ms),
+            )
+        self.diagnostics[key] = item
 
     def observe(self, status_code: int, duration_seconds: float) -> None:
         self.requests += 1
@@ -65,6 +89,7 @@ class RuntimeMetrics:
     """Own an isolated registry so application factories and tests never collide."""
 
     registry: CollectorRegistry = field(default_factory=CollectorRegistry)
+    recorder: DiagnosticRecorder | None = field(default=None, repr=False)
     _http_requests: Counter = field(init=False, repr=False)
     _http_duration: Histogram = field(init=False, repr=False)
     _readiness: Gauge = field(init=False, repr=False)
@@ -115,6 +140,11 @@ class RuntimeMetrics:
         status_code: int,
         duration_seconds: float,
         api_request: bool | None = None,
+        kind: object = None,
+        code: object = None,
+        disconnected: bool = False,
+        failed: bool = False,
+        version: str = "unknown",
     ) -> None:
         """Record one request using only bounded, low-cardinality labels."""
 
@@ -122,7 +152,28 @@ class RuntimeMetrics:
         self._http_duration.labels(method, route).observe(duration_seconds)
         in_api_window = route.startswith("/api/v1/") if api_request is None else api_request
         if in_api_window and isfinite(duration_seconds) and duration_seconds >= 0:
-            minute = int(time()) // 60
+            minute, second = divmod(int(time()), 60)
+            # Nested FastAPI routers may expose the original route without the API prefix.
+            # Only restore the known prefix, never substitute the raw request URL.
+            template = route if route.startswith("/api/v1/") else "/api/v1" + route
+            # Keep telemetry failures out of both the user traffic window and alert loop.
+            if template == "/api/v1/diagnostics/network":
+                return
+            category = classify_api_request(
+                template,
+                status_code,
+                kind=kind,
+                code=code,
+                disconnected=disconnected,
+                failed=failed,
+            )
+            item = None
+            if category is not None:
+                item = ApiDiagnostic(
+                    *category, status_code, 1, second, round(min(duration_seconds, 86_400) * 1000)
+                )
+                if self.recorder is not None:
+                    self.recorder.observe(minute, item, version)
             slot = minute % _API_WINDOW_MINUTES
             with self._api_history_lock:
                 sample = self._api_minutes[slot]
@@ -130,6 +181,14 @@ class RuntimeMetrics:
                     sample = _ApiMinute(minute)
                     self._api_minutes[slot] = sample
                 sample.observe(status_code, duration_seconds)
+                if item is not None:
+                    if (
+                        len(sample.diagnostics) >= MAX_DIAGNOSTIC_GROUPS
+                        and (item.stage, item.reason, status_code) not in sample.diagnostics
+                    ):
+                        sample.omitted += 1
+                    else:
+                        sample.add_diagnostic(item)
 
     def api_history(self) -> tuple[ApiMetricPoint, ...]:
         """Return 30 minute buckets from the same API observations as Prometheus."""
@@ -144,6 +203,8 @@ class RuntimeMetrics:
                     sample.server_errors,
                     tuple(sample.buckets),
                     sample.maximum_seconds,
+                    tuple(sample.diagnostics.values()),
+                    sample.omitted,
                 )
                 for sample in self._api_minutes
                 if sample is not None and current - _API_WINDOW_MINUTES < sample.minute <= current
@@ -182,6 +243,10 @@ def api_window_points(buckets: Iterable[ApiWindowBucket]) -> tuple[ApiMetricPoin
         sample.requests += sum(bucket.counts)
         sample.server_errors += bucket.errors
         sample.maximum_seconds = max(sample.maximum_seconds, bucket.maximum_seconds)
+        sample.diagnostics_available &= bucket.diagnostics is not None
+        sample.omitted += bucket.omitted
+        for item in bucket.diagnostics or ():
+            sample.add_diagnostic(item)
     points = []
     for minute in range(current - _API_WINDOW_MINUTES + 1, current + 1):
         started = datetime.fromtimestamp(minute * 60, UTC)
@@ -192,6 +257,9 @@ def api_window_points(buckets: Iterable[ApiWindowBucket]) -> tuple[ApiMetricPoin
                 sample_at_minute.requests,
                 sample_at_minute.server_errors,
                 sample_at_minute.p95_ms(),
+                tuple(sample_at_minute.diagnostics.values()),
+                sample_at_minute.omitted,
+                sample_at_minute.diagnostics_available,
             )
             if sample_at_minute is not None
             else ApiMetricPoint(started, 0, 0, None)

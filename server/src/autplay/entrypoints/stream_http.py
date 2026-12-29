@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from autplay.adapters.filesystem.vault_child import ChildProtocolError
 from autplay.application.vault_streaming import AuthorizedStream
@@ -153,8 +154,9 @@ def create_stream_router(
                 status_code=503,
                 retryable=True,
             ) from error
-        return StreamingResponse(
-            _stream(reader, request),
+        return _DirectStreamResponse(
+            reader,
+            request,
             status_code=status_code,
             headers=headers,
             media_type=authorized.media_type,
@@ -163,19 +165,38 @@ def create_stream_router(
     return router
 
 
+class _DirectStreamResponse(StreamingResponse):
+    def __init__(
+        self,
+        reader: RangeReader,
+        request: Request,
+        *,
+        status_code: int,
+        headers: dict[str, str],
+        media_type: str,
+    ) -> None:
+        self.reader = reader
+        super().__init__(_stream(reader, request), status_code, headers, media_type)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # A cancelled header send never enters the body generator. A cancelled
+        # body send can leave it suspended at yield until garbage collection.
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with CancelScope(shield=True):
+                await run_in_threadpool(self.reader.close)
+
+
 async def _stream(reader: RangeReader, request: Request) -> AsyncGenerator[bytes]:
-    try:
-        iterator = await run_in_threadpool(iter, reader)
-        while not await request.is_disconnected():
-            # Storage can be a slow disk/NAS. Keep one demand-pulled block in flight and
-            # never block other stream/HEAD/auth requests on its synchronous read.
-            payload = await run_in_threadpool(next, iterator, None)
-            if payload is None:
-                break
-            yield payload
-    finally:
-        with CancelScope(shield=True):
-            await run_in_threadpool(reader.close)
+    iterator = await run_in_threadpool(iter, reader)
+    while not await request.is_disconnected():
+        # Storage can be a slow disk/NAS. Keep one demand-pulled block in flight and
+        # never block other stream/HEAD/auth requests on its synchronous read.
+        payload = await run_in_threadpool(next, iterator, None)
+        if payload is None:
+            break
+        yield payload
 
 
 def _principal(request: Request) -> Principal:

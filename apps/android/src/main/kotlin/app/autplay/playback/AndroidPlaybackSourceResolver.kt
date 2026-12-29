@@ -5,6 +5,8 @@ import android.content.Context
 import android.net.Uri
 import androidx.core.net.toUri
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.cache.ContentMetadata
+import androidx.media3.exoplayer.offline.Download
 import app.autplay.application.importing.ContentUriInspector
 import app.autplay.application.importing.ContentUriStatus
 import app.autplay.application.server.ServerFeatureHttpException
@@ -50,6 +52,29 @@ class AndroidPlaybackSourceResolver(
     suspend fun resolve(trackRefId: LocalId, nowMs: Long): AndroidSourceResolution =
         withContext(ioDispatcher) { resolveOffMain(trackRefId, nowMs) }
 
+    /** A Room completion alone cannot prove that the exact original is still on disk. */
+    internal suspend fun hasDownloadedOriginal(track: String, uri: Uri): Boolean = withContext(ioDispatcher) {
+        val profile = uri.authority ?: return@withContext false
+        val variant = uri.lastPathSegment ?: return@withContext false
+        val components = MediaDownloadComponents.get(applicationContext)
+        val cache = components.downloadCache
+        val key = uri.toString()
+        val length = ContentMetadata.getContentLength(cache.getContentMetadata(key))
+        if (length <= 0 || !cache.isCached(key, 0, length)) return@withContext false
+        database.localAudioDao().downloadIntentsForTrack(track, MAX_SOURCES).any { intent ->
+            if (!intent.matchesOriginal(track, profile, variant)) return@any false
+            val id = intent.media3DownloadId ?: return@any false
+            val download = try {
+                components.downloadManager.downloadIndex.getDownload(id)
+            } catch (_: java.io.IOException) {
+                null
+            } ?: return@any false
+            download.state == Download.STATE_COMPLETED && download.request.uri == uri &&
+                download.request.customCacheKey == null &&
+                (download.contentLength < 0 || download.contentLength == length)
+        }
+    }
+
     private suspend fun resolveOffMain(trackRefId: LocalId, nowMs: Long): AndroidSourceResolution {
         val track = database.libraryDao().trackRef(trackRefId.value)
         val localStates = database.localAudioDao().statesForPlayback(trackRefId.value, MAX_SOURCES)
@@ -84,7 +109,7 @@ class AndroidPlaybackSourceResolver(
         intents.firstNotNullOfOrNull { intent ->
             val id = intent.media3DownloadId ?: return@firstNotNullOfOrNull null
             components.downloadManager.downloadIndex.getDownload(id)
-                ?.takeIf { it.state == androidx.media3.exoplayer.offline.Download.STATE_COMPLETED }
+                ?.takeIf { it.state == Download.STATE_COMPLETED }
         }?.let { download ->
             return AndroidSourceResolution.Available(
                 ResolvedPlaybackSource(

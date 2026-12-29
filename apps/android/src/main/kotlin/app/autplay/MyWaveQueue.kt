@@ -25,6 +25,8 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import app.autplay.playback.AndroidPlaybackSourceResolver
 import app.autplay.playback.AndroidSourceResolution
 import app.autplay.playback.PlaybackMediaSourceFactory
@@ -43,13 +45,13 @@ internal fun rememberPreparedPersonalWaveQueue(
 ): PersonalWaveQueue {
     val personalWaveQueue = remember(context, binding, settings.m5Binding?.bindingCommitId,
         settings.serverBaseUrl, settings.streamBaseUrl, roomId) {
-        PersonalWaveQueue(AutPlayRuntime.database(context))
+        PersonalWaveQueue(AutPlayRuntime.database(context)) { waveVaultAvailable(context) }
     }
     LaunchedEffect(personalWaveQueue, prepare, lifecycleOwner, settings.downloadOnMeteredNetwork) {
         if (!prepare || binding == null) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             networkAvailability(context.getSystemService(ConnectivityManager::class.java)).collectLatest { connected ->
-                if (!connected || !myWaveNetworkAvailable(context)) return@collectLatest
+                if (!connected || !waveVaultAvailable(context)) return@collectLatest
                 try {
                     personalWaveQueue.prepare(binding, { owner, wave ->
                         AutPlayRuntime.serverFeatures(context, owner).startWave(wave)
@@ -89,6 +91,8 @@ internal fun myWaveNetworkAvailable(context: Context): Boolean = runCatching {
 internal enum class WaveConnection {
     OFFLINE, METERED, LIMITED, FAST;
 
+    val vaultAvailable: Boolean get() = this != OFFLINE
+
     fun prefetch(allowMetered: Boolean): WavePrefetchMode = when (this) {
         OFFLINE -> WavePrefetchMode.OFF
         METERED -> if (allowMetered) WavePrefetchMode.NEXT else WavePrefetchMode.OFF
@@ -96,6 +100,15 @@ internal enum class WaveConnection {
         FAST -> WavePrefetchMode.NEXT_3
     }
 }
+
+// A captive portal and a lost connection both emit OFFLINE. Re-reading INTERNET
+// here would treat the portal as online and miss the subsequent disconnect.
+internal fun Flow<WaveConnection>.waveVaultAvailability(): Flow<Boolean> =
+    map { it.vaultAvailable }.distinctUntilChanged()
+
+internal fun waveVaultAvailable(context: Context): Boolean = runCatching {
+    context.getSystemService(ConnectivityManager::class.java).waveConnection().vaultAvailable
+}.getOrDefault(false)
 
 internal fun ConnectivityManager.waveConnection(): WaveConnection {
     val caps = getNetworkCapabilities(activeNetwork) ?: return WaveConnection.OFFLINE

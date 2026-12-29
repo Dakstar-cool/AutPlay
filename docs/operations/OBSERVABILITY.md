@@ -38,6 +38,107 @@ Vault warnings show counts of missing/corrupt/quarantined replicas, quarantined 
 current account's quarantined uploads. Both dashboard and Vault detail use the same warning rule.
 These are persisted integrity observations, not a live disk capacity or mount probe.
 
+### Connection and error diagnostics
+
+Open the Sona admin dashboard at `/admin/` and find **Connections and errors**
+under API performance. The summary shows the latest error and the most frequent
+one when different. Expand the table for stage, outcome, HTTP status, request
+count, latest occurrence in browser time and maximum request duration. Close the
+table and move focus outside API performance to resume automatic refresh.
+
+- Compare the reported time with discovery, sign-in or registration, completion,
+  capabilities and devices. A successful response only confirms that stage on
+  the server. It cannot confirm that Android persisted the session.
+- A sign-in challenge returning 403 can precede normal registration. This check
+  is counted separately. A failure during completion or renewal is a different
+  event. Check the reason before assuming that a password is wrong.
+- A disconnect or server failure can follow a 2xx header during transfer. An
+  interrupted stream can also be the result of stopping playback. Compare the
+  pattern with sync, Vault and playback failures around the same time.
+- If no events match, check missing sources, service restarts and the network
+  path to Sona. The panel covers matched API requests observed by the reporting
+  processes. DNS failures, TLS handshakes and requests stopped by an upstream
+  proxy are outside this window.
+
+Counts describe requests across the server. They cannot be grouped by person,
+device or session. The diagnostic window contains only predefined categories,
+status codes, counters, timestamps and durations. No request URLs, headers,
+identifiers, credentials, exception text or payloads are added. Each API process
+keeps 30 one-minute buckets in memory and loses its window on restart. The
+dashboard uses the existing private metrics peers when configured. Missing
+peers, older peers without diagnostics and requests beyond the limit of 24
+distinct groups per minute per process are flagged. The table shows up to 32
+groups, prioritizing recent failures, and reports how many more are hidden.
+
+#### Database pressure in 1.1.10
+
+For API requests that fail before headers, lock waits, canceled statements,
+transaction timeouts and SQLAlchemy pool timeouts appear as HTTP 503 with
+outcome `timeout`. Deadlocks and serialization failures appear as `unavailable`.
+Correlate the time with `request_database_unavailable` and `request_completed`
+using the request ID in server logs. The database event carries a fixed reason
+and SQLSTATE when available. A canceled statement (57014) can also result from
+explicit cancellation. Verify the cause in PostgreSQL before adjusting limits.
+See [PostgreSQL error codes](https://www.postgresql.org/docs/18/errcodes-appendix.html)
+and [lock ordering](https://www.postgresql.org/docs/18/explicit-locking.html).
+
+The shared Bearer check reports a temporary store failure as 503
+(`unavailable`) before calling the protected operation. A rejected token still
+returns 401. Authentication failures caused by unavailable storage and safe
+reads may include `Retry-After: 5`. For a write interrupted after admission,
+check the operation result or follow its receipt protocol before retrying.
+The middleware never replays requests. Existing route-specific responses
+remain in effect. After streaming starts, a failed transfer retains the
+original status and is counted as interrupted.
+
+#### Connection history in 1.1.10
+
+The **Connection history** link opens `/admin/connection-history` for OWNER and ADMIN
+sessions. The older `/admin/diagnostics` link still redirects to the audit log.
+Select the last 7 or 30 days, source, app version, stage and result. Daily totals use
+UTC. Individual timestamps use browser time. Each row groups a source, version,
+stage, reason and status. Totals include all matching rows even when the table
+shows only the first 100 groups. Different sources can describe the same incident.
+Android reports have minute precision, with no HTTP code or duration.
+
+The overview checks the current and previous four minute buckets for groups of at
+least five errors with the same source, stage and reason. Up to five groups appear
+in descending order of frequency. A link opens the corresponding history across
+the versions involved. The warning clears as the events age out. This is an
+in-panel warning with no external notification. Retries on one phone can trigger
+it. Delayed reports are evaluated by event time. The app supplies its version
+in `X-AutPlay-Android-Version` on supported API requests. Treat versions and
+Android events as client reports. Missing or invalid versions appear as unknown.
+
+Upgrade Sona first. Alembic revision `0100_diagnostic_history` follows
+`0099_portable_kinds` and adds two tables in `audit`. Downgrading that step
+discards the diagnostic history and delivery receipts. All reporting instances
+share the database. A bounded in-memory writer sends aggregated API events
+approximately every 15 seconds and flushes on graceful shutdown. A crash or
+prolonged database outage can lose unflushed observations. Check process logs for
+`diagnostics_buffer_full`, `diagnostics_storage_limit`, `diagnostics_write_unavailable`
+and `diagnostics_purge_unavailable`. The report excludes events older than
+30 days. Hourly cleanup also removes stale receipts. Per source and minute,
+up to 16 distinct versions are retained before additional versions fall into
+unknown. Storage admits up to 128 distinct groups per source and minute.
+
+Android keeps a private queue of up to 128 grouped observations for up to 7 days.
+The client records DNS, TLS, offline, timeout, unreachable and disconnected
+outcomes on supported HTTPS API calls. Direct Media3 transfers, guest links and
+external sites are outside this client collector. A successful authenticated
+request to the matching trusted server enables delivery. Failures before sign-in
+can only appear after such a connection. A phone that never reconnects cannot
+deliver its reports. Android does not refresh credentials for diagnostics.
+
+`POST /api/v1/diagnostics/network` requires the existing Bearer session.
+The JSON payload is limited to 8192 bytes and 32 entries. Each entry contains
+only the UTC minute, numeric app version, stage, network reason and count.
+The random batch UUID is reused on retry and deduplicated for seven days.
+The endpoint accepts up to 120 new batches per minute across the deployment.
+It returns 204 on acceptance or duplicate, 400 on invalid input, 413 for an
+oversized body, 429 on capacity limits and 503 when storage is unavailable.
+Report delivery is excluded from the diagnostic window to prevent feedback loops.
+
 ## Minimum dashboard panels
 
 | Panel | Query/measure | Alert |

@@ -488,6 +488,97 @@ def _seed_many_candidates(session: Session, owner: Principal, count: int = 5001)
     return oldest
 
 
+def test_vault_page_retains_owner_history_preference_and_latest_release(
+    database_connection: Connection[Any], database_url: str
+) -> None:
+    """The owner can have a live reference but no library entry for a Vault recording."""
+    db = database_connection
+    engine = create_engine(database_url)
+    try:
+        sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
+        with sessions.begin() as session:
+            owner = _principal(session, "page-owner")
+            other = _principal(session, "page-other")
+            recording = _seed_many_candidates(session, owner, count=2)
+        alternate = _insert_recording(db, "Alternative")
+        matcher, calibrator, threshold = _prepare_active_policy(db, _insert_user(db, role="OWNER"))
+        ref = _insert_user_track_ref(db, owner.user_id)
+        for actor, reference in ((owner, ref), (other, _insert_user_track_ref(db, other.user_id))):
+            _append_applied_auto_match(
+                db,
+                user_id=actor.user_id,
+                user_track_ref_id=reference,
+                selected_recording_id=recording,
+                second_recording_id=alternate,
+                matcher=matcher,
+                calibrator=calibrator,
+                threshold=threshold,
+            )
+            db.execute(
+                "INSERT INTO library.user_track_preference (user_track_ref_id, preference) "
+                "VALUES (%s, %s)",
+                (reference, "LIKED" if actor == owner else "DISLIKED"),
+            )
+            db.execute(
+                "INSERT INTO library.listening_event "
+                "(user_id, device_id, user_track_ref_id, recording_id, started_at) "
+                "VALUES (%s, %s, %s, %s, now())",
+                (actor.user_id, actor.device_id, reference, recording),
+            )
+        newest = uuid4()
+        db.execute(
+            """
+            WITH album AS (
+                INSERT INTO catalog.release_group
+                    (artist_credit_id, title, normalized_title, primary_type)
+                SELECT artist_credit_id, 'Album', 'album', 'ALBUM' FROM catalog.recording
+                WHERE recording_id=%s RETURNING release_group_id, artist_credit_id
+            ), editions AS (
+                INSERT INTO catalog.release (release_id, release_group_id, artist_credit_id,
+                                             title, release_date, date_precision)
+                SELECT id, release_group_id, artist_credit_id, 'Album', released, 'DAY'
+                FROM album CROSS JOIN (VALUES (uuidv7(), DATE '2020-01-01'),
+                                              (%s, DATE '2024-01-01')) v(id, released)
+                RETURNING release_id, artist_credit_id
+            ), media AS (
+                INSERT INTO catalog.medium (release_id, position)
+                SELECT release_id, 1 FROM editions RETURNING release_id, medium_id
+            )
+            INSERT INTO catalog.release_track
+                (medium_id, recording_id, artist_credit_id, sequence_no, title)
+            SELECT medium_id, %s, artist_credit_id, 1, 'Track'
+            FROM media JOIN editions USING (release_id)
+            """,
+            (recording, newest, recording),
+        )
+        db.commit()
+        for policy, favorites, pack in (
+            ("1", False, False),
+            ("6", True, False),
+            ("6", False, True),
+            ("8", True, False),
+        ):
+            runtime = SqlAlchemyRecommendationRuntime(sessions, snapshot_policy_version=policy)
+            snapshot = runtime.capture(
+                owner.user_id,
+                retained_until=datetime.now(UTC) + timedelta(days=1),
+                include_short_term_interest=favorites,
+                offline_pack=pack,
+            )
+            assert len(snapshot.tracks) == 2
+            track = next(t for t in snapshot.tracks if t.recording_id == recording)
+            assert track.user_track_ref_id == ref and track.availability == "VAULT"
+            assert track.preference == "LIKED"
+            assert track.play_count == 1
+            # The fixture has no played duration. V8 retains the event for repeat
+            # suppression but it cannot count as deliberate listening.
+            assert track.organic_play_count == (0 if policy == "8" else 1)
+            assert track.release_key == str(newest)
+            assert track.release_date_ordinal == datetime(2024, 1, 1, tzinfo=UTC).toordinal()
+    finally:
+        engine.dispose()
+
+
 def test_snapshot_limit_selects_the_same_recent_5000_recordings(database_url: str) -> None:
     """Bounded snapshot truncation has a stable, recorded global selection policy."""
     engine = create_engine(database_url)
@@ -697,7 +788,7 @@ def test_v6_keeps_solo_credit_when_a_guest_is_provisional(database_url: str) -> 
         engine.dispose()
 
 
-def test_v6_snapshot_keeps_older_artists_and_replays_v5_after_bulk_import(
+def test_current_snapshot_keeps_older_artists_and_replays_v5_after_bulk_import(
     database_url: str,
 ) -> None:
     engine = create_engine(database_url)
@@ -743,20 +834,23 @@ def test_v6_snapshot_keeps_older_artists_and_replays_v5_after_bulk_import(
         assert len(previous.items) == 2
 
         service = build_recommendation_service(engine)
-        runtime = SqlAlchemyRecommendationRuntime(sessions, snapshot_policy_version="6")
+        runtime = SqlAlchemyRecommendationRuntime(sessions, snapshot_policy_version="11")
         first = service.recommend(query)
-        assert first.request.pipeline == previous.request.pipeline
+        assert first.request.pipeline == baseline_pipeline_definition("10")
+        assert previous.request.pipeline == baseline_pipeline_definition("5")
         online = runtime.load(uid, first.request.snapshot.snapshot_id)
-        assert online is not None and online.policy_version == "6"
+        assert online is not None and online.policy_version == "11"
         assert len(online.tracks) == 1024
         assert alternatives <= {track.recording_id for track in online.tracks}
-        # Without a Favorites event the offline capture should select the same universe.
+        # With the same seed and no Favorites, turning off short-term interest is a no-op.
         offline = runtime.capture(
             uid,
             retained_until=datetime.now(UTC) + timedelta(days=1),
             include_short_term_interest=False,
+            seed=query.seed,
+            page_size=query.limit,
         )
-        assert offline.policy_version == "6"
+        assert offline.policy_version == "11"
         assert offline.tracks == online.tracks
         repeated = service.recommend(query)
         assert repeated.items == first.items

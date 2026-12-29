@@ -117,6 +117,8 @@ class SonaShadowCoordinator:
     def _load_bound_baseline(
         self, trace: RecommendationRequestTrace
     ) -> RecommendationInputSnapshot:
+        if not self._service.matches_baseline(trace.pipeline):
+            raise ReplayInputUnavailable
         snapshot = self._snapshots.load(trace.query.user_id, trace.snapshot.snapshot_id)
         if snapshot is None or snapshot.reference != trace.snapshot:
             raise ReplayInputUnavailable
@@ -132,6 +134,8 @@ def build_sona_shadow_evidence(
     """Freeze one canonical shadow result against exact P11 and R1 inputs."""
 
     trace = p11_response.request
+    if not service.matches_baseline(trace.pipeline):
+        raise ValueError("Sona shadow and CPU baseline manifests do not match")
     status = SonaShadowStatus.DEGRADED if result.degraded_to_p11 else SonaShadowStatus.SUCCEEDED
     output_sha256 = _output_sha256(result.output)
     ranking_sha256 = _postprocessed_ranking_sha256(result.postprocessed_ranking)

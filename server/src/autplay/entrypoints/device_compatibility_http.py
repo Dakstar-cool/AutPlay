@@ -9,7 +9,12 @@ from fastapi import APIRouter, Request
 from starlette.responses import JSONResponse
 
 from autplay.application.device_compatibility import DeviceCompatibilityService
-from autplay.domain.auth import AccessTokenClaims, InvalidAccessTokenError, Principal
+from autplay.domain.auth import (
+    AccessAuthenticationUnavailableError,
+    AccessTokenClaims,
+    InvalidAccessTokenError,
+    Principal,
+)
 from autplay.domain.device_compatibility import DeviceCompatibilityError
 from autplay.runtime.http import ApiError
 
@@ -45,6 +50,8 @@ def create_device_compatibility_router(
         try:
             principal, claims = authenticate(credential)
             return JSONResponse(service.capabilities(principal, claims), headers=_NO_STORE)
+        except AccessAuthenticationUnavailableError:
+            raise _error(DeviceCompatibilityError()) from None
         except InvalidAccessTokenError as error:
             raise _error(DeviceCompatibilityError("authentication_required", 401)) from error
         except DeviceCompatibilityError as error:

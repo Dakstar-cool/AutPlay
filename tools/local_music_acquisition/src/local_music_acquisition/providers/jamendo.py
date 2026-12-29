@@ -22,14 +22,19 @@ import tempfile
 import time
 import unicodedata
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Never, Protocol
 from urllib.parse import urlsplit
 
+import requests
+from urllib3.exceptions import HTTPError
+
+from .. import network_budget
 from ..xray import XrayManager, proxy_address
+from ._transfer_deadline import TransferDeadline
 
 JAMENDO_API_VERSION = "3.0"
 JAMENDO_TRACKS_URL = "https://api.jamendo.com/v3.0/tracks/"
@@ -41,6 +46,7 @@ DEFAULT_MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 15
 MIN_PROVIDER_INTERVAL_SECONDS = 1.0
 USER_AGENT = "AutPlay-Authorized-Jamendo-Tool/1.0"
+_AUDIO_ACCEPT = "audio/mpeg,application/octet-stream;q=0.9,*/*;q=0.1"
 _AUDIO_CONTENT_TYPES = frozenset(
     {"application/octet-stream", "audio/mp3", "audio/mpeg", "binary/octet-stream"}
 )
@@ -104,6 +110,12 @@ class TrackCandidate:
     share_url: str
     download_url: str
     source_metadata: dict[str, object] | None = field(default=None, compare=False)
+
+    @property
+    def artist_id(self) -> str | None:
+        identifiers = (self.source_metadata or {}).get("external_ids")
+        value = identifiers.get("native_artist_id") if isinstance(identifiers, dict) else None
+        return value if isinstance(value, str) and value else None
 
     @property
     def duration(self) -> str:
@@ -271,11 +283,16 @@ class CurlTransport:
         # Keep the application ID on the direct API connection. Only the
         # freshly authorized storage transfer uses the operator's media route.
         with self._media_route.lease() if self._media_route else nullcontext() as route:
+            if network_budget.enabled():
+                self._wait_for_request_slot()
+                return _paced_audio(
+                    download_url, destination, max_bytes, self._timeout_seconds, route
+                )
             return self._request_to_file(
                 download_url,
                 destination,
                 parameters=(),
-                accept="audio/mpeg,application/octet-stream;q=0.9,*/*;q=0.1",
+                accept=_AUDIO_ACCEPT,
                 max_bytes=max_bytes,
                 failure_code="download_failed",
                 include_client_id=False,
@@ -384,6 +401,71 @@ class CurlTransport:
             if remaining > 0:
                 time.sleep(remaining)
         self._last_request_started_at = time.monotonic()
+
+
+def _paced_audio(
+    url: str, destination: Path, max_bytes: int, timeout: int, route: str | None
+) -> TransferReceipt:
+    """Read only the authorized storage object. No API credentials, ambient proxies or retries."""
+    if route is not None:
+        proxy_address(route)
+    transfer = TransferDeadline(time.monotonic() + timeout)
+    try:
+        # A single adapter request never follows redirects or prepares a follow-up request.
+        request = requests.Request(
+            "GET",
+            url,
+            headers={
+                "Accept": _AUDIO_ACCEPT,
+                "Accept-Encoding": "identity",
+                "User-Agent": USER_AGENT,
+            },
+        ).prepare()
+        track_id = urlsplit(url).path.split("/")[3]
+        if not request.url or not _is_jamendo_download_url(request.url, track_id=track_id):
+            raise JamendoToolError("download_url_invalid")
+        with (
+            closing(requests.adapters.HTTPAdapter(max_retries=0)) as adapter,
+            adapter.send(
+                request,
+                stream=True,
+                verify=True,
+                proxies={"https": route} if route else {},
+                timeout=(min(10, timeout), timeout),
+            ) as response,
+        ):
+            if (
+                response.status_code != 200
+                or response.headers.get("Content-Encoding", "identity").strip().lower()
+                != "identity"
+            ):
+                raise JamendoToolError("download_failed")
+            length = response.headers.get("Content-Length")
+            if length is not None:
+                if not re.fullmatch(r"[0-9]{1,12}", length):
+                    raise JamendoToolError("download_failed")
+                if int(length) > max_bytes:
+                    raise JamendoToolError("response_too_large")
+            count = 0
+            with destination.open("wb") as file:
+                while True:
+                    # Check elapsed time even on short socket reads and a slow trickle.
+                    block = response.raw.read1(network_budget.QUANTUM, decode_content=False)
+                    transfer.charge(len(block))
+                    if time.monotonic() > transfer.deadline:
+                        raise JamendoToolError("download_failed")
+                    if not block:
+                        break
+                    count += len(block)
+                    if count > max_bytes:
+                        raise JamendoToolError("response_too_large")
+                    file.write(block)
+            if not count or (length is not None and count != int(length)):
+                raise JamendoToolError("download_failed")
+            mime = response.headers.get("Content-Type", "").partition(";")[0].strip().casefold()
+            return TransferReceipt(mime, count)
+    except (OSError, HTTPError, ValueError):
+        raise JamendoToolError("download_failed") from None
 
 
 def load_client_id(path: Path) -> str:
@@ -542,6 +624,14 @@ def download_track(
         raise JamendoToolError("output_directory_unavailable")
 
     refreshed = refresh_track_permission(ranked_track.candidate.track_id, transport=transport)
+    selected = ranked_track.candidate
+    if (
+        (selected.artist_id is not None and selected.artist_id != refreshed.artist_id)
+        or _normalize_match_text(selected.artist) != _normalize_match_text(refreshed.artist)
+        or _normalize_match_text(selected.title) != _normalize_match_text(refreshed.title)
+        or abs(selected.duration_seconds - refreshed.duration_seconds) > 2
+    ):
+        raise JamendoToolError("download_identity_changed")
     file_stem = sanitize_filename(f"{refreshed.artist} - {refreshed.title}")
     audio_descriptor, audio_name = tempfile.mkstemp(
         prefix=".autplay-jamendo-",

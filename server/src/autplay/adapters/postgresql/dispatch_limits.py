@@ -32,6 +32,7 @@ JOB_TYPES = (
     "music.favorites.artist",
     "music.preservation.original",
     "music.popular-release.track",
+    "music.personal-release.track",
 )
 
 JOB_CLASS_SQL = """CASE

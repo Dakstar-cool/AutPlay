@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="self_pairing_title">Подключение телефонов</string>
-    <string name="self_pairing_add">Добавить другой телефон</string>
-    <string name="self_pairing_scan">Сканировать QR с другого телефона</string>
+    <string name="self_pairing_add">Подключить свой телефон</string>
+    <string name="self_pairing_scan">Сканировать QR-код</string>
     <string name="self_pairing_hint">Медиатека, история прослушивания и предпочтения хранятся в вашем аккаунте. Остальные телефоны останутся подключёнными.</string>
-    <string name="self_pairing_qr_hint">Отсканируйте QR в AutPlay на новом телефоне. Держите оба телефона рядом.</string>
+    <string name="self_pairing_qr_hint">На новом телефоне в разделе «Аккаунт и устройства» нажмите «Сканировать QR-код». Затем сверьте цифры на обоих телефонах.</string>
     <string name="self_pairing_compare">Убедитесь, что на обоих телефонах одинаковый код:</string>
     <string name="self_pairing_codes_match">Коды совпадают — разрешить подключение</string>
     <string name="self_pairing_reject">Отклонить подключение</string>

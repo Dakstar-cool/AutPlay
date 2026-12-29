@@ -8,6 +8,7 @@ import androidx.sqlite.execSQL
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.application.recommendation.OfflineRecommendationRepository
+import app.autplay.data.local.entity.LibraryEntryEntity
 import app.autplay.data.local.entity.UserTrackPreferenceEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
 import java.util.UUID
@@ -112,13 +113,19 @@ class WaveAnswerQueueTest {
                 lastLocalSequence = 0, createdAtMs = 1, updatedAtMs = 1, deletedAtMs = null,
                 serverProfileId = first.profileId,
             )
-            db.libraryDao().upsertTrackRefs(listOf(
+            val tracksByRef = listOf(
                 track.copy(localUserTrackRefId = id(21)),
                 track.copy(localUserTrackRefId = id(22), deletedAtMs = 2),
                 track.copy(localUserTrackRefId = id(23), serverProfileId = id(24)),
                 track.copy(localUserTrackRefId = id(25), serverRecordingId = id(26)),
                 track,
-            ))
+            )
+            db.libraryDao().upsertTrackRefs(tracksByRef + track.copy(localUserTrackRefId = id(27)))
+            // The final reference has no corresponding library entry.
+            db.libraryDao().upsertEntries(tracksByRef.mapIndexed { index, ref ->
+                LibraryEntryEntity(id(30L + index), null, ref.localUserTrackRefId, 1,
+                    "IMPORT", "LOCAL", "LOCAL_ONLY", null, 0, null, 1, ref.serverProfileId)
+            })
             suspend fun tracks(profile: String) =
                 dao.tracks(profile, first.serverRecordingId).map { it.localUserTrackRefId }
             assertEquals(listOf(id(20), id(21)), tracks(first.profileId))

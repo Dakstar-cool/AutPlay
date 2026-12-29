@@ -234,19 +234,21 @@ class AdaptiveShellTest {
     }
 
     @Test
-    fun unavailableRecommendationFeedLeavesTheWheelAndEmptyReleasesVisible() {
+    fun unavailableRecommendationFeedLeavesTheWheelWithoutAnEmptyReleaseSection() {
         composeRule.setContent {
             AutPlayTheme {
                 HomeProductScreen(
-                    state = HomeScreenUiState(false, false, true, emptyList(), emptyList(), recommendationError = true),
+                    state = HomeScreenUiState(false, false, true, emptyList(), emptyList(), recommendationError = true,
+                        wheelOrder = listOf("rock"), wheelMixes = mapOf(
+                            "rock" to app.autplay.application.recommendation.HomeWheelMix("rock", null, setOf("a", "b"), durationMs = 3_600_000L))),
                     contentPadding = PaddingValues(),
                 )
             }
         }
         val home = composeRule.onNodeWithTag("home-product-list")
         home.performScrollToNode(hasTestTag("home-wave-wheel"))
-        home.performScrollToNode(hasTestTag("home-releases-section"))
-        composeRule.onNodeWithText(context.getString(R.string.home_empty_releases)).assertIsDisplayed()
+        composeRule.onNodeWithTag("home-releases-section").assertDoesNotExist()
+        composeRule.onNodeWithText(context.getString(R.string.home_empty_releases)).assertDoesNotExist()
         composeRule.onNodeWithText(context.getString(R.string.home_offline_fallback)).assertDoesNotExist()
         composeRule.onNodeWithText(context.getString(R.string.action_retry)).assertDoesNotExist()
     }

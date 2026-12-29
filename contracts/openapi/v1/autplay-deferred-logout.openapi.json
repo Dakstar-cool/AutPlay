@@ -1,0 +1,42 @@
+{
+  "openapi": "3.1.0",
+  "info": {"title": "AutPlay deferred session logout", "version": "1.0.0"},
+  "servers": [{"url": "/api/v1"}],
+  "paths": {
+    "/account/sessions/deferred-logout": {
+      "post": {
+        "operationId": "deferredSessionLogout",
+        "description": "Close the signed session and its rotation successors on the previous server. A new login has its own family. Repeat the same envelope after a lost response. The endpoint rejects Authorization headers and accepts at most 2048 bytes.",
+        "security": [],
+        "x-autplay-authorization": "PORTABLE_ACCOUNT_AND_DEVICE_SIGNED_SESSION_FAMILY",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "../../deferred-logout/v1/deferred-logout.schema.json"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Terminal receipt for this operation. The same signed request returns the same receipt.",
+            "headers": {
+              "Cache-Control": {"schema": {"type": "string", "const": "no-store"}},
+              "Pragma": {"schema": {"type": "string", "const": "no-cache"}}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "../../profile-pairing/v1/lifecycle-result.schema.json"}
+              }
+            }
+          },
+          "400": {"description": "Invalid envelope or unexpected credentials"},
+          "401": {"description": "The signed operation could not be authorized"},
+          "413": {"description": "The envelope exceeds 2048 bytes"},
+          "429": {"description": "Retry after the source rate limit window"},
+          "503": {"description": "Temporarily unavailable"}
+        }
+      }
+    }
+  }
+}

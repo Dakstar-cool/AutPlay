@@ -3,16 +3,20 @@ package app.autplay.ui.settings
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import app.autplay.CheckForAndroidUpdate
 import app.autplay.LocalCheckForAndroidUpdate
 import app.autplay.R
@@ -144,6 +148,70 @@ class SettingsNavigationTest {
         label(app.autplay.R.string.settings_account_service_unavailable).assertIsDisplayed()
         label(app.autplay.R.string.nav_server_features).assertDoesNotExist()
         compose.runOnIdle { assertEquals(3, probes) }
+    }
+
+    @Test fun recommendationsExpandInPlaceAndRespectAvailableActions() {
+        var edits = 0
+        val signedOut = mutableStateOf(false)
+        compose.setContent {
+            AutPlayTheme(interfaceAnimationsEnabled = false) {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    SettingsProductScreen(
+                        NonSecretSettings(accountSignedOut = signedOut.value), {}, {}, {}, {}, {}, {},
+                        onNavigate = { error("Inline controls should leave the settings screen open") },
+                        editArtistChoices = if (signedOut.value) null else ({ edits++ }),
+                    )
+                }
+            }
+        }
+        val artists = compose.onNodeWithTag("settings-edit-artists")
+        val exclusions = compose.onNodeWithTag("recommendation-exclusions")
+        val section = compose.onNodeWithTag("settings-recommendations")
+        artists.assertDoesNotExist()
+        exclusions.assertDoesNotExist()
+        section.performScrollTo().performClick()
+        artists.performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+        compose.runOnIdle { assertEquals(1, edits) }
+        exclusions.performScrollTo().assertHasClickAction()
+        section.performScrollTo().performClick()
+        exclusions.assertDoesNotExist()
+        compose.runOnIdle { signedOut.value = true }
+        section.assertDoesNotExist()
+        compose.onNodeWithTag("settings-row-settings-playback").assertExists()
+    }
+
+    @Test fun largeTextKeepsProfileActionsSeparateAndTransferInPrivacy() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val page = mutableStateOf<UiDestination>(UiDestination.Settings)
+        var exports = 0
+        var imports = 0
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                AutPlayTheme {
+                    Column(Modifier.width(288.dp).verticalScroll(rememberScrollState())) {
+                        SettingsProductScreen(
+                            NonSecretSettings(), {}, {}, {}, {}, { exports++ }, { imports++ },
+                            onNavigate = { page.value = it }, page = page.value,
+                            profileName = "A long listener name",
+                        )
+                    }
+                }
+            }
+        }
+        val avatar = compose.onNodeWithTag("settings-avatar-actions")
+        val profile = compose.onNodeWithTag("settings-row-profile")
+        avatar.assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+        check(avatar.getUnclippedBoundsInRoot().right <= profile.getUnclippedBoundsInRoot().left)
+        compose.onNodeWithTag("settings-row-privacy-data").performScrollTo().performClick()
+        compose.onNodeWithText(context.getString(R.string.settings_export)).performScrollTo().performClick()
+        compose.onNodeWithText(context.getString(R.string.settings_import)).performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(1, exports)
+            assertEquals(1, imports)
+            page.value = UiDestination.SettingsAbout
+        }
+        compose.onNodeWithText(context.getString(R.string.settings_transfer)).assertDoesNotExist()
+        compose.onNodeWithTag("settings-row-settings-diagnostics").performScrollTo().assertIsDisplayed()
     }
 
     @Test fun profileAndSixSectionsNavigateAndLocalAudioActionIsDirect() {

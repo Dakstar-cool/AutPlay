@@ -9,6 +9,8 @@ data class RecentlyPlayedWaveRecording(
 
 data class VariationOutcomeRow(val refId: String, val kind: String?, val surface: String?, val plays: Long, val skips: Long)
 
+data class WaveDurationRow(val refId: String, val durationMs: Long?)
+
 internal const val WAVE_RECORDINGS = """
     SELECT u.local_user_track_ref_id AS refId,
            CASE json_type(m.payload_json, '$.fields.title')

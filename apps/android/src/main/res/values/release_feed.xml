@@ -1,0 +1,7 @@
+<resources>
+    <string name="release_feed_partial_date">Some releases are missing the month they came out. We can’t tell which of them are new yet.</string>
+    <string name="release_feed_last">Latest release</string>
+    <string name="release_feed_updating">Checking for new releases…</string>
+    <string name="release_feed_delayed">The catalogue is still updating. Check back later.</string>
+    <string name="release_feed_unavailable">Couldn’t check for new releases. Reopen Home to try again.</string>
+</resources>

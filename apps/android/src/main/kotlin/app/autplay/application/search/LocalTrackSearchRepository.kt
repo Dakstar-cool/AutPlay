@@ -1,6 +1,7 @@
 package app.autplay.application.search
 
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.entity.UserTrackRefEntity
 import androidx.room3.withReadTransaction
 import app.autplay.application.library.names
 import app.autplay.application.library.decoded
@@ -12,6 +13,11 @@ data class LocalTrackSearchResult(
     val rawTitle: String?,
     val rawArtist: String?,
     val serverUserTrackRefId: String? = null,
+    val durationMs: Long? = null,
+    val recordingId: String? = null,
+    val recordingMbid: String? = null,
+    val localRecordingId: String? = null,
+    val album: String? = null,
 )
 
 /** Bounded product search projection; raw queries never reach SQL and empty input never scans. */
@@ -34,12 +40,18 @@ class LocalTrackSearchRepository(
             ?: database.searchDao().searchLegacy(match, limit)
         val records = database.libraryDao().trackRefs(ids, limit).associateBy { it.localUserTrackRefId }
         val profile = profileId ?: "legacy-unscoped"
-        val ranked = ids.mapNotNull(records::get).distinctBy { it.serverRecordingId ?: it.localUserTrackRefId }
-        val credited = if (ranked.size < limit && (kind == LibrarySearchKind.Artist || kind == LibrarySearchKind.All)) {
+        fun UserTrackRefEntity.recording() = serverRecordingId?.takeIf { it.isNotBlank() && resolutionStatus == "RESOLVED" }
+        fun key(track: UserTrackRefEntity) = track.recording()?.let { "recording:$it" } ?: "ref:${track.localUserTrackRefId}"
+        val ranked = ids.mapNotNull(records::get)
+        val credited = if (ranked.distinctBy(::key).size < limit && (kind == LibrarySearchKind.Artist || kind == LibrarySearchKind.All)) {
             database.catalogProjectionDao().tracksForArtistName(profile, artistWordPattern(rawQuery), limit)
         } else emptyList()
-        val ordered = (ranked + credited)
-            .distinctBy { it.serverRecordingId ?: it.localUserTrackRefId }.take(limit)
+        val groups = (ranked + credited).groupBy(::key).values.take(limit)
+        val repeated = groups.filter { it.size > 1 }.flatten().map { it.localUserTrackRefId }
+        val offline = if (repeated.isEmpty()) emptySet() else database.searchDao().offlineForQueue(profile, repeated).toSet()
+        val ordered = groups.map { matches ->
+            matches.firstOrNull { it.localUserTrackRefId in offline } ?: matches.first()
+        }
         if (ordered.isEmpty()) return@withReadTransaction emptyList()
         val metadata = database.trackMetadataDao().forTracks(profile, ordered.map { it.localUserTrackRefId })
             .associateBy { it.localUserTrackRefId }
@@ -51,6 +63,11 @@ class LocalTrackSearchRepository(
                 serverUserTrackRefId = track.serverUserTrackRefId,
                 rawTitle = names.title,
                 rawArtist = names.artist,
+                durationMs = track.rawDurationMs,
+                recordingId = track.recording(),
+                recordingMbid = effective?.text("mb_recording_id"),
+                localRecordingId = track.localRecordingId,
+                album = if (effective == null) track.rawAlbum else effective.text("album", track.rawAlbum),
             )
         }
     }

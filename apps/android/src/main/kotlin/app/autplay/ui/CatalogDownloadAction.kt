@@ -41,6 +41,7 @@ import app.autplay.download.MediaDownloadComponents
 import app.autplay.download.TransferProgress
 import app.autplay.ui.downloads.DownloadProgressRing
 import app.autplay.ui.downloads.catalogWaitLabel
+import app.autplay.ui.downloads.currentDownloadsByTrack
 import app.autplay.ui.downloads.collectionWaitLabel
 import app.autplay.ui.downloads.downloadWaitText
 import app.autplay.ui.downloads.transferWaitMinutes
@@ -59,7 +60,7 @@ private fun deviceBatch(db: AutPlayDatabase, profile: String, refs: Set<String>)
     if (refs.isEmpty()) flowOf(DeviceBatch()) else combine(refs.chunked(500).map { page ->
         combine(db.searchDao().offlineTrackIds(profile, page, permanentOnly = true), db.localAudioDao().collectionDownloads(profile, page)) { offline, intents ->
             val ready = offline.toSet()
-            val active = intents.distinctBy { it.localUserTrackRefId }.filter {
+            val active = intents.currentDownloadsByTrack({ it.localUserTrackRefId }, { it.state }, { it.updatedAtMs }).values.filter {
                 it.localUserTrackRefId !in ready && it.state in setOf("REQUESTED", "QUEUED", "DOWNLOADING", "PAUSED")
             }.mapTo(mutableSetOf()) { it.media3DownloadId ?: it.downloadIntentId }
             DeviceBatch(ready.size, active, intents.any { it.state == "DOWNLOADING" && it.localUserTrackRefId !in ready })
@@ -246,6 +247,7 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
             starting = op
             store.begin(target, op, requested.orEmpty(), missing,
                 artistTitle = itemTitle.takeIf { kind == "artist" },
+                collectionTitle = itemTitle.takeUnless { kind == "artist" },
                 artistFromCatalog = (libraryArtist == null).takeIf { kind == "artist" }, preserveOrder = kind == "playlist", vaultStage = true)
             store.setPhoneRequested(op, alsoOnPhone)
             CatalogDownloadWorker.enqueue(context, profile, user, op, kind, if (tracks == null) artistMbid ?: id else op, false, true,
@@ -366,7 +368,7 @@ private fun PhoneDownloadAction(profile: String, user: String, vaultOperation: S
     val total = result?.let { refs.size + it.unavailable } ?: (inVault + (vault?.unavailable ?: 0))
     val busy = activeWork || device.active.isNotEmpty()
     val complete = refs.isNotEmpty() && device.ready == refs.size
-    val failed = !busy && result == null && work.any { it.state == WorkInfo.State.FAILED }
+    val failed = !busy && !complete && work.orEmpty().any { it.state == WorkInfo.State.FAILED }
     val transfers = transferFiles(device.active)
     val share = transfers.transferShare(total)
     val fraction = share?.takeIf { refs.isNotEmpty() }?.let { (device.ready + it) / refs.size }
@@ -376,6 +378,9 @@ private fun PhoneDownloadAction(profile: String, user: String, vaultOperation: S
         vault == null -> stringResource(R.string.catalog_download_artist_phone_after_vault)
         inVault == 0 -> stringResource(R.string.download_no_vault_audio)
         failed -> stringResource(R.string.download_retry_inline)
+        activeWork && work != null && work.none { it.state == WorkInfo.State.RUNNING } ->
+            stringResource(R.string.download_state_queued)
+        activeWork && work != null -> stringResource(R.string.catalog_download_artist_phone_working)
         result != null -> stringResource(R.string.catalog_download_artist_phone_count, device.ready, total)
         busy -> stringResource(R.string.catalog_download_artist_phone_working)
         else -> stringResource(R.string.catalog_download_artist_phone)

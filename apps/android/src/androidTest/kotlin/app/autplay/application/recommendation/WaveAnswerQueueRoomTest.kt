@@ -6,19 +6,28 @@ import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.application.playback.NewPlaybackQueueEntry
 import app.autplay.application.playback.PlaybackPersistenceRepository
 import app.autplay.application.sync.ClientEventBinding
+import app.autplay.application.sync.MusicAccountReset
+import app.autplay.application.sync.OkHttpSyncTransport
 import app.autplay.application.sync.SyncBindingInitializer
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.dao.PlaylistWaveMember
+import app.autplay.data.local.entity.LibraryEntryEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.data.local.entity.WaveFit
 import app.autplay.data.local.entity.WaveQuestionDisplayEntity
 import app.autplay.data.local.entity.WaveQuestionEntity
+import app.autplay.data.security.CredentialStore
 import app.autplay.domain.DeviceId
 import app.autplay.domain.LocalId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -45,6 +54,10 @@ class WaveAnswerQueueRoomTest {
     private var active: WaveAnswerBinding? = owner
     private val queue get() = WaveAnswerQueue(db) { active }
 
+    private fun libraryEntry(trackId: String) = LibraryEntryEntity(
+        id(), id(), trackId, 1, "IMPORT", "LOCAL", "CLEAN", 1, 0, null, 1, profile,
+    )
+
     @Before fun seed(): Unit = runBlocking {
         db = AutPlayDatabase.open(context, name)
         val client = ClientEventBinding(UserId(owner.ownerId.toString()), owner.deviceId, ServerProfileId(profile))
@@ -59,6 +72,7 @@ class WaveAnswerQueueRoomTest {
                 deletedAtMs = null, serverProfileId = profile,
             ))
         }
+        db.libraryDao().upsertEntry(libraryEntry(ref))
         PlaybackPersistenceRepository(db).activateQueue(wave.id, entries, "USER",
             wave.queueContext(client.copy(journalEpoch = LocalId(epoch))), profile, "GENERAL", 1,
             startEntryId = eighth.queueEntryId)
@@ -277,6 +291,56 @@ class WaveAnswerQueueRoomTest {
         assertNull(queue.begin(session, target))
     }
 
+    @Test fun aRemovedEntryLeavesNewDecisionsLocalUntilAnotherExplicitEdit(): Unit = runBlocking {
+        val dao = db.libraryDao()
+        val original = requireNotNull(dao.entryForTrack(ref))
+        dao.upsertEntry(original.copy(removedAtMs = 2, syncState = "DIRTY"))
+        val local = save(WaveFit.PARTIAL)
+        assertEquals(local.answer, answer())
+        assertTrue(rows().isEmpty())
+        val alias = requireNotNull(dao.trackRef(ref)).copy(localUserTrackRefId = id(), serverUserTrackRefId = id())
+        dao.upsertTrackRef(alias)
+        dao.upsertEntry(libraryEntry(alias.localUserTrackRefId))
+        assertFalse(queue.prepareRead(session, target))
+        assertTrue(rows().isEmpty())
+        dao.upsertEntry(original)
+        assertFalse(queue.prepareRead(session, target))
+        assertNull(queue.begin(session, target))
+        assertTrue(rows().isEmpty())
+        val changed = save(WaveFit.STRONG)
+        assertEquals(changed.answer, answer())
+        if (WaveQuestions.pilot) {
+            assertEquals(changed.answer?.eventId, requireNotNull(queue.begin(session, target)).eventId)
+        } else assertTrue(rows().isEmpty())
+    }
+
+    @Test fun aReplyWaitsForALiveSameProfileLibraryEntryAndConfirmedAvailability(): Unit = runBlocking {
+        if (!WaveQuestions.pilot) return@runBlocking
+        val dao = db.libraryDao()
+        val original = requireNotNull(dao.entryForTrack(ref))
+        val local = save(WaveFit.NO)
+        val sent = requireNotNull(queue.begin(session, target))
+        val request = rows().single().snapshot
+        val unavailable = listOf(original.copy(serverProfileId = id()), original.copy(removedAtMs = 2)) +
+            listOf("AVAILABLE", "PENDING", "NOT_FOUND", "AMBIGUOUS", "REMOVED").map {
+                original.copy(availabilityStatus = it)
+            }
+        for (entry in unavailable) {
+            dao.upsertEntry(entry)
+            assertTrue(queue.targets(session).isEmpty())
+            assertFalse(queue.prepareRead(session, target))
+            assertFalse(queue.finish(session, sent, WaveAnswerStatus.APPLIED, state(sent)))
+            assertArrayEquals(request, rows().single().snapshot)
+            assertEquals(local.answer, answer())
+        }
+        for (status in listOf("LOCAL", "VAULT", "EXTERNAL")) {
+            dao.upsertEntry(original.copy(availabilityStatus = status))
+            assertEquals(sent, queue.begin(session, target))
+        }
+        assertTrue(queue.finish(session, sent, WaveAnswerStatus.REPLAY, state(sent)))
+        assertTrue(queue.targets(session, pendingOnly = true).isEmpty())
+    }
+
     @Test fun answerOnAnotherLiveReferenceSuppressesAnAlreadyPlannedQuestion(): Unit = runBlocking {
         val dao = db.libraryDao()
         val unseen = requireNotNull(dao.waveQuestion(profile)).copy(shownCount = 0, shownAtMs = null)
@@ -286,6 +350,7 @@ class WaveAnswerQueueRoomTest {
             localUserTrackRefId = "00000000-0000-4000-8000-000000000000", serverUserTrackRefId = id(),
         )
         dao.upsertTrackRef(alias)
+        dao.upsertEntry(libraryEntry(alias.localUserTrackRefId))
         val first = db.waveAnswerQueueDao().tracks(profile, target.serverRecordingId).first().localUserTrackRefId
         assertEquals(alias.localUserTrackRefId, first)
         val reply = WaveAnswerMutation(id(), target.serverRecordingId, target.theme, 0,
@@ -352,6 +417,52 @@ class WaveAnswerQueueRoomTest {
         assertNull(answer())
     }
 
+    @Test fun musicResetRemovesPendingAndLocalAnswersBeforeRetryingAnAcknowledgement(): Unit = runBlocking {
+        val local = save(WaveFit.NO)
+        val sent = queue.begin(session, target)
+        assertEquals(WaveQuestions.pilot, sent != null)
+        val foreign = rows().singleOrNull()?.copy(profileId = id(), ownerId = id())
+        if (foreign != null) assertTrue(db.waveAnswerQueueDao().insert(foreign) > 0L)
+        val binding = ClientEventBinding(UserId(owner.ownerId.toString()), owner.deviceId, ServerProfileId(profile))
+        val before = requireNotNull(db.syncDao().cursor(profile)).journalEpoch
+        val resetId = id()
+        var loseAck = true
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            check(request.url.encodedPath == "/api/v1/account/music-reset")
+            if (request.method == "PUT" && loseAck) {
+                loseAck = false
+                throw java.io.IOException("Synthetic lost reset acknowledgement")
+            }
+            val body = """{"reset_id":"$resetId","pending":${request.method == "GET"}}"""
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(body.toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        val credentials = object : CredentialStore {
+            override suspend fun read(profileId: ServerProfileId) =
+                "test-access".encodeToByteArray().takeIf { profileId == binding.serverProfileId }
+            override suspend fun write(profileId: ServerProfileId, material: ByteArray) = error("Unexpected rotation")
+            override suspend fun clear(profileId: ServerProfileId) = error("Unexpected clear")
+        }
+        val transport = OkHttpSyncTransport("https://127.0.0.1/api/v1", credentials, client)
+        var stops = 0
+        val reset = MusicAccountReset(db, transport) { stops++ }
+        assertNotNull(local.answer)
+        assertTrue(runCatching { reset.recover(binding) }.isFailure)
+        assertFalse(loseAck)
+        assertTrue(rows().isEmpty())
+        assertNull(answer())
+        val epoch = requireNotNull(db.syncDao().cursor(profile)).journalEpoch
+        assertNotEquals(before, epoch)
+        assertEquals(epoch, reset.recover(binding).journalEpoch?.value)
+        assertEquals(1, stops)
+        if (sent != null) {
+            assertFalse(queue.finish(session, sent, WaveAnswerStatus.REPLAY, state(sent), before))
+            val row = requireNotNull(foreign)
+            assertTrue(db.waveAnswerQueueDao().containsTarget(row.profileId, row.serverRecordingId, row.theme))
+        }
+    }
+
     @Test fun conflictIsResolvedAtTheObservedRevisionAndRollbackRequiresANewBinding(): Unit = runBlocking {
         val local = save(WaveFit.PARTIAL)
         val initial = queue.begin(session, target)
@@ -369,8 +480,12 @@ class WaveAnswerQueueRoomTest {
         assertTrue(queue.targets(session, pendingOnly = true).isEmpty())
         assertEquals(listOf(target), queue.targets(session))
         assertEquals(other, queue.conflict(session, target)?.mutation)
-        assertFalse(queue.acceptRemote(session, target, 2))
-        assertTrue(queue.keepLocal(session, target, 1))
+        val epoch = requireNotNull(queue.journalEpoch(session))
+        val pair = WaveAnswerConflict(request, WaveAnswerState(1, other))
+        assertFalse(queue.review(session, pair, WaveConflictAction.ACCEPT_REMOTE, state(other), id()))
+        assertFalse(queue.review(session, pair.copy(local = request.copy(eventId = id())),
+            WaveConflictAction.KEEP_LOCAL, state(other), epoch))
+        assertTrue(queue.review(session, pair, WaveConflictAction.KEEP_LOCAL, state(other), epoch))
         val resolved = requireNotNull(queue.begin(session, target))
         assertNotEquals(request.eventId, resolved.eventId)
         assertEquals(1L, resolved.baseRevision)

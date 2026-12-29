@@ -233,7 +233,9 @@ private fun platformIconResource(icon: AutPlayIcon): Int = when (icon) {
     AutPlayIcon.CollectionWave -> R.drawable.ic_autplay_collection_wave
     AutPlayIcon.ListeningRoom -> R.drawable.ic_autplay_listening_room
     AutPlayIcon.Sync -> R.drawable.ic_autplay_sync
-    AutPlayIcon.Server, AutPlayIcon.Settings -> R.drawable.ic_autplay_settings
+    AutPlayIcon.Settings -> R.drawable.ic_autplay_settings
+    AutPlayIcon.Server -> R.drawable.ic_autplay_server
+    AutPlayIcon.Invitation -> R.drawable.ic_autplay_invitation
     AutPlayIcon.Menu -> R.drawable.ic_autplay_menu
     AutPlayIcon.Profile -> R.drawable.ic_autplay_profile
     AutPlayIcon.Devices -> R.drawable.ic_autplay_devices

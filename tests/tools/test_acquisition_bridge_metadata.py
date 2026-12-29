@@ -141,6 +141,57 @@ def test_popular_releases_use_an_owner_scoped_lane_and_pause_before_claiming(
     assert workers[PLAYLIST_TRACK][0] is not release_worker
 
 
+def test_personal_watch_requires_owner_settings_and_separates_metadata(tmp_path):
+    backend = SimpleNamespace(
+        sessions=MagicMock(), owner=uuid4(), authorize=Mock(), agent=None,
+        personal_releases_enabled=False, release_jamendo_id=None, release_yandex_enabled=False,
+    )
+    assert bridge.personal_release_watcher(backend, tmp_path, "off") is None
+    with pytest.raises(bridge.ReceiptError, match="settings_incomplete"):
+        bridge.personal_release_watcher(backend, tmp_path, "metadata")
+    backend.personal_releases_enabled = True
+    with pytest.raises(bridge.ReceiptError, match="settings_incomplete"):
+        bridge.personal_release_watcher(backend, tmp_path, "vault")
+    backend.agent = Mock()
+    metadata = bridge.personal_release_watcher(backend, tmp_path, "metadata")
+    assert metadata.agent is None
+    watcher = bridge.personal_release_watcher(backend, tmp_path, "vault")
+    assert watcher.queue.owner == backend.owner
+    assert watcher.agent is backend.agent
+    assert watcher.report == tmp_path / "personal-releases" / "report.json"
+    backend.sessions.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_personal_release_worker_respects_catalogue_switch_under_import_load(
+    tmp_path, monkeypatch, enabled
+):
+    from autplay.application.personal_releases import PERSONAL_RELEASE_JOB
+    from autplay.entrypoints import worker_cpu
+
+    backend = SimpleNamespace(sessions=MagicMock(), owner=uuid4(), authorize=Mock())
+    backend.sessions.return_value.__enter__.return_value.scalar.return_value = enabled
+    personal = Mock()
+    workers = {}
+
+    def build(**kwargs):
+        worker = Mock()
+        worker.run_once.return_value.outcome.value = "COMPLETED"
+        for key in kwargs["handlers"]:
+            workers[key] = (worker, kwargs["uow_factory"], kwargs["handlers"][key])
+        return worker
+
+    monkeypatch.setattr(worker_cpu, "build_cpu_worker", build)
+    monkeypatch.setattr(bridge, "PlaylistCatalogPublisher", Mock(return_value=Mock()))
+    stop = Mock()
+    stop.is_set.side_effect = [False, True]
+    bridge.playlist_worker(backend, tmp_path, stop, Mock(), personal=personal)
+    worker, uow, handler = workers[PERSONAL_RELEASE_JOB]
+    assert uow._claim_owner == backend.owner
+    assert handler is personal.acquire
+    assert worker.run_once.call_count == int(enabled)
+
+
 def evidence(album="Native Album"):
     return {
         "schema_version": 1,
@@ -237,6 +288,55 @@ def test_bridge_retries_same_offset_with_new_admission_after_release(tmp_path, m
     assert io.close.await_count == service.release.call_count == 2
     assert backend.vault.status.call_count == 4
     backend.vault.complete.assert_called_once_with(backend.principal, upload_id)
+
+
+@pytest.mark.parametrize(
+    ("changes", "code"),
+    [
+        ({"received_size": 1}, "upload_not_empty_or_expired"),
+        ({"chunk_count": 1}, "upload_not_empty_or_expired"),
+        ({"has_chunks": True}, "upload_not_empty_or_expired"),
+        ({"job_id": uuid4()}, "upload_not_empty_or_expired"),
+        ({"due": False}, "upload_not_empty_or_expired"),
+        ({"state": "CANCELLED"}, "upload_cancelled"),
+        ({"state": "QUARANTINED"}, "upload_quarantined"),
+        ({"state": "FAILED"}, "upload_failed"),
+    ],
+)
+def test_saved_receipt_never_replaces_partial_or_rejected_upload(tmp_path, changes, code):
+    value = replace(receipt(tmp_path), policy_reasons=())
+    backend = object.__new__(bridge.Backend)
+    backend.owner, backend.device = uuid4(), uuid4()
+    backend.principal = Mock()
+    backend.authorize = Mock()
+    backend.vault = Mock()
+    backend.sessions = MagicMock()
+    row = SimpleNamespace(
+        state="EXPIRED",
+        due=True,
+        received_size=0,
+        chunk_count=0,
+        has_chunks=False,
+        job_id=None,
+        sealed_at=None,
+    )
+    vars(row).update(changes)
+    session = backend.sessions.return_value.__enter__.return_value
+    session.execute.return_value.one_or_none.return_value = row
+    backend.vault.status.return_value = row
+    checkpoint = {
+        "state": "UPLOADING",
+        "import_id": str(uuid4()),
+        "recording_id": str(uuid4()),
+        "library_id": str(uuid4()),
+        "ref_id": str(uuid4()),
+        "upload_id": str(uuid4()),
+    }
+    with pytest.raises(bridge.ReceiptError, match=code):
+        backend.resume_receipt(value, checkpoint)
+    backend.vault.create.assert_not_called()
+    backend.vault.append.assert_not_called()
+    backend.vault.complete.assert_not_called()
 
 
 def test_only_lock_timeout_preserves_progress_without_failing_receipt(tmp_path, monkeypatch):

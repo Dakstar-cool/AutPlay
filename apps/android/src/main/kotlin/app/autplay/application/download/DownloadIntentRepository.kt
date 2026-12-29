@@ -81,6 +81,7 @@ class DownloadIntentRepository(
                     state = intent.state,
                     failureCode = intent.failureCode,
                     transferId = intent.media3DownloadId ?: intent.downloadIntentId,
+                    updatedAtMs = intent.updatedAtMs,
                 )
             }
         }
@@ -426,6 +427,7 @@ data class DownloadIntentPresentation(
     val artist: String? = null,
     val failureCode: String? = null,
     val transferId: String = stableId,
+    val updatedAtMs: Long = 0,
 )
 
 enum class DownloadPresentationAction { PLAY, CANCEL, RETRY }

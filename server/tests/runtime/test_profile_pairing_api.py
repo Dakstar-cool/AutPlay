@@ -9,9 +9,9 @@ from typing import Any, cast
 from uuid import UUID
 
 import pytest
-from autplay.domain.auth import AccountRole, Principal
+from autplay.domain.auth import AccessAuthenticationUnavailableError, AccountRole, Principal
 from autplay.entrypoints.profile_pairing_http import create_profile_pairing_router
-from autplay.runtime.http import install_error_handlers
+from autplay.runtime.http import ApiError, install_error_handlers
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from starlette.responses import JSONResponse
@@ -89,6 +89,37 @@ def client() -> TestClient:
         create_profile_pairing_router(cast(Any, _Service()), authenticated=_authenticated)
     )
     return TestClient(app)
+
+
+@pytest.mark.parametrize("at_receipt", [False, True])
+def test_logout_preserves_temporary_authentication_failure(at_receipt: bool) -> None:
+    def authenticate(request: Request) -> None:
+        if at_receipt:
+            raise ApiError("authentication_required", "Rejected.", 401)
+        raise ApiError("server_unavailable", "Busy.", 503, headers={"Retry-After": "5"})
+
+    def decode(token: str) -> Any:
+        assert at_receipt, "a busy authentication store must not trigger a second read"
+        raise AccessAuthenticationUnavailableError
+
+    app = FastAPI()
+    install_error_handlers(app)
+    app.include_router(
+        create_profile_pairing_router(
+            cast(Any, _Service()), authenticated=authenticate, decode_access=decode
+        )
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/account/sessions/current/logout",
+            headers={"Authorization": "Bearer synthetic"},
+            json=_example("lifecycle-command.schema.json"),
+        )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "server_unavailable"
+    assert "www-authenticate" not in response.headers
+    if not at_receipt:
+        assert response.headers["retry-after"] == "5"
 
 
 def _validate(schema_name: str, document: Any) -> None:

@@ -1,7 +1,11 @@
 {% extends "base.html" %}
-{% block head %}{% if live %}<meta http-equiv="refresh" content="10;url=/admin/acquisition?lang={{ locale }}&amp;live=1">{% endif %}{% endblock %}
+{% block head %}
+  <link rel="stylesheet" href="/admin/static/game-mode-v1.css?v=1">
+  <script src="/admin/static/game-mode-v1.js?v=1" defer></script>
+  {% if live %}<noscript><meta http-equiv="refresh" content="10;url=/admin/acquisition?lang={{ locale }}&amp;live=1"></noscript>{% endif %}
+{% endblock %}
 {% block content %}
-<div class="acquisition-page">
+<div class="acquisition-page"{% if live %} data-refresh-url="/admin/acquisition?lang={{ locale }}&amp;live=1"{% endif %}>
   <header class="page-heading acquisition-heading">
     <div><h1>{{ t("acquisition_title") }}</h1><p class="page-summary">{{ t("acquisition_intro") }}</p></div>
     <div class="jobs-controls acquisition-refresh">
@@ -14,6 +18,7 @@
     <strong>{{ t("acquisition_agent") }}: {{ t("acquisition_agent_online") if agent_online else t("acquisition_agent_offline") }}</strong>
     {% if agent_sources %}<span>{{ agent_sources|join(" · ") }}</span>{% endif %}
   </div>
+  {% if game_mode is defined %}{% include "acquisition_game.html" %}{% endif %}
   <p class="acquisition-scope">{{ t("acquisition_scope") }}</p>
   <nav class="acquisition-jumps" aria-label="{{ t('acquisition_title') }}">
     <a href="#acquisition-dashboard-title">{{ t("acquisition_dashboard_title") }}</a>

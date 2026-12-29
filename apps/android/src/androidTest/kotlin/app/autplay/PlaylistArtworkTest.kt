@@ -15,7 +15,9 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.performScrollToKey
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import androidx.room3.useWriterConnection
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso
@@ -54,6 +56,9 @@ class PlaylistArtworkTest {
     private val entries = List(18) { LocalId.random().value }
     private val missing = 8
     private val late = 5
+    private val albumOnly = 13
+    private val edition = LocalId.random().value
+    private val editionFile = File(context.cacheDir, "catalog-art/$edition")
     private var delayedArtwork: TrackMetadataEntity? = null
     private val images = mutableListOf<String>()
 
@@ -85,9 +90,12 @@ class PlaylistArtworkTest {
                 compose.waitUntil(10_000) { compose.onNodeWithTag("library-playlist:$playlist").isDisplayed() }
                 scenario.recreate()
                 inspect(colors, entries.indices.reversed())
+                compose.onNodeWithTag("collection-details").performScrollToIndex(0).performTouchInput { swipeDown() }
+                compose.waitUntil(10_000) { compose.onNodeWithTag("library-playlist:$playlist").isDisplayed() }
             }
         } finally {
             settings.update(original)
+            editionFile.delete()
             for (sha in images) {
                 db.trackMetadataDao().artwork(profile, sha)?.filePath?.let { File(it).delete() }
             }
@@ -123,6 +131,19 @@ class PlaylistArtworkTest {
                     check(image.compress(Bitmap.CompressFormat.JPEG, 95, output))
                     output.toByteArray()
                 } finally { image.recycle() }
+            }
+            if (index == albumOnly) {
+                // A verified album_group_v1 can be the only edition reference on this track.
+                editionFile.parentFile!!.mkdirs()
+                editionFile.writeBytes(bytes)
+                val payload = """{"revision":1,"state":"READY","fields":{},"album_group_v1":{
+                    "schema_version":1,"provider":"MUSICBRAINZ","release_id":"$edition",
+                    "key":"musicbrainz:release:$edition","title":"Test album","album_artist":null,
+                    "release_date":null,"disc_number":null,"track_number":null,"evidence":{
+                    "source":"MUSICBRAINZ","source_id":"musicbrainz:release:$edition","locked":false,
+                    "normalization_version":"v1","observed_at":"2026-10-06T10:00:00Z"}}}"""
+                db.trackMetadataDao().upsert(TrackMetadataEntity(profile, track, 1, payload, null, 1))
+                return@mapIndexed Color(rgb)
             }
             val sha = repository.storeArtwork(profile, bytes)
             images += sha

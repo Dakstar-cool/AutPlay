@@ -1,0 +1,29 @@
+<resources>
+    <string name="moments_first">Open a track in the player and tap “Save moment” to add your first passage.</string>
+    <string name="moments_first_list">Create a playlist for this moment.</string>
+    <string name="moments_working">Please wait…</string>
+    <string name="moments_loading_list">Loading playlist…</string>
+    <string name="moments_continuous_hint">The next moment starts immediately.</string>
+    <string name="moments_interval_hint">The next moment starts after a rest of 1 to 3,600 seconds.</string>
+    <string name="moments_manual_hint">Press Play to start the next moment.</string>
+    <string name="moments_next_ready">Next moment ready. Press Play.</string>
+    <string name="moments_starting_next">Preparing the next moment…</string>
+    <string name="moments_choose_action">Choose playlist</string>
+    <string name="moments_bounds">%1$s – %2$s</string>
+    <string name="moments_menu">Actions for %1$s, %2$s</string>
+    <string name="moments_now_playing">Playing</string>
+    <string name="moments_missing">The original recording is missing from this library.</string>
+    <string name="moments_preview_loading">Preparing preview…</string>
+    <string name="moments_preview_position">Preview · %1$s</string>
+    <string name="moments_stop_action">Stop</string>
+    <string name="moments_mode_action">Edit playlist and playback mode</string>
+    <string name="moments_reorder">Change order</string>
+    <string name="moments_drag">Reorder clip “%1$s”, %2$s</string>
+    <string name="moments_remove_entry">Remove clip “%1$s”, %2$s</string>
+    <string name="moments_replace_range">This recording has changed. Select a new range before saving.</string>
+    <string name="moments_duration">Duration · %1$s</string>
+    <plurals name="moments_count">
+        <item quantity="one">%1$d passage</item>
+        <item quantity="other">%1$d passages</item>
+    </plurals>
+</resources>

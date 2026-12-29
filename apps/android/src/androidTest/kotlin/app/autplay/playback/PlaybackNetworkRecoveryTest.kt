@@ -3,12 +3,23 @@ package app.autplay.playback
 import android.net.Uri
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.ByteArrayDataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheWriter
+import androidx.media3.exoplayer.offline.Download
+import androidx.media3.exoplayer.offline.DownloadRequest
+import androidx.media3.exoplayer.offline.WritableDownloadIndex
 import androidx.test.platform.app.InstrumentationRegistry
+import app.autplay.data.local.entity.DownloadIntentEntity
 import app.autplay.data.settings.StreamQuality
 import app.autplay.data.settings.applicationNonSecretSettingsStore
+import app.autplay.domain.LocalId
+import app.autplay.download.MediaDownloadComponents
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -24,6 +35,120 @@ import org.junit.Test
 class PlaybackNetworkRecoveryTest {
     @org.junit.Before fun silenceTestPlayer() { AutPlayPlaybackService.qaSilentOutput = true }
     @org.junit.After fun restoreTestPlayer() { AutPlayPlaybackService.qaSilentOutput = false }
+
+    @Test fun completedOriginalReplacesPausedEconomyStream() = resumeDownload(StreamQuality.ECONOMY)
+    @Test fun completedOriginalReplacesPausedOriginalStream() = resumeDownload(StreamQuality.ORIGINAL)
+    @Test fun systemPlayWithDelayedDownloadObserver() = resumeDownload(StreamQuality.ECONOMY, ResumeOrigin.SYSTEM)
+    @Test fun idleSystemPlayWithDelayedDownloadObserver() =
+        resumeDownload(StreamQuality.ECONOMY, ResumeOrigin.SYSTEM, stopBeforePlay = true)
+    @Test fun actionResumeWithDelayedDownloadObserver() = resumeDownload(StreamQuality.ECONOMY, ResumeOrigin.ACTION_RESUME)
+
+    private fun resumeDownload(quality: StreamQuality, early: ResumeOrigin? = null, stopBeforePlay: Boolean = false) = runBlocking {
+        val fixture = PlaybackServiceLifecycleTest.Fixture()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val components = MediaDownloadComponents.get(context)
+        val index = components.downloadManager.downloadIndex as WritableDownloadIndex
+        val profile = fixture.binding().serverProfileId.value
+        val variant = fixture.audioIds.first()
+        val id = LocalId.random().value
+        val uri = Uri.Builder().scheme(AndroidPlaybackSourceResolver.VAULT_SCHEME)
+            .authority(profile).appendPath("audio-variants").appendPath(variant).build()
+        val audio = fixtureBytes()
+        val streamRequests = AtomicInteger()
+        val opusOpened = AtomicBoolean()
+        val observerEntered = CompletableDeferred<Unit>()
+        val observerRelease = CompletableDeferred<Unit>()
+        try {
+            fixture.vaultServer(object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.requestUrl?.encodedPath != "/api/v1/stream/audio-variants/$variant") {
+                        return MockResponse().setResponseCode(404)
+                    }
+                    streamRequests.incrementAndGet()
+                    val start = request.getHeader("AutPlay-Start-Ms")?.toLong()
+                    if (start != null) opusOpened.set(true)
+                    return if (start == null) audioResponse(request, audio) else opusResponse(start)
+                }
+            })
+            applicationNonSecretSettingsStore(context).mutate { it.copy(streamQuality = quality) }
+            suspend fun bindProfile() {
+                val dao = fixture.database.queueDao()
+                dao.upsertSnapshot(requireNotNull(dao.activeSnapshotOnce()).copy(serverProfileId = profile))
+            }
+            fixture.start(listOf("vault"), startPositionMs = 7_000, beforePlayback = { bindProfile() })
+            fixture.await("playing Vault source") {
+                fixture.main { fixture.controller!!.isPlaying && fixture.controller!!.currentPosition >= 7_000 }
+            }
+            assertTrue(streamRequests.get() > 0)
+            fixture.main { fixture.controller!!.pause() }
+            fixture.await("paused") { !PlaybackRuntimeState.state.value.playWhenReady }
+            if (stopBeforePlay) {
+                fixture.main { fixture.controller!!.stop() }
+                fixture.await("stopped Opus source") {
+                    fixture.main { fixture.controller!!.playbackState == Player.STATE_IDLE }
+                }
+            }
+            val position = fixture.main { fixture.controller!!.currentPosition }
+            val entry = fixture.entries.first().value
+            if (early != null) {
+                assertTrue("fixture must actually play Opus", opusOpened.get())
+                AutPlayPlaybackService.qaBeforeDownloadedAudio = { current ->
+                    if (current == entry) {
+                        observerEntered.complete(Unit)
+                        observerRelease.await()
+                    }
+                }
+            }
+
+            val writer = CacheDataSource.Factory().setCache(components.downloadCache)
+                .setUpstreamDataSourceFactory { ByteArrayDataSource(audio) }.createDataSource()
+            CacheWriter(writer, DataSpec(uri), null, null).cache()
+            index.putDownload(Download(DownloadRequest.Builder(id, uri).build(), Download.STATE_COMPLETED,
+                1L, 2L, audio.size.toLong(), 0, Download.FAILURE_REASON_NONE))
+            val before = streamRequests.get()
+            fixture.database.localAudioDao().upsertDownloadIntent(DownloadIntentEntity(
+                id, fixture.tracks.first(), variant, id, "USER_DOWNLOAD", "DIRECT_ORIGINAL", "VAULT_ONLY",
+                "COMPLETED", null, 1, 2, 2, profile, null,
+            ))
+            if (early == null) {
+                fixture.await("completed download in paused queue") {
+                    PlaybackRuntimeState.state.value.source == SelectedAudioSource.MEDIA3_DOWNLOAD.name &&
+                        fixture.main { fixture.controller!!.playbackState == Player.STATE_READY }
+                }
+            } else {
+                fixture.await("observer blocked before replacement") { observerEntered.isCompleted }
+                assertEquals(SelectedAudioSource.VAULT_STREAM.name, PlaybackRuntimeState.state.value.source)
+            }
+            assertEquals(entry, fixture.main { fixture.controller!!.currentMediaItem?.mediaId })
+            assertFalse(fixture.main { fixture.controller!!.playWhenReady })
+            assertTrue(kotlin.math.abs(fixture.main { fixture.controller!!.currentPosition } - position) < 100)
+            if (early == ResumeOrigin.ACTION_RESUME) fixture.owner.dispatch(PlaybackCommand.Resume)
+            else fixture.main { fixture.controller!!.play() }
+            fixture.await("resume from paused position") {
+                PlaybackRuntimeState.state.value.source == SelectedAudioSource.MEDIA3_DOWNLOAD.name &&
+                    fixture.main { fixture.controller!!.isPlaying && fixture.controller!!.currentPosition >= position + 500 }
+            }
+            assertEquals(entry, fixture.main { fixture.controller!!.currentMediaItem?.mediaId })
+            observerRelease.complete(Unit)
+            assertEquals(before, streamRequests.get())
+            val fresh = fixture.activate(listOf(0))
+            bindProfile()
+            fixture.owner.dispatch(PlaybackCommand.StartQueue(fresh))
+            fixture.await("fresh selection") {
+                PlaybackRuntimeState.state.value.let { it.queueSnapshotId == fresh.value &&
+                    it.source == SelectedAudioSource.MEDIA3_DOWNLOAD.name && it.isPlaying }
+            }
+            assertEquals(before, streamRequests.get())
+        } finally {
+            observerRelease.complete(Unit)
+            AutPlayPlaybackService.qaBeforeDownloadedAudio = null
+            try { fixture.close() } finally {
+                index.removeDownload(id)
+                components.downloadCache.removeResource(uri.toString())
+                components.streamCache.removeResource(uri.toString())
+            }
+        }
+    }
 
     @Test fun changingQualityDuringPlaybackKeepsTheEntryAndPosition() = runBlocking {
         val fixture = PlaybackServiceLifecycleTest.Fixture()
@@ -131,6 +256,42 @@ class PlaybackNetworkRecoveryTest {
             fixture.await("legacy original playback", 20_000) { fixture.main { fixture.controller!!.isPlaying } }
             assertEquals(1, attempts.get())
             assertEquals(StreamQuality.ECONOMY, settings.settings.first().streamQuality)
+        } finally { fixture.close() }
+    }
+
+    @Test fun stalledOriginalAndExplicit406ResumeOriginalAtTheRequestedTimeOnce() = runBlocking {
+        val fixture = PlaybackServiceLifecycleTest.Fixture()
+        val attempts = AtomicInteger()
+        val starts = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        val invalid = AtomicBoolean()
+        val bytes = fixtureBytes()
+        val settings = applicationNonSecretSettingsStore(InstrumentationRegistry.getInstrumentation().targetContext)
+        try {
+            fixture.vaultServer(object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.getHeader("AutPlay-Audio") == "opus-128") {
+                        starts.add(request.getHeader("AutPlay-Start-Ms")?.toLongOrNull() ?: -1)
+                        if (request.getHeader("Range") != null) invalid.set(true)
+                        return MockResponse().setResponseCode(406)
+                    }
+                    if (request.getHeader("AutPlay-Start-Ms") != null) invalid.set(true)
+                    if (attempts.incrementAndGet() == 1) {
+                        return audioResponse(request, bytes).throttleBody(8, 5, TimeUnit.SECONDS)
+                    }
+                    return audioResponse(request, bytes)
+                }
+            })
+            fixture.start(listOf("vault"), startPositionMs = 12_340)
+            fixture.await("original resumes after Opus refusal", 25_000) {
+                starts.isNotEmpty() && fixture.main {
+                    fixture.controller!!.isPlaying && fixture.controller!!.currentPosition in 12_340..17_000
+                }
+            }
+            assertEquals(fixture.entries.first().value, fixture.main { fixture.controller!!.currentMediaItem?.mediaId })
+            assertEquals(StreamQuality.ORIGINAL, settings.settings.first().streamQuality)
+            assertTrue(starts.single() in 12_300..12_400)
+            assertTrue(attempts.get() >= 2)
+            assertFalse(invalid.get())
         } finally { fixture.close() }
     }
 

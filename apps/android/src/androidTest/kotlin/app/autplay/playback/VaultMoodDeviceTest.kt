@@ -6,9 +6,10 @@ import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.AutPlayRuntime
 import app.autplay.application.download.DownloadIntentRepository
 import app.autplay.application.library.CoreProductRepository
-import app.autplay.application.recommendation.HomeWheelRanking
+import app.autplay.application.recommendation.HomeWheelMix
 import app.autplay.application.recommendation.PersonalWaveQueue
 import app.autplay.application.recommendation.PersonalWaveSession
+import app.autplay.application.recommendation.wheelSelection
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.sync.SyncBindingInitializer
 import app.autplay.data.local.AutPlayDatabase
@@ -127,9 +128,10 @@ class VaultMoodDeviceTest {
 
     private suspend fun play(db: AutPlayDatabase, binding: ClientEventBinding, refs: Set<String>) {
         val profile = binding.serverProfileId.value
-        val suggestions = HomeWheelRanking.suggestions(db, profile, null, vaultAvailable = false)
-        val mix = requireNotNull(suggestions.mixes["calm"]) { "No offline calm mix" }
-        assertEquals(refs, mix.trackIds)
+        val selection = db.wheelSelection(profile, "calm", refs.toList())
+        assertTrue(refs.all(selection::contains))
+        // Two short originals can still be played directly, even when hidden from the wheel.
+        val mix = HomeWheelMix("calm", null, refs)
         val guard = requireNotNull(CoreProductRepository(db).ordinaryPlaybackReplacementGuard(profile))
         val id = requireNotNull(PersonalWaveQueue(db).start(binding, guard, false, { true }, mix) { _, _ ->
             error("A downloaded mood mix must not request a remote ranking")

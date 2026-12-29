@@ -35,8 +35,16 @@ from autplay.domain.web_admin import (
     WebAdminError,
     WebSessionCredentials,
 )
+from autplay.runtime.api_diagnostics import STAGES
 from autplay.runtime.api_metrics_peers import ApiMetricsPeers
-from autplay.runtime.metrics import RuntimeMetrics
+from autplay.runtime.diagnostic_history import (
+    HISTORY_REASONS,
+    DiagnosticFilter,
+    DiagnosticSample,
+    DiagnosticStore,
+    active_alerts,
+)
+from autplay.runtime.metrics import ApiMetricPoint, RuntimeMetrics
 from autplay.runtime.web_security import (
     WebCookieProfile,
     apply_admin_security_headers,
@@ -267,6 +275,7 @@ def create_admin_web_router(
     vault_low_disk_bytes: int = 0,
     metrics: RuntimeMetrics | None = None,
     metrics_peers: ApiMetricsPeers | None = None,
+    diagnostic_store: DiagnosticStore | None = None,
 ) -> APIRouter:
     if len(source_secret) < 32:
         raise ValueError("admin Web source secret must be at least 32 bytes")
@@ -331,6 +340,10 @@ def create_admin_web_router(
     def static_css_v2() -> Response:
         return stylesheet("admin-v2.css")
 
+    @router.get("/static/diagnostics-v1.css")
+    def static_diagnostics() -> Response:
+        return stylesheet("diagnostics-v1.css")
+
     @router.get("/static/admin-forms-v1.js")
     def static_forms() -> Response:
         return javascript("admin-forms-v1.js")
@@ -350,6 +363,14 @@ def create_admin_web_router(
     @router.get("/static/dispatch-status-v1.js")
     def static_dispatch_status() -> Response:
         return javascript("dispatch-status-v1.js")
+
+    @router.get("/static/game-mode-v1.js")
+    def static_game_mode_script() -> Response:
+        return javascript("game-mode-v1.js")
+
+    @router.get("/static/game-mode-v1.css")
+    def static_game_mode_stylesheet() -> Response:
+        return stylesheet("game-mode-v1.css")
 
     @router.get("/static/dashboard-health-v1.js")
     def static_dashboard_health() -> Response:
@@ -483,6 +504,77 @@ def create_admin_web_router(
         cookies.clear_preauth(value)
         return value
 
+    def diagnostic_alerts(store: DiagnosticStore) -> tuple[DiagnosticSample, ...] | None:
+        try:
+            return active_alerts(store)
+        except SQLAlchemyError:
+            return None
+
+    @router.get("/connection-history")
+    def connection_history(request: Request) -> Response:
+        try:
+            authenticated = web.authenticate_safe_get(
+                request.cookies.get(cookies.session_name, "").encode()
+            )
+        except OperationalError:
+            return error("database_unavailable", 503, retry_after=3)
+        except WebAdminError:
+            value = apply_admin_security_headers(RedirectResponse("/admin/login", status_code=303))
+            cookies.clear_session(value)
+            return value
+        actor = authenticated.actor
+        if actor.role not in {AccountRole.OWNER, AccountRole.ADMIN}:
+            return error("forbidden", 403)
+        if diagnostic_store is None:
+            return error("unavailable", 503)
+        query = request.query_params
+        try:
+            days = query.get("days", "7")
+            if days not in {"7", "30"} or len(query.multi_items()) != len(query):
+                raise ValueError("invalid query")
+            filters = DiagnosticFilter(
+                days=int(days),
+                source=query.get("source", ""),
+                stage=query.get("stage", ""),
+                reason=query.get("reason", ""),
+                version=query.get("version", ""),
+            )
+        except ValueError:
+            return error("invalid_request", 400)
+        try:
+            report = diagnostic_store.report(filters)
+        except SQLAlchemyError:
+            report = None
+        locale = resolve_locale(query.get("lang"), request.headers.get("accept-language"))
+        language_query = urlencode(
+            {
+                "lang": "ru" if locale == "en" else "en",
+                "days": filters.days,
+                "source": filters.source,
+                "stage": filters.stage,
+                "reason": filters.reason,
+                "version": filters.version,
+            }
+        )
+        value = response(
+            render(
+                "diagnostics.html",
+                request,
+                authenticated=True,
+                navigation=admin_navigation("dashboard", actor),
+                page_title="История подключений" if locale == "ru" else "Connection history",
+                language_url=f"/admin/connection-history?{language_query}",
+                filters=filters,
+                report=report,
+                stages=sorted(STAGES),
+                reasons=sorted(HISTORY_REASONS),
+                diagnostic_alerts=diagnostic_alerts(diagnostic_store),
+            )
+        )
+        if authenticated.rotated_bearer is not None:
+            cookies.set_session(value, authenticated.rotated_bearer.decode(), max_age=1800)
+        return value
+
     @router.get("/")
     def dashboard(request: Request) -> Response:
         try:
@@ -502,10 +594,15 @@ def create_admin_web_router(
         )
         health_only = request.query_params.get("fragment") == "health"
         missing_metrics_peers = 0
-        if metrics_peers is not None:
-            traffic, missing_metrics_peers = metrics_peers.read()
-        else:
-            traffic = metrics.api_history() if metrics is not None else ()
+        traffic: tuple[ApiMetricPoint, ...] = ()
+        diagnostics_context: dict[str, object] = {}
+        if actor.role in {AccountRole.OWNER, AccountRole.ADMIN}:
+            if diagnostic_store is not None:
+                diagnostics_context["diagnostic_alerts"] = diagnostic_alerts(diagnostic_store)
+            if metrics_peers is not None:
+                traffic, missing_metrics_peers = metrics_peers.read()
+            elif metrics is not None:
+                traffic = metrics.api_history()
         backup_at = None
         backup_error = False
         if backups is not None and actor.role is AccountRole.OWNER:
@@ -539,6 +636,7 @@ def create_admin_web_router(
                 api_traffic=api_traffic_context(traffic, locale=locale),
                 api_traffic_missing_peers=missing_metrics_peers,
                 api_traffic_combined=metrics_peers is not None,
+                **diagnostics_context,
                 **dashboard_context(
                     dashboard_value,
                     actor,

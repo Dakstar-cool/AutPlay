@@ -16,7 +16,7 @@
     <string name="music_downloading">Downloading…</string>
     <string name="music_phone_title">Music on this phone</string>
     <string name="music_scan_phone">Find music on phone</string>
-    <string name="music_scan_body">Select audio to link in AutPlay without copying or moving it. Access remains tied to the source file.</string>
+    <string name="music_scan_body">AutPlay links to the original files. Keep them on your phone to play them.</string>
     <string name="music_upload_title">Send tracks to Vault</string>
     <string name="music_upload_body">Choose local tracks to keep on your personal server.</string>
     <string name="music_permission_required">Allow access to audio files to scan your phone.</string>
@@ -25,7 +25,7 @@
     <string name="music_scan_failed">Could not read the phone music library. Try again.</string>
     <string name="music_select_all">Select all</string>
     <string name="music_clear_selection">Clear selection</string>
-    <string name="music_import_selected">Copy selected (%1$d)</string>
+    <string name="music_import_selected">Add selected (%1$d)</string>
     <string name="music_upload_selected">Send to Vault (%1$d)</string>
     <string name="music_transfer_progress">Completed: %1$d · In progress: %2$d · Failed: %3$d</string>
     <string name="music_close">Close</string>
@@ -82,7 +82,6 @@
     <string name="catalogue_on_phone">On this device</string>
     <string name="download_wait_network">Waiting for a network connection</string>
     <string name="download_wait_unmetered">Waiting for an unmetered connection</string>
-    <string name="download_allow_metered">Allow downloads on metered networks</string>
     <string name="player_audio_missing">No audio is available for this track.</string>
     <string name="player_audio_recovery_failed">Couldn’t download audio for this track.</string>
     <string name="download_finding_track_audio">Finding audio</string>

@@ -119,12 +119,9 @@ class CatalogDeviceAcceptanceTest {
     private fun librarySection(tab: String) {
         val overview = compose.onNodeWithTag("library-overview-list")
         if (!overview.isDisplayed()) library()
-        if (tab == "Tracks" || tab == "Artists") {
-            tapTag("library-tab-$tab")
-        } else {
-            overview.performScrollToKey("sections")
-            node(hasTestTag("library-overview-$tab")).assertIsDisplayed().performTouchInput { click() }
-        }
+        overview.performScrollToKey("sections")
+        val tag = if (tab == "Device") "library-device" else "library-overview-$tab"
+        node(hasTestTag(tag)).assertIsDisplayed().performTouchInput { click() }
     }
     private fun tile(tab: String, id: String) {
         librarySection(tab)
@@ -486,7 +483,7 @@ class CatalogDeviceAcceptanceTest {
             ActivityScenario.launch(MainActivity::class.java).use { screen ->
                 screen.onActivity { it.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
                 library()
-                librarySection("Tracks")
+                librarySection("Device")
                 tapTag("library-track-$track")
                 compose.waitUntil(15_000) { PlaybackRuntimeState.state.value.localUserTrackRefId == track }
                 tapTag("persistent-mini-player")

@@ -10,6 +10,7 @@ from uuid import UUID
 
 from autplay.adapters.public_track_metadata import _credit_members
 from autplay.domain.artist_credits import recording_credit
+from autplay.domain.artist_release_rules import release_date
 from autplay.domain.catalogue_context import CatalogueContextEntity, CatalogueTrackCard
 from autplay.domain.music_discovery import (
     MAX_BROWSE_OFFSET,
@@ -254,7 +255,14 @@ class MusicBrainzDiscoveryProvider:
             raise MetadataProviderError("metadata_response_invalid", retryable=False) from error
 
     def recent_artist_releases(
-        self, artist_id: UUID, start: date, end: date, *, limit: int, offset: int
+        self,
+        artist_id: UUID,
+        start: date,
+        end: date,
+        *,
+        limit: int,
+        offset: int,
+        require_album_credit: bool = False,
     ) -> MusicDiscoveryPage:
         discovery_page_bounds(limit, offset, MAX_BROWSE_OFFSET)
         lower = start.isoformat() if start != date.min else "*"
@@ -265,23 +273,31 @@ class MusicBrainzDiscoveryProvider:
             rows = _rows(document["releases"], limit)
             count = _count(document["count"])
             _source_progress(document, "offset", offset, count, len(rows))
-            return self._release_page(artist_id, rows, limit, offset, count)
+            return self._release_page(
+                artist_id, rows, limit, offset, count, require_album_credit=require_album_credit
+            )
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             raise MetadataProviderError("metadata_response_invalid", retryable=False) from error
 
     @staticmethod
     def _release_page(
-        artist_id: UUID, rows: list[dict[str, Any]], limit: int, offset: int, count: int
+        artist_id: UUID,
+        rows: list[dict[str, Any]],
+        limit: int,
+        offset: int,
+        count: int,
+        *,
+        require_album_credit: bool = False,
     ) -> MusicDiscoveryPage:
         items = []
         for row in rows:
             if str(row.get("status", "")).lower() != "official":
                 continue
             members = _credit_members(row.get("artist-credit"))
-            if (
-                members
-                and not any(member["mbid"] == str(artist_id) for member in members)
-                and not _credited_on_track(row, artist_id)
+            credited = any(member["mbid"] == str(artist_id) for member in members)
+            if not credited and (
+                require_album_credit
+                or ("artist-credit" in row and not _credited_on_track(row, artist_id))
             ):
                 continue
             identity = UUID(row["id"])
@@ -298,6 +314,7 @@ class MusicBrainzDiscoveryProvider:
                     disambiguation=_text(row.get("disambiguation")),
                     release_group_id=UUID(group["id"]) if group.get("id") else None,
                     release_type=_text(group.get("primary-type")),
+                    first_release_date=release_date(group.get("first-release-date"), year=True),
                 )
             )
         return MusicDiscoveryPage(

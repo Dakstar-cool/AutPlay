@@ -7,6 +7,7 @@ import app.autplay.application.playback.PlaybackPersistenceRepository
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.sync.SyncBindingInitializer
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.entity.LibraryEntryEntity
 import app.autplay.data.local.entity.UserTrackPreferenceEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.data.local.entity.WaveFit
@@ -67,8 +68,15 @@ class WaveAnswerExchangeRoomTest {
             return WaveAnswerPage(listOfNotNull(head), null)
         }
 
-        override suspend fun read(session: WaveAnswerSession, serverRecordingId: String, theme: String): String =
-            error("Discovery should not enumerate local tracks")
+        var allowRead = false
+        var revoked = false
+
+        override suspend fun read(session: WaveAnswerSession, serverRecordingId: String, theme: String): String? {
+            check(allowRead) { "Discovery should not enumerate local tracks" }
+            check(session.supported && supported(session.binding))
+            check(serverRecordingId == target.serverRecordingId && theme == target.theme)
+            return if (revoked) null else WaveAnswerWire.encodeState(head)
+        }
 
         override suspend fun write(
             session: WaveAnswerSession, mutation: WaveAnswerMutation, journalEpoch: String,
@@ -156,6 +164,9 @@ class WaveAnswerExchangeRoomTest {
                     deletedAtMs = null, serverProfileId = profile,
                 )
             })
+            db.libraryDao().upsertEntry(LibraryEntryEntity(
+                id(), id(), ref, 1, "IMPORT", "VAULT", "CLEAN", 1, 0, null, 1, profile,
+            ))
             PlaybackPersistenceRepository(db).activateQueue(
                 wave.id, entries, "USER", wave.queueContext(client.copy(journalEpoch = LocalId(epoch))),
                 profile, "GENERAL", 1, startEntryId = audible.queueEntryId,
@@ -179,7 +190,16 @@ class WaveAnswerExchangeRoomTest {
 
         suspend fun answer() = db.libraryDao().waveAnswer(profile, ref, target.theme)
 
+        suspend fun membership(present: Boolean) {
+            val dao = db.libraryDao()
+            val entry = requireNotNull(dao.entryForTrack(ref))
+            dao.upsertEntry(entry.copy(removedAtMs = if (present) null else 2L))
+        }
+
         suspend fun sync(refresh: Boolean = true) = exchange.synchronize(binding, refresh)
+
+        suspend fun review(pair: WaveAnswerConflict, action: WaveConflictAction) =
+            exchange.review(session, pair, action)
 
         suspend fun rows() = db.waveAnswerQueueDao().listForBinding(
             profile, owner.toString(), sona.toString(), binding.bindingId.toString(), binding.deviceId.value,
@@ -264,14 +284,71 @@ class WaveAnswerExchangeRoomTest {
         b.open()
         b.sync()
         assertEquals(2, remote.writes.size)
-        assertFalse(b.queue.acceptRemote(b.session, target, winner.revision + 1))
+        val pair = WaveAnswerConflict(requireNotNull(b.queue.local(b.session, target)), winner)
+        remote.allowRead = true
+        assertTrue(b.review(pair, WaveConflictAction.SHOW))
+        remote.revoked = true
+        for (action in WaveConflictAction.entries) assertFalse(b.review(pair, action))
         assertEquals(WaveFit.PARTIAL, b.answer()?.choice)
-        assertTrue(b.queue.acceptRemote(b.session, target, winner.revision))
+        assertEquals(winner, b.queue.conflict(b.session, target))
+        remote.revoked = false
+        assertTrue(b.review(pair, WaveConflictAction.ACCEPT_REMOTE))
         assertNull(b.queue.conflict(b.session, target))
         assertEquals(a.answer()?.eventId, b.answer()?.eventId)
         assertEquals(WaveFit.NO, b.answer()?.choice)
         b.sync()
         assertEquals(2, remote.writes.size)
+    }
+
+    @Test
+    fun anEditDuringTheDialogRequiresANewDecisionOnTheExactPair(): Unit = runBlocking {
+        if (!WaveQuestions.pilot) return@runBlocking
+        a.edit(WaveFit.NO)
+        b.edit(WaveFit.PARTIAL)
+        a.sync(refresh = false)
+        b.sync(refresh = false)
+        remote.allowRead = true
+        val local = requireNotNull(b.queue.local(b.session, target))
+        val first = WaveAnswerConflict(local, requireNotNull(remote.head))
+        assertTrue(b.review(first, WaveConflictAction.SHOW))
+        a.edit(null)
+        a.sync(refresh = false)
+        assertFalse(b.review(first, WaveConflictAction.KEEP_LOCAL))
+        assertEquals(local, b.queue.local(b.session, target))
+        assertEquals(remote.head, b.queue.conflict(b.session, target))
+        assertNull(b.queue.begin(b.session, target))
+        val second = WaveAnswerConflict(local, requireNotNull(remote.head))
+        assertTrue(b.review(second, WaveConflictAction.KEEP_LOCAL))
+        b.sync(refresh = false)
+        assertEquals(3L, remote.head?.revision)
+        assertEquals(WaveFit.PARTIAL, remote.head?.mutation?.choice)
+        assertFalse(local.eventId == remote.head?.mutation?.eventId)
+    }
+
+    @Test
+    fun removingTheEntryPausesRetriesAndDiscoveryUntilItReturns(): Unit = runBlocking {
+        if (!WaveQuestions.pilot) return@runBlocking
+        a.edit(WaveFit.PARTIAL)
+        remote.lostReply = true
+        a.sync(refresh = false)
+        val original = remote.writes.single()
+        a.membership(false)
+        b.membership(false)
+        a.open()
+        a.sync()
+        b.sync()
+        assertEquals(listOf(original), remote.writes)
+        assertEquals(original.eventId, a.answer()?.eventId)
+        assertTrue(b.rows().isEmpty())
+        assertNull(b.answer())
+        a.membership(true)
+        b.membership(true)
+        a.sync()
+        b.sync()
+        assertEquals(listOf(original, original), remote.writes)
+        assertEquals(listOf(WaveAnswerStatus.APPLIED, WaveAnswerStatus.REPLAY), remote.outcomes)
+        assertEquals(original.eventId, b.answer()?.eventId)
+        assertTrue(a.queue.targets(a.session, pendingOnly = true).isEmpty())
     }
 
     @Test

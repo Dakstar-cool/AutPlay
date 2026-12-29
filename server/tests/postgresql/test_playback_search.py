@@ -1,6 +1,7 @@
 from uuid import UUID, uuid4
 
 import pytest
+from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
 from autplay.adapters.postgresql.playback_search import (
     prepare_playback,
     prepare_room_playback,
@@ -14,9 +15,45 @@ from autplay.domain.auth import Principal
 from autplay.domain.music_search import MusicSearchKind
 from sqlalchemy import text
 
+from .test_library_search import _track
 from .test_music_library import owner
 from .test_track_metadata import setup
 from .test_track_metadata_acquisition import publish_audio
+
+
+def test_search_collapses_only_playable_owner_aliases_before_paging(database_url: str) -> None:
+    engine, sessions, user, track, _ = setup(database_url)
+    try:
+        publish_audio(sessions, user, track)
+        listener = owner(sessions)
+        with sessions.begin() as session:
+            (hit,) = search_playback(session, user, "Original", 10, MusicSearchKind.ALL)
+            session.execute(
+                text(
+                    "UPDATE library.library_entry SET availability_status='VAULT' "
+                    "WHERE user_track_ref_id=:ref"
+                ),
+                {"ref": track},
+            )
+            for actor in (user, listener):
+                alias, _ = _track(session, actor, title="Original alternate", availability="VAULT")
+                session.execute(
+                    text(
+                        "INSERT INTO playlist.imported_track_reference "
+                        "(user_track_ref_id,source_recording_id) VALUES (:ref,:rid)"
+                    ),
+                    {"ref": alias, "rid": UUID(str(hit["recording_id"]))},
+                )
+            page, cursor = search_playback_page(session, user, "Original", 1, MusicSearchKind.ALL)
+            assert not cursor and [row["user_track_ref_id"] for row in page] == [str(track)]
+            (linked,) = search_playback(session, user, "alternate", 10, MusicSearchKind.ALL)
+            assert linked["recording_id"] == hit["recording_id"]
+            (private,) = search_playback(session, listener, "alternate", 10, MusicSearchKind.ALL)
+            assert private["recording_id"] is None
+            _track(session, user, title="Original alternate")
+            assert len(search_playback(session, user, "alternate", 10, MusicSearchKind.ALL)) == 2
+    finally:
+        engine.dispose()
 
 
 def test_private_and_published_search_only_prepares_playback_on_request(database_url: str) -> None:
@@ -101,8 +138,6 @@ def test_vault_pages_continue_past_one_hundred_without_overlaps(database_url: st
 
     from sqlalchemy.orm import Session
 
-    from .test_library_search import _track
-
     engine, _sessions, user, _, _ = setup(database_url)
     try:
         with Session(engine) as session:
@@ -120,5 +155,127 @@ def test_vault_pages_continue_past_one_hundred_without_overlaps(database_url: st
             )
             assert len(second) == 28 and end is None
             assert {row["library_entry_id"] for row in first + second} == expected
+    finally:
+        engine.dispose()
+
+
+def test_all_matches_effective_pairs_without_broadening_typed_search(database_url: str) -> None:
+    engine, sessions, user, _, _ = setup(database_url)
+    try:
+        other = owner(sessions)
+        with sessions.begin() as session:
+            ref, entry = _track(session, user, artist="Nebo7", title="Glide", album="Old")
+            hidden, _ = _track(session, user, artist="Nebo7", title="Hidden", album="100%_")
+            session.add_all(
+                [
+                    TrackMetadataRow(
+                        user_track_ref_id=ref, document={"fields": {"album": "100%_"}}
+                    ),
+                    TrackMetadataRow(
+                        user_track_ref_id=hidden, document={"fields": {"album": None}}
+                    ),
+                ]
+            )
+            _track(session, user, artist="Nebo7", title="Wildcard", album="100xyz")
+            _track(session, other, artist="Nebo7", title="Glide", album="100%_")
+            session.flush()
+            for query in (
+                "nebo7 Glide",
+                "nebo7 + Glide",
+                "Glide — NEBO7",
+                "nebo7 - 100%_",
+                "100%_ nebo7",
+                "100%_",
+            ):
+                (hit,) = search_playback(session, user, query, 10, MusicSearchKind.ALL)
+                assert hit["library_entry_id"] == str(entry)
+                assert hit["album"] == "100%_"
+            assert not search_playback(session, user, "Nebo7 Old", 10, MusicSearchKind.ALL)
+            for kind in (MusicSearchKind.ARTIST, MusicSearchKind.ALBUM, MusicSearchKind.TRACK):
+                assert not search_playback(session, user, "Nebo7 Glide", 10, kind)
+            (song,) = search_playback(session, user, "Glide", 10, MusicSearchKind.TRACK)
+            assert "album" not in song
+    finally:
+        engine.dispose()
+
+
+def test_all_ranks_exact_fields_before_paging_and_preserves_ambiguity(database_url: str) -> None:
+    engine, sessions, user, _, _ = setup(database_url)
+    try:
+        with sessions.begin() as session:
+            _, album = _track(session, user, artist="Nebo7", title="Other", album="Glide")
+            _, track = _track(session, user, artist="Nebo7", title="Glide")
+            _, live = _track(
+                session, user, artist="Nebo7", title="Glide live", availability="VAULT"
+            )
+            session.flush()
+            for query in ("Glide", "Nebo7 Glide"):
+                page, cursor = search_playback_page(session, user, query, 2, MusicSearchKind.ALL)
+                assert [hit["library_entry_id"] for hit in page] == [str(track), str(album)]
+                assert cursor
+                rest, end = search_playback_page(
+                    session, user, query, 2, MusicSearchKind.ALL, cursor
+                )
+                assert [hit["library_entry_id"] for hit in rest] == [str(live)]
+                assert end is None
+    finally:
+        engine.dispose()
+
+
+def test_all_published_hits_use_only_matching_public_releases(database_url: str) -> None:
+    engine, sessions, uploader, ref, _ = setup(database_url)
+    try:
+        publish_audio(sessions, uploader, ref)
+        listener = owner(sessions)
+        with sessions.begin() as session:
+            session.add(
+                TrackMetadataRow(user_track_ref_id=ref, document={"fields": {"album": "Private"}})
+            )
+            session.flush()
+            row = session.execute(
+                text("""
+                SELECT r.recording_id, r.artist_credit_id
+                FROM library.user_track_ref u JOIN catalog.recording r USING(recording_id)
+                WHERE u.user_track_ref_id=:ref
+            """),
+                {"ref": ref},
+            ).one()
+            for title in ("Waves Deluxe", "Waves"):
+                session.execute(
+                    text("""
+                    WITH g AS (INSERT INTO catalog.release_group
+                        (artist_credit_id,title,normalized_title,primary_type)
+                        VALUES (:artist,:title,lower(:title),'ALBUM') RETURNING release_group_id),
+                    rel AS (INSERT INTO catalog.release(release_group_id,artist_credit_id,title)
+                        SELECT release_group_id,:artist,:title FROM g RETURNING release_id),
+                    m AS (INSERT INTO catalog.medium(release_id,position)
+                        SELECT release_id,1 FROM rel RETURNING medium_id)
+                    INSERT INTO catalog.release_track
+                        (medium_id,recording_id,artist_credit_id,sequence_no,title)
+                        SELECT medium_id,:recording,:artist,1,'Original' FROM m
+                """),
+                    {"artist": row.artist_credit_id, "recording": row.recording_id, "title": title},
+                )
+
+            def search(query: str) -> list[dict[str, object]]:
+                return search_playback(session, listener, query, 10, MusicSearchKind.ALL)
+
+            assert not search("Waves")
+            session.execute(
+                text(
+                    "UPDATE vault.recording_canonical_variant "
+                    "SET policy_version='acquisition-verified-upload-v1'"
+                )
+            )
+            assert enable_bridge_catalog(session) == 1
+            assert not search("Private")
+            for query in ("Artist — Original", "Original - Artist"):
+                (song,) = search(query)
+                assert song["title"] == "Original" and "album" not in song
+            for query in ("Waves", "Artist Waves", "Waves — Artist", "Artist + Waves"):
+                (hit,) = search(query)
+                assert hit["album"] == "Waves" and "catalog_id" in hit
+            session.execute(text("UPDATE catalog.release SET deleted_at=now()"))
+            assert not search("Artist Waves")
     finally:
         engine.dispose()

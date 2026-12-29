@@ -25,6 +25,16 @@ class ArtistSubscriptionBody(BaseModel):
     expected: UUID | None = None
 
 
+class ReleaseAudienceArtist(BaseModel):
+    artist_mbid: UUID
+    subscribed: bool = Field(strict=True)
+
+
+class ReleaseAudiencePage(BaseModel):
+    artists: list[ReleaseAudienceArtist] = Field(max_length=100)
+    next: UUID | None
+
+
 class CatalogDownloadBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     operation_id: UUID
@@ -83,6 +93,10 @@ def create_music_discovery_router(
     @router.get("/artist-subscriptions")
     def followed(request: Request, after: UUID | None = None) -> dict[str, object]:
         return follows().page(principal(request), after)
+
+    @router.get("/artist-release-audience", response_model=ReleaseAudiencePage)
+    def artist_release_audience(request: Request, after: UUID | None = None) -> dict[str, object]:
+        return follows().release_audience(principal(request), after)
 
     @router.get("/artist-subscriptions/{artist}")
     def subscription(request: Request, artist: UUID) -> dict[str, object]:

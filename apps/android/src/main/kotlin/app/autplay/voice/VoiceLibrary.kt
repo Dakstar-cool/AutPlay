@@ -265,10 +265,7 @@ internal class VoiceLibrary(
         false
     }
 
-    private suspend fun bound(target: VoiceTarget) = settings.settings.first().let { active ->
-        !active.accountSignedOut && active.activeServerProfileId == target.owner?.serverProfileId &&
-            active.activeUserId == target.owner?.userId && (target.owner == null || active.deviceId == target.owner.deviceId)
-    }
+    private suspend fun bound(target: VoiceTarget) = settings.settings.first().allowsVoice(target.owner)
 
     private fun manual(id: String) = NewPlaybackQueueEntry(LocalId.random(), LocalId(id), "LIBRARY", "LOCAL_THEN_VAULT")
 

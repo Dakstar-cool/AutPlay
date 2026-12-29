@@ -1,0 +1,432 @@
+"""Only synthetic catalogue documents, owner-scoped jobs and a stub operator agent."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from threading import Event
+from typing import Any
+from unittest.mock import MagicMock, Mock, patch
+from uuid import uuid4
+
+import pytest
+from autplay.adapters.postgresql.personal_release_queue import PersonalReleaseQueue
+from autplay.application.acquisition_control import AcquisitionControlService, CatalogueAgentStatus
+from autplay.application.job_worker import JobResourceWait
+from autplay.application.personal_release_audience import ReleaseAudienceMember
+from autplay.application.personal_release_watcher import PersonalReleaseWatcher
+from autplay.application.personal_releases import (
+    INTERVAL,
+    PERSONAL_RELEASE_JOB,
+    PersonalTrack,
+    confirm_external_editions,
+    edition_tracks,
+    eligible_day,
+    recent_editions,
+)
+from autplay.application.shared_acquisition import (
+    AgentRecording,
+    PublishedRecording,
+    SharedAcquisition,
+)
+from autplay.domain.auth import AccountRole, Principal
+from autplay.domain.jobs import JobLease, LeaseFence, RetryableJobError, TerminalJobError
+
+NOW = datetime(2026, 12, 29, 11, 5, tzinfo=UTC)
+OWNER = uuid4()
+MEMBER = ReleaseAudienceMember(uuid4(), uuid4(), NOW - timedelta(days=4), False)
+RELEASE, RECORDING, GROUP = uuid4(), uuid4(), uuid4()
+CREDIT = [{"name": "Example", "artist": {"name": "Example", "id": str(MEMBER.artist_mbid)}}]
+DAY = "2026-12-28"
+
+
+def document() -> dict[str, Any]:
+    return {
+        "id": str(RELEASE),
+        "status": "Official",
+        "title": "Test Album",
+        "date": DAY,
+        "artist-credit": CREDIT,
+        "release-group": {"id": str(GROUP), "primary-type": "Album", "first-release-date": DAY},
+        "media": [
+            {
+                "position": 1,
+                "track-count": 1,
+                "tracks": [
+                    {
+                        "id": str(uuid4()),
+                        "title": "Test track",
+                        "length": 180000,
+                        "position": 1,
+                        "recording": {
+                            "title": "Test track",
+                            "id": str(RECORDING),
+                            "first-release-date": DAY,
+                            "artist-credit": CREDIT,
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def track() -> PersonalTrack:
+    http = Mock()
+    http.json.return_value = document()
+    [selected] = edition_tracks(http, MEMBER, RELEASE, NOW.date() - timedelta(days=1))
+    return selected
+
+
+def make_watcher(tmp_path: Path) -> tuple[PersonalReleaseWatcher, MagicMock, MagicMock]:
+    queue = MagicMock(owner=OWNER)
+    queue.audience.return_value = (MEMBER,)
+    queue.member.return_value = MEMBER
+    queue.present.return_value = False
+    queue.enqueue.return_value = 1
+    agent = MagicMock(owner=OWNER)
+    agent.available.return_value = True
+    agent.submitted.return_value = False
+    actor = Principal(OWNER, uuid4(), uuid4(), AccountRole.OWNER)
+    value = PersonalReleaseWatcher(
+        queue,
+        tmp_path / "report.json",
+        lambda: actor,
+        agent=agent,
+        jamendo_client_id=None,
+        clock=lambda: NOW,
+    )
+    return value, queue, agent
+
+
+@pytest.mark.parametrize(
+    "release", ["2026-12", "2026", "2026-12-30", "2026-12-24", "2026-12-01", "bad"]
+)
+def test_date_before_threshold_partial_or_future_is_never_an_audio_grant(release: str) -> None:
+    assert eligible_day(release, MEMBER, NOW.date()) is None
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "namesake",
+        "wrong_track",
+        "reissue",
+        "old_recording",
+        "partial",
+        "bootleg",
+        "guest",
+        "remaster",
+    ],
+)
+def test_exact_artist_album_and_track_are_required(reason: str) -> None:
+    row = document()
+    bad = [{"artist": {"id": str(uuid4()), "name": "Example"}, "name": "Example"}]
+    recording = row["media"][0]["tracks"][0]["recording"]
+    if reason == "namesake":
+        row["artist-credit"] = bad
+    if reason == "wrong_track":
+        recording["artist-credit"] = bad
+    if reason == "reissue":
+        row["release-group"]["first-release-date"] = "2022-06-01"
+    if reason == "old_recording":
+        recording["first-release-date"] = "2019-10-12"
+    if reason == "partial":
+        row["release-group"]["first-release-date"] = "2026-12"
+    if reason == "bootleg":
+        row["status"] = "Bootleg"
+    if reason == "guest":
+        row["release-group"]["secondary-types"] = ["Compilation"]
+    if reason == "remaster":
+        row["title"] = "Test Album (2026 Remaster)"
+    http = Mock()
+    http.json.return_value = row
+    assert not list(edition_tracks(http, MEMBER, RELEASE, NOW.date() - timedelta(days=1)))
+
+
+def test_same_release_via_listenbrainz_and_index_is_one_edition() -> None:
+    incoming = {"release_id": str(RELEASE), "release_date": DAY}
+    aliases = [
+        dict(incoming, artist_mbid=str(MEMBER.artist_mbid), source="listenbrainz"),
+        dict(incoming, source="apple", release_id=str(uuid4())),
+        dict(incoming, artist_mbid=str(uuid4()), source="listenbrainz", release_id=str(uuid4())),
+    ]
+    assert recent_editions(
+        {"latest": [incoming]}, {"external_releases": aliases}, MEMBER, NOW.date()
+    ) == {RELEASE: NOW.date() - timedelta(days=1)}
+    assert track().item.recording_mbid == RECORDING
+
+
+@pytest.mark.parametrize("service", ["apple", "yandex", "jamendo"])
+def test_external_needs_an_unambiguous_edition_with_exact_artist(service: str) -> None:
+    http = Mock()
+    external: dict[str, object] = {
+        "external_releases": [
+            {
+                "artist_mbid": str(MEMBER.artist_mbid),
+                "date": DAY,
+                "title": "Test Album",
+                "source": service,
+                "release_id": "123",
+            }
+        ]
+    }
+    row = document()
+    http.json.return_value = {"releases": [row], "count": 1, "offset": 0}
+    assert confirm_external_editions(http, MEMBER, external, NOW.date()) == {
+        RELEASE: NOW.date() - timedelta(days=1)
+    }
+    http.json.return_value = {
+        "releases": [row, dict(row, id=str(uuid4()))],
+        "count": 2,
+        "offset": 0,
+    }
+    assert not confirm_external_editions(http, MEMBER, external, NOW.date())
+    row["artist-credit"] = [{"artist": {"id": str(uuid4()), "name": "Example"}, "name": "Example"}]
+    http.json.return_value = {"releases": [row], "count": 1, "offset": 0}
+    assert not confirm_external_editions(http, MEMBER, external, NOW.date())
+
+
+@patch("autplay.application.personal_release_watcher.PublicReleaseHttp")
+def test_six_hours_without_app_restart_and_retry_missing_provider(
+    http: Mock, tmp_path: Path
+) -> None:
+    watcher, queue, agent = make_watcher(tmp_path)
+    watcher.catalog = Mock()
+
+    def process(
+        transport: object, artist: object, now: object, send: Any, stopping: object
+    ) -> None:
+        if send:
+            send([track()])
+
+    watcher.catalog.check.side_effect = process
+    agent.available.return_value = False
+    assert watcher.scan(Event()) == 0
+    queue.enqueue.assert_not_called()
+    report = json.loads(watcher.report.read_text())
+    assert report["next_scan_at"] == (NOW + INTERVAL).isoformat()
+    second, queue, _ = make_watcher(tmp_path)
+    second.catalog = watcher.catalog
+    second.clock = lambda: NOW + INTERVAL - timedelta(seconds=1)
+    assert second.scan(Event()) is None
+    second.clock = lambda: NOW + INTERVAL
+    assert second.scan(Event()) == 1
+    assert second.scan(Event()) is None
+    queue.enqueue.assert_called_once()
+    assert http.return_value.close.call_count == 2
+
+
+@patch("autplay.application.personal_release_watcher.PublicReleaseHttp")
+def test_no_enqueue_when_source_grant_disappears_during_discovery(
+    http: Mock, tmp_path: Path
+) -> None:
+    watcher, queue, agent = make_watcher(tmp_path)
+    agent.available.side_effect = [True, False]
+    watcher.catalog = Mock()
+    watcher.catalog.check.side_effect = lambda client, member, now, send, stop: send([track()])
+    assert watcher.scan(Event()) == 0
+    queue.enqueue.assert_not_called()
+    assert http.return_value.close.called
+
+
+@pytest.mark.parametrize("case", ["authorized", "absent", "revoked", "added", "revoked_on_receipt"])
+def test_shared_agent_checks_permissions_at_submission_resume_and_receipt(
+    tmp_path: Path, case: str
+) -> None:
+    watcher, queue, _ = make_watcher(tmp_path)
+    control = MagicMock(spec=AcquisitionControlService)
+    agent = SharedAcquisition(tmp_path, OWNER, MagicMock(), control=control)
+    watcher.agent = agent
+    item = track().item
+    lease = lease_for(item)
+    context = Mock(fence=lease.fence)
+    context.defer_for_agent.side_effect = JobResourceWait()
+
+    def status(*sources: str) -> CatalogueAgentStatus:
+        return CatalogueAgentStatus(("bandcamp", "yandex"), (), sources, True)
+
+    control.catalogue_status.return_value = status()
+    if case == "absent":
+        with pytest.raises(RetryableJobError, match=r"personal_release\.source_unavailable"):
+            watcher.acquire(context, lease)
+        control.submit_catalogue.assert_not_called()
+        return
+    control.catalogue_status.return_value = status("bandcamp")
+    control.catalogue_receipts.return_value = None
+    with pytest.raises(JobResourceWait):
+        watcher.acquire(context, lease)
+    assert control.submit_catalogue.call_args.kwargs == {
+        "shared": True,
+        "recording_mbid": RECORDING,
+    }
+    pass_id = control.submit_catalogue.call_args.args[1]
+    (tmp_path / "status").mkdir()
+    (tmp_path / "status" / f"{pass_id}.json").write_text("{}")
+    control.submitted_sources.return_value = ("bandcamp",)
+    queue.present.return_value = True
+    if case == "revoked":
+        control.catalogue_status.return_value = status("yandex")
+        with pytest.raises(TerminalJobError, match="agent_source_not_authorized"):
+            watcher.acquire(context, lease)
+        control.control_catalogue.assert_called_once()
+        control.submit_catalogue.assert_called_once()
+        return
+    receipt = {
+        "provider": "yandex" if case == "added" else "bandcamp",
+        "artist": item.artist,
+        "title": item.title,
+        "duration_ms": item.duration_ms,
+        "sha256": "a" * 64,
+    }
+    control.catalogue_receipts.return_value = (NOW, {str(RECORDING): receipt})
+    control.catalogue_status.side_effect = [
+        status("bandcamp", "yandex"),
+        status("yandex") if case == "revoked_on_receipt" else status("bandcamp", "yandex"),
+    ]
+    published = PublishedRecording(RECORDING, uuid4(), uuid4(), "bandcamp")
+    with patch.object(agent, "_published", return_value=published) as verify:
+        if case == "authorized":
+            watcher.acquire(context, lease)
+            verify.assert_called_once()
+            assert context.checkpoint.call_args.args[0]["result"] == "PUBLISHED"
+        else:
+            with pytest.raises(TerminalJobError, match="agent_source_not_authorized"):
+                watcher.acquire(context, lease)
+            verify.assert_not_called()
+            context.checkpoint.assert_not_called()
+    control.submit_catalogue.assert_called_once()
+
+
+def test_queue_blocks_existing_recordings_and_uses_one_durable_job() -> None:
+    sessions = MagicMock()
+    session = sessions.begin.return_value.__enter__.return_value
+    session.get.return_value = Mock(status="ACTIVE", role="OWNER", deleted_at=None)
+    session.execute.return_value.scalar_one_or_none.return_value = uuid4()
+    queue = PersonalReleaseQueue(sessions, OWNER)
+    cache = MagicMock()
+    queue.cache = cache
+    item = track()
+    cache.available_recordings.return_value = {str(RECORDING): "present"}
+    assert queue.enqueue([item], NOW) == 0
+    cache.available_recordings.return_value = {}
+    session.scalars.return_value = [str(RECORDING)]
+    assert queue.enqueue([item], NOW) == 0
+    session.scalars.return_value = []
+    assert queue.enqueue([item, item], NOW) == 1
+    inserted = session.execute.call_args.args[1]
+    assert inserted["job_type"] == PERSONAL_RELEASE_JOB.job_type
+    assert inserted["user_id"] == OWNER and inserted["priority"] == 3
+    assert inserted["payload"]["track"]["recording_mbid"] == str(RECORDING)
+
+
+def lease_for(item: AgentRecording) -> JobLease:
+    return JobLease(
+        LeaseFence(uuid4(), "fixture", 1),
+        PERSONAL_RELEASE_JOB,
+        OWNER,
+        3,
+        {
+            "artist_mbid": str(MEMBER.artist_mbid),
+            "subscription": str(MEMBER.subscription_id),
+            "day": DAY,
+            "release_mbid": str(RELEASE),
+            "track": item.model_dump(mode="json"),
+        },
+        None,
+        NOW + timedelta(minutes=1),
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["present", "removed", "revoked", "foreign", "partial", "resumed", "ok"]
+)
+def test_worker_rechecks_owner_rights_audience_vault_and_receipt(tmp_path: Path, case: str) -> None:
+    watcher, queue, agent = make_watcher(tmp_path)
+    lease = lease_for(track().item)
+    context = Mock(fence=lease.fence)
+    agent.acquire.return_value = Mock(recording=RECORDING, provider="jamendo")
+    if case == "present":
+        queue.present.return_value = True
+    if case == "removed":
+        queue.member.return_value = None
+    if case == "revoked":
+        agent.available.return_value = False
+    if case == "foreign":
+        agent.owner = uuid4()
+    if case == "partial":
+        lease.payload["day"] = "2026-12"
+    if case == "resumed":
+        queue.present.return_value = True
+        agent.submitted.return_value = True
+    if case in {"foreign", "revoked"}:
+        with pytest.raises(TerminalJobError if case == "foreign" else RetryableJobError):
+            watcher.acquire(context, lease)
+    else:
+        watcher.acquire(context, lease)
+    if case in {"ok", "resumed"}:
+        agent.acquire.assert_called_once()
+        assert context.checkpoint.call_args.args[0]["result"] == "PUBLISHED"
+    else:
+        agent.acquire.assert_not_called()
+    if case in {"removed", "partial"}:
+        agent.cancel.assert_called_once()
+
+
+@patch("autplay.application.personal_release_watcher.PublicReleaseHttp")
+@pytest.mark.parametrize("condition", ["published", "offline", "catalog_disabled", "missing_date"])
+def test_bridge_refreshes_d01_then_hands_only_verified_metadata_to_queue(
+    transport: Mock, tmp_path: Path, condition: str
+) -> None:
+    from autplay.adapters.release_source_http import ReleaseSourceError
+
+    watcher, queue, _ = make_watcher(tmp_path)
+    queue.cache.saved.return_value = None
+    queue.cache.update.side_effect = lambda key, refresh, **kw: refresh(None)
+    queue.catalog_enabled.return_value = condition != "catalog_disabled"
+    watcher.catalog.index = Mock()
+    watcher.catalog.index.supplement.return_value = {"external_releases": []}
+
+    def metadata(url: str) -> dict[str, Any]:
+        if condition == "offline":
+            raise ReleaseSourceError("network_unavailable")
+        if "recording?" in url:
+            return {"recordings": [], "recording-count": 0}
+        if "release?" in url:
+            row = document()
+            if condition == "missing_date":
+                row["date"] = "2026-12"
+            return {"releases": [row], "release-count": 1}
+        if str(RELEASE) in url:
+            return document()
+        raise AssertionError("Unexpected provider call")
+
+    transport.return_value.json.side_effect = metadata
+    assert watcher.scan(Event()) == int(condition == "published")
+    report = json.loads(watcher.report.read_text())
+    if condition == "offline":
+        assert report["errors"] == 1
+        assert report["next_scan_at"] == (NOW + timedelta(minutes=15)).isoformat()
+    if condition == "published":
+        [selected] = queue.enqueue.call_args.args[0]
+        assert selected.item.recording_mbid == RECORDING
+        assert selected.release == RELEASE
+        assert selected.artist == MEMBER.artist_mbid
+        assert watcher.catalog.index.supplement.call_count == 1
+    else:
+        queue.enqueue.assert_not_called()
+
+
+def test_read_recent_editions_beyond_the_visible_strip() -> None:
+    extra = uuid4()
+    assert recent_editions(
+        {
+            "recent_editions": {str(RELEASE): DAY, str(extra): DAY, "bad": DAY},
+            "latest": [{"release_id": str(RELEASE), "release_date": DAY}],
+        },
+        {},
+        MEMBER,
+        NOW.date(),
+    ) == {RELEASE: NOW.date() - timedelta(days=1), extra: NOW.date() - timedelta(days=1)}

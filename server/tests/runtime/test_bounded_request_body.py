@@ -20,6 +20,7 @@ from starlette.types import Message, Scope
 
 UPLOAD_PATH = "/api/v1/vault/uploads/018f47bc-2f9d-7cc2-8e39-01b4ce17cc88"
 RESOURCE_PATH = "/api/v1/account/resource-admissions"
+ANSWERS_PATH = "/api/v1/wave-answers/v1"
 
 
 def _probe(*, denied: bool = False) -> tuple[FastAPI, list[str]]:
@@ -40,6 +41,8 @@ def _probe(*, denied: bool = False) -> tuple[FastAPI, list[str]]:
         return Response(status_code=204)
 
     @app.post(RESOURCE_PATH)
+    @app.post(ANSWERS_PATH + "/write")
+    @app.post("/api/v1/wave-answers/v10/write")
     async def resource(request: Request) -> Response:
         events.append("dispatch")
         await request.body()
@@ -159,5 +162,33 @@ def test_resource_envelope_is_bounded_at_four_kib_before_dispatch(declared: bool
 def test_resource_envelope_at_exact_limit_reaches_dispatch() -> None:
     app, events = _probe()
     status, _ = _send(app, events, (b"x" * 4_096,), path=RESOURCE_PATH, method="POST")
+    assert status == 204
+    assert events == ["receive", "dispatch"]
+
+
+@pytest.mark.parametrize("declared", [False, True])
+@pytest.mark.parametrize("suffix", ["", "/read", "/write", "/page/"])
+def test_wave_answers_limit_before_buffering_or_dispatch(suffix: str, declared: bool) -> None:
+    app, events = _probe()
+    status, document = _send(
+        app,
+        events,
+        (b"x" * 8_192, b"x", b"unread"),
+        path=ANSWERS_PATH + suffix,
+        method="POST" if suffix else "GET",
+        headers=[(b"content-length", b"8199")] if declared else [],
+        root_path="/autplay",
+    )
+    assert status == 413
+    assert cast(dict[str, object], document["error"])["code"] == "wave_answer_too_large"
+    assert events == ([] if declared else ["receive", "receive"])
+
+
+@pytest.mark.parametrize(("suffix", "size"), [("1/write", 8_192), ("10/write", 8_193)])
+def test_wave_answers_limit_matches_only_v1(suffix: str, size: int) -> None:
+    app, events = _probe()
+    status, _ = _send(
+        app, events, (b"x" * size,), path="/api/v1/wave-answers/v" + suffix, method="POST"
+    )
     assert status == 204
     assert events == ["receive", "dispatch"]

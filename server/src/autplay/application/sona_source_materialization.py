@@ -56,6 +56,7 @@ from autplay.domain.recommendations import (
     RecommendationSurface,
     SnapshotTrack,
     decode_recommendation_exclusions,
+    decode_unfamiliar_only,
 )
 from autplay.domain.sona import (
     UNKNOWN_SEMANTIC_ID,
@@ -374,6 +375,7 @@ def build_sona_source_historical_inputs(
             "canonicalization_version",
         ),
         shadow=_source_boolean(query_document, "shadow"),
+        unfamiliar_only=decode_unfamiliar_only(query_document.get("unfamiliar_only", False)),
         excluded_recording_ids=decode_recommendation_exclusions(
             query_document.get("exclude_recording_ids", [])
         ),
@@ -676,7 +678,7 @@ class SourceFieldError(ValueError):
         self.field = field
 
 
-def snapshot_track_from_document(value: object) -> SnapshotTrack:
+def snapshot_track_from_document(value: object, *, policy_version: str = "1") -> SnapshotTrack:
     document = _source_object(value, "track")
     raw_ref = document.get("user_track_ref_id")
     raw_release = document.get("release_key")
@@ -687,6 +689,7 @@ def snapshot_track_from_document(value: object) -> SnapshotTrack:
         raise ValueError("Sona historical release key is invalid")
     if not isinstance(raw_tokens, list) or not all(isinstance(token, str) for token in raw_tokens):
         raise ValueError("Sona historical metadata tokens are invalid")
+    audio_similarity_ppm, audio_profile = _snapshot_audio(document, policy_version)
     return SnapshotTrack(
         recording_id=UUID(_source_string(document, "recording_id")),
         user_track_ref_id=None if raw_ref is None else UUID(raw_ref),
@@ -712,6 +715,10 @@ def snapshot_track_from_document(value: object) -> SnapshotTrack:
         starter_artist_weight=_source_optional_integer(document, "starter_artist_weight") or 0,
         artist_acts=snapshot_artist_acts(document.get("artist_acts", [])),
         favorites_play_age_ms=_source_optional_integer(document, "favorites_play_age_ms"),
+        other_artist_likes=_other_likes(document, "other_artist_likes", policy_version),
+        other_release_likes=_other_likes(document, "other_release_likes", policy_version),
+        audio_similarity_ppm=audio_similarity_ppm,
+        audio_profile=audio_profile,
         diversity_artist_key=(
             None
             if document.get("diversity_artist_key") is None
@@ -723,6 +730,29 @@ def snapshot_track_from_document(value: object) -> SnapshotTrack:
             else UUID(_source_string(document, "verified_audio_variant_id"))
         ),
     )
+
+
+def _snapshot_audio(
+    value: Mapping[str, JsonValue], policy_version: str
+) -> tuple[int | None, str | None]:
+    # Explicit nulls preserve a missing signal. Replay must never query a newer audio index.
+    for field in ("audio_similarity_ppm", "audio_profile"):
+        if (field in value) != (policy_version == "11"):
+            raise SourceFieldError(field)
+    if value.get("audio_similarity_ppm") is None and value.get("audio_profile") is None:
+        return None, None
+    return _source_integer(value, "audio_similarity_ppm"), _source_string(value, "audio_profile")
+
+
+def _other_likes(value: Mapping[str, JsonValue], field: str, policy_version: str) -> int:
+    if policy_version not in {"9", "10", "11"}:
+        if field in value:
+            raise SourceFieldError(field)
+        return 0
+    count = _source_integer(value, field)
+    if not 0 <= count <= 2_147_483_647:
+        raise SourceFieldError(field)
+    return count
 
 
 def _source_object(value: object, field: str) -> dict[str, JsonValue]:

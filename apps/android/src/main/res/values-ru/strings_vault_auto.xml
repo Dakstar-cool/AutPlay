@@ -1,0 +1,15 @@
+<resources>
+    <string name="vault_search_auto">Авто</string>
+    <string name="internet_auto_start">Попробовать «Авто» в интернете для этого запроса</string>
+    <string name="internet_auto_stop">Выключить «Авто» в интернете</string>
+    <string name="internet_auto_library_artist">Исполнитель в «Моей музыке»</string>
+    <string name="internet_auto_library_album">Альбом в «Моей музыке»</string>
+    <string name="internet_auto_loading">Ищем исполнителей и альбомы…</string>
+    <string name="internet_auto_empty">На первой странице каталога нет подходящих исполнителей и альбомов.</string>
+    <string name="internet_auto_done">Лучшие совпадения в начале списка. В пробном режиме учитывается первая страница исполнителей и альбомов.</string>
+    <string name="vault_auto_artist">Исполнитель</string>
+    <string name="vault_auto_track">Трек</string>
+    <string name="vault_auto_album">Альбом</string>
+    <string name="vault_auto_show_tracks">Показать найденные треки</string>
+    <string name="vault_auto_hide_tracks">Скрыть найденные треки</string>
+</resources>

@@ -118,11 +118,15 @@ android {
         buildConfigField("boolean", "COLD_STREAM_CONNECT", coldStreamConnect.toString())
         minSdk = 26
         targetSdk = 36
-        versionCode = 58
-        versionName = "1.1.9"
+        versionCode = 59
+        versionName = "1.1.10"
         val overlapPlaybackStartup = qaSideBySide && qaAppLinksHost == null &&
             providers.gradleProperty("autplay.coldPreparation").orNull == "overlap"
         buildConfigField("boolean", "OVERLAP_PLAYBACK_STARTUP", overlapPlaybackStartup.toString())
+        val streamWindow = providers.gradleProperty("autplay.streamWindow").orNull
+            ?.takeIf { qaSideBySide && qaAppLinksHost == null && !earlyStreamConnect &&
+                !coldStreamConnect && !overlapPlaybackStartup && it in setOf("fixed48", "48to192") }
+        buildConfigField("String", "STREAM_WINDOW", "\"${streamWindow.orEmpty()}\"")
         releaseVersionCodeOverride?.let { versionCode = it }
         releaseVersionNameOverride?.let { versionName = it }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

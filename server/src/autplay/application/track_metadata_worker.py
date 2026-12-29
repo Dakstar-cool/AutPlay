@@ -23,7 +23,7 @@ from autplay.adapters.postgresql.models.discovery import DiscoveryCandidateRow
 from autplay.adapters.postgresql.models.identity import SourceProviderRow
 from autplay.adapters.public_track_metadata import MusicBrainzMetadataProvider
 from autplay.application.job_worker import JobExecutionContext
-from autplay.application.metadata_projection import coherent_performance
+from autplay.application.metadata_projection import coherent_performance, moods_locked
 from autplay.application.track_metadata import (
     TrackMetadataService,
     acquisition_sha256,
@@ -141,11 +141,10 @@ class TrackMetadataHandler:
             native = parse_source_metadata(raw_native) if raw_native else None
             # Specific acquisition or interactive refresh only. Old and sweep jobs have no
             # matching generation, even if a previous request analysed this same recording.
-            proof = doc.provenance.get("moods")
             analyze_moods = (
                 row.document.get("mood_analysis_generation") == generation
                 and AUDIO_MOOD_VERSION not in (row.document.get("withdrawn_mood_versions") or ())
-                and not (proof and (proof.locked or proof.source == "USER"))
+                and not moods_locked(row.document)
                 and not (native and native.fields.get("moods"))
             )
             # Reuse completed mood analysis when retrying a failed catalogue request.

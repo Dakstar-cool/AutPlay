@@ -53,6 +53,7 @@ $composeMetadataWorker = Join-Path $repoRoot "deploy\compose\compose.metadata-wo
 $composeDispatchB = Join-Path $repoRoot "deploy\compose\compose.dispatch-b.yaml"
 $composeDispatchMetadataB = Join-Path $repoRoot "deploy\compose\compose.dispatch-metadata-b.yaml"
 $composeDiscogs = Join-Path $repoRoot "deploy\compose\compose.discogs.yaml"
+$composeJamendo = Join-Path $repoRoot "deploy\compose\compose.jamendo.yaml"
 $composeR15Capture = Join-Path $repoRoot "deploy\compose\compose.r15-capture.yaml"
 $caddyfilePublicEdge = Join-Path $repoRoot "deploy\compose\Caddyfile.public-edge"
 $releaseNotes = Join-Path $repoRoot "docs\release\RELEASE_NOTES_$releaseVersion.md"
@@ -83,6 +84,7 @@ foreach ($requiredPath in @(
     $composeDispatchB,
     $composeDispatchMetadataB,
     $composeDiscogs,
+    $composeJamendo,
     $composeR15Capture,
     $caddyfilePublicEdge,
     $releaseNotes,
@@ -303,6 +305,7 @@ try {
         $composeDispatchB,
         $composeDispatchMetadataB,
         $composeDiscogs,
+        $composeJamendo,
         $composeR15Capture,
         $caddyfilePublicEdge
     )) {

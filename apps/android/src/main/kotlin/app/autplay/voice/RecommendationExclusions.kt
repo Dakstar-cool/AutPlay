@@ -1,16 +1,13 @@
 package app.autplay.voice
 
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -29,14 +26,15 @@ import kotlinx.coroutines.launch
 
 /** This editor also works when voice input is disabled or no queue exists. */
 @Composable
-internal fun RecommendationExclusions(settings: NonSecretSettings) {
+internal fun RecommendationExclusions(
+    settings: NonSecretSettings,
+    trigger: @Composable (title: String, open: () -> Unit) -> Unit,
+) {
     val profile = settings.activeServerProfileId
     val owner = Triple(profile, settings.activeUserId, settings.deviceId)
     var open by remember(owner) { mutableStateOf(false) }
     val title = stringResource(R.string.voice_manage)
-    OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth().testTag("recommendation-exclusions")) {
-        Text(title)
-    }
+    trigger(title) { open = true }
     if (!open) return
     val context = LocalContext.current.applicationContext
     val editor = remember { ArtistExclusions(AutPlayRuntime.database(context)) }

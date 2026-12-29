@@ -1,0 +1,128 @@
+{% extends "base.html" %}
+{% from "diagnostic_alerts.html" import alerts, version_label with context %}
+{% block head %}<link rel="stylesheet" href="/admin/static/diagnostics-v1.css?v=1">{% endblock %}
+
+{% macro select_filter(name, title, values, active, prefix) -%}
+<div>
+  <label for="diag-{{ name }}">{{ t(title) }}</label>
+  <select id="diag-{{ name }}" name="{{ name }}">
+    <option value="">{{ t('filter_all') }}</option>
+    {% for value in values %}
+    <option value="{{ value }}"{% if active == value %} selected{% endif %}>{{ t(prefix ~ value) if prefix else version_label(value) }}</option>
+    {% endfor %}
+  </select>
+</div>
+{%- endmacro %}
+
+{% macro short_date(day) -%}
+{{ day[8:] ~ '.' ~ day[5:7] if locale == 'ru' else day[5:7] ~ '/' ~ day[8:] }}
+{%- endmacro %}
+
+{% block content %}
+<div data-diagnostic-history>
+  <header class="page-heading">
+    <div><h1>{{ t('diag_history_title') }}</h1><p class="page-summary">{{ t('diag_history_summary') }}</p></div>
+    <a class="button secondary" href="/admin/?lang={{ locale }}#api-diagnostics-title">{{ t('nav_dashboard') }}</a>
+  </header>
+  {% if diagnostic_alerts is defined %}{{ alerts(diagnostic_alerts) }}{% endif %}
+  {% set versions = report.versions if report is not none else () %}
+  {% if filters.version and filters.version not in versions %}{% set versions = (filters.version,) + versions %}{% endif %}
+  <form class="session-filters diagnostic-filters" method="get" action="/admin/connection-history" aria-label="{{ t('diag_filters') }}">
+    <input type="hidden" name="lang" value="{{ locale }}">
+    <div>
+      <label for="diag-days">{{ t('diag_period') }}</label>
+      <select id="diag-days" name="days">
+        {% for days in (7, 30) %}<option value="{{ days }}"{% if filters.days == days %} selected{% endif %}>{{ t('diag_days_' ~ days) }}</option>{% endfor %}
+      </select>
+    </div>
+    {{ select_filter('source', 'diag_source', ('api', 'android'), filters.source, 'diag_source_') }}
+    {{ select_filter('version', 'version', versions, filters.version, '') }}
+    {{ select_filter('stage', 'api_diag_stage', stages, filters.stage, 'api_stage_') }}
+    {{ select_filter('reason', 'api_diag_reason', reasons, filters.reason, 'api_reason_') }}
+    <div class="session-filter-actions">
+      <button type="submit">{{ t('apply_filters') }}</button>
+      <a class="button secondary" href="/admin/connection-history?lang={{ locale }}">{{ t('reset_filters') }}</a>
+    </div>
+  </form>
+  {% if report is none %}
+  <p class="notice" role="status">{{ t('diag_unavailable') }}</p>
+  {% elif not report.total %}
+  <p class="empty" role="status">{{ t('diag_no_results') }}</p>
+  {% else %}
+  <section class="diagnostic-overview" aria-label="{{ t('diag_totals') }}">
+    <dl>
+      <div><dt>{{ t('diag_events') }}</dt><dd>{{ format_count(report.total) }}</dd></div>
+      <div><dt>{{ t('diag_errors') }}</dt><dd>{{ format_count(report.errors) }}</dd></div>
+      <div><dt>{{ t('diag_groups') }}</dt><dd>{{ format_count(report.groups) }}</dd></div>
+    </dl>
+    {% if report.daily %}
+    {% set peak = (report.daily|max(attribute=2))[2] or 1 %}
+    <figure aria-hidden="true">
+      <figcaption>{{ t('diag_chart_title') }}</figcaption>
+      <div class="diagnostic-chart">
+        {% for day, total, errors in report.daily %}
+        {% set bar = [2, (errors * 42 / peak)|round(1)]|max if errors else 0 %}
+        <span title="{{ day }} · {{ t('diag_errors') }} {{ format_count(errors) }} / {{ format_count(total) }}">
+          <svg viewBox="0 0 24 42" preserveAspectRatio="none" focusable="false"><rect width="24" height="{{ bar }}" y="{{ 42 - bar }}" rx="2" /></svg>
+          {% if report.daily|length <= 7 or loop.first or loop.last %}<small>{{ short_date(day) }}</small>{% endif %}
+        </span>
+        {% endfor %}
+      </div>
+    </figure>
+    {% endif %}
+  </section>
+  {% if report.daily %}
+  <details class="queue-details diagnostic-daily">
+    <summary>{{ t('diag_daily') }}</summary>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="{{ t('diag_daily') }}">
+      <table>
+        <thead><tr><th scope="col">{{ t('diag_date') }}</th><th scope="col">{{ t('diag_events') }}</th><th scope="col">{{ t('diag_errors') }}</th></tr></thead>
+        <tbody>
+          {% for day, total, errors in report.daily|reverse %}
+          <tr>
+            <td data-label="{{ t('diag_date') }}"><time datetime="{{ day }}">{{ day }}</time></td>
+            <td data-label="{{ t('diag_events') }}">{{ format_count(total) }}</td>
+            <td data-label="{{ t('diag_errors') }}">{{ format_count(errors) }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% endif %}
+  <section aria-labelledby="diag-rows">
+    <div class="section-heading">
+      <h2 id="diag-rows">{{ t('diag_breakdown') }}</h2>
+      {% if report.groups > report.rows|length %}
+      <span>{{ t('diag_shown') }} {{ format_count(report.rows|length) }} / {{ format_count(report.groups) }}</span>
+      {% endif %}
+    </div>
+    {% if report.rows|selectattr('reason', 'equalto', 'login_probe')|list %}
+    <p class="page-summary">{{ t('api_reason_login_probe') }} · HTTP 403. {{ t('api_diag_probe_hint') }}</p>
+    {% endif %}
+    <div class="table-scroll diagnostic-events" tabindex="0" role="region" aria-labelledby="diag-rows">
+      <table>
+        <thead><tr>
+          {% for label in ('api_diag_stage', 'api_diag_reason', 'diag_source', 'version', 'api_diag_http', 'diag_events', 'api_diag_max_ms', 'diag_last') %}
+          <th scope="col">{{ t(label) }}</th>
+          {% endfor %}
+        </tr></thead>
+        <tbody>{% for row in report.rows %}
+          <tr data-source="{{ row.source }}" data-stage="{{ row.stage }}" data-reason="{{ row.reason }}">
+            <td data-label="{{ t('api_diag_stage') }}">{{ t('api_stage_' ~ row.stage) }}</td>
+            <td data-label="{{ t('api_diag_reason') }}">{{ t('api_reason_' ~ row.reason) }}</td>
+            <td data-label="{{ t('diag_source') }}"><span class="pill">{{ t('diag_source_' ~ row.source) }}</span></td>
+            <td data-label="{{ t('version') }}">{{ version_label(row.version) }}</td>
+            <td data-label="{{ t('api_diag_http') }}">{{ row.status or '—' }}</td>
+            <td data-label="{{ t('diag_events') }}">{{ format_count(row.count) }}</td>
+            <td data-label="{{ t('api_diag_max_ms') }}">{{ '—' if row.source == 'android' and not row.max_ms else format_count(row.max_ms) }}</td>
+            <td data-label="{{ t('diag_last') }}">{{ format_datetime(row.last_at, seconds=true) }}</td>
+          </tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+    <p class="page-summary">{{ t('diag_scope') }}</p>
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

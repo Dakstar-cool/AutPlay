@@ -64,8 +64,18 @@
       }
       const currentTraffic = document.querySelector("[data-api-traffic]");
       const updatedTraffic = documentValue.querySelector("[data-api-traffic]");
-      if (currentTraffic && updatedTraffic && !currentTraffic.contains(document.activeElement)
-          && !currentTraffic.querySelector("details[open]")) currentTraffic.replaceWith(updatedTraffic);
+      if (currentTraffic && updatedTraffic) {
+        if (!currentTraffic.contains(document.activeElement) && !currentTraffic.querySelector("details[open]")) {
+          currentTraffic.replaceWith(updatedTraffic);
+        } else {
+          // Keep the open table and keyboard focus while refreshing independent warnings.
+          const alerts = currentTraffic.querySelector("[data-diagnostic-alerts]");
+          const next = updatedTraffic.querySelector("[data-diagnostic-alerts]");
+          if (alerts && next && !alerts.contains(document.activeElement) && !alerts.isEqualNode(next)) {
+            alerts.replaceChildren(...next.childNodes);
+          }
+        }
+      }
       staleNotice.hidden = true;
       lastSuccess = performance.now();
       scheduleExpiry();

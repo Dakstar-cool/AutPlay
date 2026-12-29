@@ -9,6 +9,7 @@ import app.autplay.application.playback.PlaybackPersistenceRepository
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.PlaylistEntity
 import app.autplay.data.local.entity.PlaylistEntryEntity
+import app.autplay.data.local.entity.TrackMetadataEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.domain.LocalId
 import app.autplay.ui.core.DetailKind
@@ -31,6 +32,66 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class PlaylistBrowseRoomTest {
+    @Test fun verifiedEditionSurvivesFullReadAndPagingAwayFromTheFirstTrack() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "playlist-header-${LocalId.random().value}.db"
+        val db = AutPlayDatabase.open(context, name)
+        try {
+            val profile = LocalId.random().value
+            val edition = LocalId.random().value
+            val payload = """{"revision":1,"state":"READY","fields":{},"album_group_v1":{
+                "schema_version":1,"provider":"MUSICBRAINZ","release_id":"$edition",
+                "key":"musicbrainz:release:$edition","title":"Test album","album_artist":null,
+                "release_date":null,"disc_number":null,"track_number":null,"evidence":{
+                "source":"MUSICBRAINZ","source_id":"musicbrainz:release:$edition","locked":false,
+                "normalization_version":"v1","observed_at":"2026-10-06T10:00:00Z"}}}"""
+            val metadata = TrackMetadataEntity(profile, "first", 1, payload, null, 1)
+            db.playlistDao().insertPlaylist(PlaylistEntity("playlist", null, "Playlist", null, "PRIVATE", "MANUAL",
+                null, null, "LOCAL_ONLY", null, 0, 1, 1, null, profile))
+            val first = UserTrackRefEntity("first", null, null, null, "UNRESOLVED", "Track", "Artist", null,
+                120_000, null, "LOCAL_ONLY", null, 0, 1, 1, null, profile)
+            db.libraryDao().upsertTrackRefs(listOf(first, first.copy(localUserTrackRefId = "other")))
+            db.playlistDao().upsertEntries(List(401) { i ->
+                val key = i.toString().padStart(4, '0')
+                PlaylistEntryEntity("entry-$i", null, "playlist", if (i == 0) "first" else "other", key, key,
+                    null, 1, "LOCAL_ONLY", null, 0, null, profile)
+            })
+            db.trackMetadataDao().upsert(metadata)
+            val repo = CoreProductRepository(db)
+            val preview = repo.playlistBrowse("playlist", profile, false)!!
+            val complete = repo.playlistBrowse("playlist", profile, true, previewRows = preview.rowsById)!!
+            val shifted = repo.playlistBrowse("playlist", profile, true, PlaylistViewport("entry-399", 399, 400))!!
+            assertFalse(shifted.rowsById.containsKey("entry-0"))
+            for (detail in listOf(preview, complete, shifted, complete.copy(entries = shifted.entries))) {
+                assertEquals("first", detail.artworkTrackId)
+                assertEquals(edition, detail.artworkReleaseMbid)
+            }
+            assertNull(repo.playlistBrowse("playlist", "different-profile", true))
+            val own = TrackMetadataEntity(profile, "other", 1,
+                """{"revision":1,"state":"LOCAL","fields":{}}""", "a".repeat(64), 1)
+            db.trackMetadataDao().upsert(own.copy(serverProfileId = "different-profile"))
+            assertEquals("first", repo.playlistBrowse("playlist", profile, true)!!.artworkTrackId)
+            db.trackMetadataDao().upsert(own)
+            val withLocal = repo.playlistBrowse("playlist", profile, false)!!
+            val fullWithLocal = repo.playlistBrowse("playlist", profile, true, previewRows = withLocal.rowsById)!!
+            for (detail in listOf(withLocal, fullWithLocal, repo.playlistDetail("playlist", profile)!!)) {
+                assertEquals("other", detail.artworkTrackId)
+                assertNull(detail.artworkReleaseMbid)
+                assertEquals(edition, detail.entries.first().artworkReleaseMbid)
+                assertTrue(detail.entries[1].hasTrackArtwork)
+            }
+            db.trackMetadataDao().upsert(own.copy(revision = 2, artworkSha256 = MUZMO_PLACEHOLDER_ARTWORK_SHA256))
+            assertEquals("first", repo.playlistBrowse("playlist", profile, false)!!.artworkTrackId)
+            assertEquals("first", repo.playlistBrowse("playlist", profile, true)!!.artworkTrackId)
+            db.trackMetadataDao().upsert(metadata.copy(revision = 2,
+                payloadJson = payload.replace("musicbrainz:release:", "invalid:")))
+            assertNull(repo.playlistBrowse("playlist", profile, true)!!.artworkTrackId)
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
+    }
+
     @Test fun membershipTracksActiveEntriesAndIsScopedToThePlaylistOwner(): Unit = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val name = "playlist-membership-${LocalId.random().value}.db"
@@ -84,6 +145,13 @@ class PlaylistBrowseRoomTest {
                 })
             }
             val repository = CoreProductRepository(db)
+            val stale = CorePlaylistDetailEntry(ids.first().value, unavailable.value, "Stale", null, null, true,
+                hasTrackArtwork = true, artworkReleaseMbid = LocalId.random().value)
+            val refreshed = repository.playlistBrowse(playlist.value, null, completeOrder = true,
+                previewRows = mapOf(stale.localPlaylistEntryId to stale))!!.entries.first()
+            assertEquals(track.value, refreshed.localUserTrackRefId)
+            assertEquals("Track", refreshed.title)
+            assertNull(refreshed.artworkReleaseMbid)
             val screen = OfflineCoreDetailState()
             val row = requireNotNull(db.libraryDao().trackRef(track.value))
             val sync = launch(start = CoroutineStart.UNDISPATCHED) {

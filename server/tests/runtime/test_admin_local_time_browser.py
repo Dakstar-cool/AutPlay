@@ -11,7 +11,10 @@ from autplay.adapters.postgresql.automatic_download_history import (
     AutomaticDownloadHistory,
 )
 from autplay.domain.admin_views import AdminDashboard, AdminWorkerHealth
-from autplay.web.renderer import AdminTemplateRenderer
+from autplay.runtime.api_diagnostics import ApiDiagnostic
+from autplay.runtime.metrics import ApiMetricPoint
+from autplay.web.presentation import api_traffic_context
+from autplay.web.renderer import AdminTemplateRenderer, read_static_asset
 from playwright.sync_api import expect, sync_playwright
 
 from .test_admin_vault import _vault
@@ -73,6 +76,40 @@ def test_admin_uses_browser_timezone_after_fragment_refresh(
         server.should_exit = True
         thread.join(5)
         assert not thread.is_alive()
+
+
+@pytest.mark.parametrize(
+    "locale,timezone,hour", (("ru", "Europe/Moscow", "14"), ("en", "America/New_York", "07"))
+)
+def test_diagnostics_show_local_seconds_while_charts_keep_minutes(
+    locale: str, timezone: str, hour: str
+) -> None:
+    point = ApiMetricPoint(
+        datetime(2026, 10, 6, 11, 15, tzinfo=UTC),
+        1,
+        0,
+        20.0,
+        (ApiDiagnostic("complete", "device_limit", 409, 1, 3, 20),),
+    )
+    markup = AdminTemplateRenderer().render(
+        "dashboard_api.html",
+        locale=locale,
+        context={"api_traffic": api_traffic_context((point,), locale=locale)},
+    )
+    script, _ = read_static_asset("admin-local-time-v1.js")
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(timezone_id=timezone)
+        page.set_content(f'<html lang="{locale}"><body>{markup}</body></html>')
+        page.add_script_tag(content=script.decode())
+        diagnostics = page.locator("[data-api-diagnostics] time")
+        expect(diagnostics).to_contain_text([hour + ":15:03", hour + ":15:03"])
+        chart = page.locator(".api-chart-time time")
+        expect(chart).to_contain_text(hour + ":15")
+        expect(chart).not_to_contain_text(hour + ":15:")
+        diagnostics.first.evaluate("(node) => node.dateTime = '2026-10-06T11:15:54Z'")
+        expect(diagnostics.first).to_contain_text(hour + ":15:54")
+        browser.close()
 
 
 def test_automatic_download_history_groups_rows_at_local_midnight() -> None:

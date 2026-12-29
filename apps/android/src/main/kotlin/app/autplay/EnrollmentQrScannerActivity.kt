@@ -2,7 +2,10 @@ package app.autplay
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.WindowManager
@@ -17,33 +20,18 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.ui.AutPlayTheme
-import app.autplay.ui.AutPlayTokens
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
@@ -62,11 +50,20 @@ class EnrollmentQrScannerActivity : ComponentActivity() {
         if (granted) startCamera() else hintRes = R.string.qr_scan_camera_permission_required
     }
 
+    private val cameraSettings = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            hintRes = R.string.qr_scan_hint
+            startCamera()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         previewView = PreviewView(this)
+        val requestedPurpose = intent.getStringExtra(EXTRA_PURPOSE)
+        val purpose = QrScanPurpose.entries.firstOrNull { it.name == requestedPurpose } ?: QrScanPurpose.Generic
         val settingsStore = applicationNonSecretSettingsStore(applicationContext)
         setContent {
             val loadedSettings by settingsStore.settings.collectAsState(initial = null)
@@ -75,7 +72,14 @@ class EnrollmentQrScannerActivity : ComponentActivity() {
                 AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
                 if (settings != null) AppLanguageProvider(settings.appLanguage) {
                     AutPlayTheme(appearanceFrom(settings)) {
-                        QrScannerOverlay(hintRes, onCancel = { finish() })
+                        QrScannerOverlay(
+                            hintRes = hintRes,
+                            purpose = purpose,
+                            onCameraSettings = {
+                                cameraSettings.launch(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                            },
+                            onCancel = { finish() },
+                        )
                     }
                 }
             }
@@ -127,33 +131,12 @@ class EnrollmentQrScannerActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val EXTRA_PURPOSE = "app.autplay.QR_PURPOSE"
+        internal fun intent(context: Context, purpose: QrScanPurpose): Intent =
+            Intent(context, EnrollmentQrScannerActivity::class.java).putExtra(EXTRA_PURPOSE, purpose.name)
+
         const val EXTRA_PAYLOAD = "app.autplay.QR_PAYLOAD"
         private const val MAX_QR_PAYLOAD_CHARS = 16_384
-    }
-}
-
-@Composable
-internal fun QrScannerOverlay(hintRes: Int, onCancel: () -> Unit) {
-    app.autplay.ui.AutPlaySystemBarIconAppearance(
-        useDarkStatusBarIcons = false,
-        useDarkNavigationBarIcons = false,
-    )
-    Column(
-        Modifier.fillMaxSize().systemBarsPadding().padding(AutPlayTokens.dimensions.screenPadding),
-        verticalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.extraLarge,
-            color = AutPlayTokens.colors.glassSurface,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            border = BorderStroke(1.dp, AutPlayTokens.colors.glassBorder),
-        ) {
-            Text(stringResource(hintRes), Modifier.padding(20.dp), style = MaterialTheme.typography.bodyLarge)
-        }
-        FilledTonalButton(onClick = onCancel, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
-            Text(stringResource(R.string.qr_scan_cancel))
-        }
     }
 }
 

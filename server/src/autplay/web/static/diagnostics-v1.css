@@ -1,0 +1,73 @@
+[data-api-diagnostics] .section-heading, [data-diagnostic-history] .section-heading {
+  flex-wrap: wrap;
+  align-items: baseline;
+  font-size: .83rem;
+  gap: .5rem;
+}
+.diagnostic-alert {
+  margin: 0 0 1rem;
+  padding: .8rem 1rem .45rem;
+  border: 1px solid var(--border);
+  border-left: .2rem solid var(--warning);
+  border-radius: .65rem;
+  background: var(--warning-bg);
+  font-size: .83rem;
+}
+.diagnostic-alert > div { display: flex; flex-wrap: wrap; gap: .25rem .8rem; color: var(--warning); }
+.diagnostic-alert span { color: var(--muted); font-size: .8rem; }
+.diagnostic-alert ul { list-style: none; padding: 0; margin: .45rem 0 0; }
+.diagnostic-alert li { border-top: 1px solid color-mix(in srgb, var(--warning) 23%, transparent); }
+.diagnostic-alert a { display: flex; align-items: center; flex-wrap: wrap; gap: .2rem 1rem; min-height: 2.7rem; padding: .45rem 0; color: var(--text); text-decoration: none; }
+.diagnostic-alert a:hover strong { text-decoration: underline; text-underline-offset: .2rem; }
+.diagnostic-alert b { margin-inline-start: auto; font-variant-numeric: tabular-nums; color: var(--warning); }
+
+.diagnostic-filters { display: grid; grid-template-columns: .75fr .86fr .94fr 1.4fr 1.65fr auto; }
+.diagnostic-filters select { text-overflow: ellipsis; }
+.diagnostic-filters .session-filter-actions { gap: .5rem; }
+.diagnostic-filters .button, .diagnostic-filters button { padding-inline: .8rem; }
+.diagnostic-overview {
+  display: grid;
+  grid-template-columns: 1fr 1.15fr;
+  align-items: center;
+  gap: 1.5rem;
+  margin: 1.2rem 0 0;
+  padding: 1rem 1.25rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-variant-numeric: tabular-nums;
+}
+.diagnostic-overview dl { display: grid; grid-template-columns: repeat(3, 1fr); margin: 0; gap: .65rem; }
+.diagnostic-overview dd { font-weight: 650; font-size: clamp(1.25rem, 2.2vw, 2rem); letter-spacing: -.025em; }
+.diagnostic-overview figure { min-width: 0; margin: 0; }
+.diagnostic-overview figcaption { color: var(--muted); font-size: .8rem; }
+.diagnostic-chart { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); padding: .55rem 0 1.35rem; }
+.diagnostic-chart span { position: relative; border-bottom: 1px solid var(--input-border); }
+.diagnostic-chart svg { display: block; width: min(65%, 1.7rem); margin: auto; height: 2.65rem; fill: var(--warning); }
+.diagnostic-chart small { position: absolute; top: 100%; left: 50%; transform: translateX(-50%); font-size: .69rem; color: var(--muted); padding-top: .2rem; }
+.diagnostic-chart:has(span:nth-child(8)) span:first-child small { left: 0; transform: none; }
+.diagnostic-chart:has(span:nth-child(8)) span:last-child small { left: auto; right: 0; transform: none; }
+.diagnostic-daily { margin-top: .1rem; }
+.diagnostic-daily summary { width: fit-content; padding: .7rem 0; }
+.diagnostic-daily .table-scroll { margin-top: 0; }
+[data-diagnostic-history] .section-heading { margin-top: .8rem; color: var(--muted); }
+[data-diagnostic-history] .section-heading h2 { color: var(--text); }
+.diagnostic-events { margin-top: .65rem; font-variant-numeric: tabular-nums; }
+.diagnostic-events td, .diagnostic-events th { padding: .78rem .75rem; }
+.diagnostic-events tr:not([data-reason="ok"], [data-reason="login_probe"]) td:nth-child(2) { color: var(--warning); }
+.diagnostic-events td:nth-child(6) { font-weight: 650; }
+.diagnostic-events time { color: var(--muted); font-size: .8rem; }
+@media (max-width: 84rem) {
+  .diagnostic-filters { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .diagnostic-filters .session-filter-actions > * { flex: 1 1 auto; padding-inline: .4rem; }
+}
+@media (max-width: 64rem) {
+  .diagnostic-overview { grid-template-columns: minmax(0, 1fr); gap: .75rem; }
+}
+@media (max-width: 40rem) {
+  .diagnostic-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: .85rem; gap: .6rem; }
+  .diagnostic-filters > div:nth-last-child(-n+2) { grid-column: 1 / -1; }
+  .diagnostic-alert a strong { flex-basis: 100%; }
+  .diagnostic-overview { padding: .85rem; }
+  .diagnostic-chart small { font-size: .65rem; }
+}

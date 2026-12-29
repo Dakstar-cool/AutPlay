@@ -41,7 +41,7 @@ import app.autplay.application.playback.OnlinePlaybackCheckpoint
 import app.autplay.application.playback.PlaybackPersistenceRepository
 import app.autplay.application.playback.PortablePlaybackEntry
 import app.autplay.application.playback.RestoredPlaybackQueue
-import app.autplay.application.recommendation.PersonalWaveQueue
+import app.autplay.application.recommendation.PersonalWaveFetch
 import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.data.settings.StreamQuality
@@ -117,6 +117,8 @@ class AutPlayPlaybackService : MediaSessionService() {
     private val transitions = ListeningTransitions()
     private val metadataTarget = MutableStateFlow<Pair<String?, String?>>(null to null)
     private val metadataTrack = metadataTarget.map { it.second }.distinctUntilChanged()
+    private val playbackRequested = MutableStateFlow(false)
+    private val pausedOpusResume = PausedOpusResume(scope)
     private val queueHasSuccessor = MutableStateFlow(false)
     private var smoothTrackTransitions = false
     private var repeatOnceEntry: String? = null
@@ -153,7 +155,9 @@ class AutPlayPlaybackService : MediaSessionService() {
         sourceResolver = AndroidPlaybackSourceResolver.production(applicationContext, database)
         // create() initializes DownloadManager on the service looper before the
         // background factory can access the shared caches.
-        val vaultFactory = lazy { PlaybackMediaSourceFactory.cachedVault(serviceContext, streamHttp.value) }
+        val vaultFactory = lazy {
+            PlaybackMediaSourceFactory.cachedVault(serviceContext, streamHttp.value, app.autplay.BuildConfig.STREAM_WINDOW)
+        }
         val vaultSources = DataSource.Factory { vaultFactory.value.createDataSource() }
         val sources = PlaybackMediaSourceFactory.create(this, ::onSourceTimeline, vaultSources)
         scope.launch(Dispatchers.IO) { vaultFactory.value }
@@ -213,7 +217,10 @@ class AutPlayPlaybackService : MediaSessionService() {
         )
         moments = MomentPlayer(this, scope, player, { stopAfterQueueEntryId != null },
             authorize = { onlinePlayback.start(it) }, resume = ::resumeSelectedTrack,
-            cancelResume = { onlinePlayback.cancelStart() })
+            cancelResume = {
+                pausedOpusResume.cancel()
+                onlinePlayback.cancelStart()
+            })
         scope.launch { onlinePlayback.monitor() }
         // A controller bind still gets the session synchronously in onGetSession.
         // On an explicit cold launch, let Room and the first source lookup start first.
@@ -221,7 +228,7 @@ class AutPlayPlaybackService : MediaSessionService() {
             platformSession.value
         }
         if (PlaybackQueueLaunch.pending.get() == null) {
-            scope.launch { restoreQueue(autoplay = false) }
+            scope.launch { restoreQueue() }
         }
         val playbackSettings = applicationNonSecretSettingsStore(applicationContext).settings
         scope.launch {
@@ -275,20 +282,8 @@ class AutPlayPlaybackService : MediaSessionService() {
                 }
         }
         scope.launch {
-            metadataTrack.collectLatest { trackId ->
-                val profile = restored?.snapshot?.serverProfileId ?: return@collectLatest
-                if (trackId == null) return@collectLatest
-                database.localAudioDao().observeDownloadedTrack(trackId, profile).first { it }
-                stateMutex.withLock {
-                    val queue = restored ?: return@withLock
-                    val item = player.currentMediaItem ?: return@withLock
-                    if (queue.snapshot.serverProfileId != profile ||
-                        item.mediaMetadata.extras?.getString("local_user_track_ref_id") != trackId ||
-                        !currentUnavailableReason().isMissingPlaybackAudio()) return@withLock
-                    resolvedQueueEntryIds.remove(item.mediaId)
-                    player.replaceMediaItem(player.currentMediaItemIndex, placeholder(item.mediaId))
-                    scheduleQueueResolution(queue, queueGeneration)
-                }
+            combine(metadataTarget, playbackRequested) { target, _ -> target }.collectLatest { (entry, track) ->
+                if (entry != null && track != null) watchDownloadedAudio(entry, track)
             }
         }
         scope.launch {
@@ -344,19 +339,28 @@ class AutPlayPlaybackService : MediaSessionService() {
             playbackSettings.collectLatest { settings ->
                 stateMutex.withLock {
                     accountSignedOut = settings.accountSignedOut
-                    if (accountSignedOut == true) { recovery.cancel(); scheduledPlayJob?.cancel(); cancelWaveSynchronization(); player.pause() }
+                    if (settings.accountSignedOut) {
+                        // A pending restore can outlive the account, even for an entirely local queue.
+                        queueAutoplay.pause(onlinePlayback)
+                        recovery.cancel()
+                        scheduledPlayJob?.cancel()
+                        cancelWaveSynchronization()
+                        player.pause()
+                    }
                     val binding = if (settings.accountSignedOut) null else settings.activeServerProfileId?.let { profile ->
                         val user = settings.activeUserId ?: return@let null
                         val device = settings.deviceId ?: return@let null
                         ClientEventBinding(user, device, profile)
                     }
                     if (onlineBinding.value != binding) {
+                        pausedOpusResume.cancel()
                         seekBuffer.clear()
                         PlaybackRangeSeek.clear()
                     }
                     onlineBinding.value = binding
                     val profileId = settings.activeServerProfileId?.value
                     if (activePlaybackProfileId != profileId || settings.accountSignedOut) {
+                        pausedOpusResume.cancel()
                         moments.cancel()
                         if (restored?.snapshot?.listeningContext == "MOMENT") player.pause()
                         recovery.cancel()
@@ -538,11 +542,23 @@ class AutPlayPlaybackService : MediaSessionService() {
         // The system player and headset can use either Media3 command. Intercept the
         // actual player call, after controller authorization, instead of guessing from a seek.
         val sessionPlayer = object : ForwardingPlayer(player) {
+            override fun prepare() {
+                if (accountSignedOut == true) return
+                if (playbackState == Player.STATE_IDLE && !playWhenReady &&
+                    currentMediaItem?.isEconomyStream() == true && pausedOpusTarget(null) != null) {
+                    pausedOpusResume.deferSystemPrepare({ pausedOpusTarget(null) }) {
+                        settleCurrentSource(allowRetry = true)
+                    }
+                } else super.prepare()
+            }
+
             // COMMAND_PLAY_PAUSE alone cannot distinguish a second pause from a new play.
             // Keep the command in Media3's queue and check the grant at the actual play call.
             override fun play() {
                 moments.cancel()
+                pausedOpusResume.cancel()
                 if (accountSignedOut != false || !ownsMomentQueue()) return
+                if (resumePausedOpus(ResumeOrigin.SYSTEM)) return
                 if (onlinePlayback.needsPlaybackGrant() ||
                     (onlinePlayback.requiresAuthorization() && missingWaveAudio())) {
                     onlinePlayback.start()
@@ -553,12 +569,14 @@ class AutPlayPlaybackService : MediaSessionService() {
 
             override fun stop() {
                 moments.cancel()
+                pausedOpusResume.cancel()
                 super.stop()
             }
 
             override fun pause() {
                 moments.cancel()
-                onlinePlayback.cancelStart()
+                pausedOpusResume.cancel()
+                queueAutoplay.pause(onlinePlayback)
                 waveAdvancePastMissingEntry = null
                 super.pause()
             }
@@ -588,13 +606,15 @@ class AutPlayPlaybackService : MediaSessionService() {
             .setMediaButtonPreferences(PlaybackNotification.buttons(this, null, null, false))
             .setCallback(AutPlaySessionCallback(packageName, ::handleNotificationFeedback, canUseAccount = { accountSignedOut == false }) { command ->
                 if (command == Player.COMMAND_STOP) {
-                    onlinePlayback.cancelStart()
+                    queueAutoplay.pause(onlinePlayback)
                     waveAdvancePastMissingEntry = null
                 }
                 val navigation = command == Player.COMMAND_SEEK_TO_MEDIA_ITEM ||
                     command == Player.COMMAND_SEEK_TO_NEXT || command == Player.COMMAND_SEEK_TO_PREVIOUS ||
                     command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM || command == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM
                 if (navigation) PlaybackRuntimeState.selection.incrementAndGet()
+                if (navigation || command == Player.COMMAND_STOP || command == Player.COMMAND_SET_MEDIA_ITEM ||
+                    command == Player.COMMAND_CHANGE_MEDIA_ITEMS) pausedOpusResume.cancel()
                 if (navigation || command == Player.COMMAND_STOP || command == Player.COMMAND_PLAY_PAUSE ||
                     command == Player.COMMAND_SET_MEDIA_ITEM || command == Player.COMMAND_CHANGE_MEDIA_ITEMS ||
                     command == Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM) {
@@ -639,6 +659,7 @@ class AutPlayPlaybackService : MediaSessionService() {
     }
 
     private fun handleNotificationFeedback(action: String, expectedEntryId: String?): ListenableFuture<SessionResult> {
+        val autoplayOrder = queueAutoplay.issue()
         val item = player.currentMediaItem
         val trackId = item?.mediaMetadata?.extras?.getString("local_user_track_ref_id")
         if (item == null || trackId == null || expectedEntryId != item.mediaId) {
@@ -707,7 +728,7 @@ class AutPlayPlaybackService : MediaSessionService() {
                     result.set(SessionResult(SessionResult.RESULT_SUCCESS))
                 }
                 nextSnapshot?.let {
-                    restoreQueue(autoplay = true, requiredSnapshotId = it.value)
+                    restoreQueue(requiredSnapshotId = it.value, autoplayOrder = autoplayOrder)
                     result.set(SessionResult(SessionResult.RESULT_SUCCESS))
                 }
             } catch (error: CancellationException) {
@@ -727,6 +748,10 @@ class AutPlayPlaybackService : MediaSessionService() {
             PlaybackCommandAuthorization.processToken
         ) {
             return START_NOT_STICKY
+        }
+        if (intent != null && intent.action in setOf(ACTION_START_QUEUE, ACTION_PAUSE, ACTION_STOP) &&
+            !intent.hasExtra(EXTRA_AUTOPLAY_ORDER)) {
+            intent.putExtra(EXTRA_AUTOPLAY_ORDER, queueAutoplay.issue())
         }
         if (intent?.action == ACTION_START_QUEUE || intent?.action == ACTION_PREPARE_QUEUE) {
             PlaybackQueueLaunch.delivered(intent.getStringExtra(EXTRA_QUEUE_SNAPSHOT_ID))
@@ -789,9 +814,14 @@ class AutPlayPlaybackService : MediaSessionService() {
             ACTION_PAUSE, ACTION_STOP, ACTION_SEEK, ACTION_NEXT, ACTION_NEXT_IF_CURRENT, ACTION_PREVIOUS,
             ACTION_START_QUEUE, ACTION_PREPARE_QUEUE, ACTION_SELECT_QUEUE_ENTRY -> {
                 moments.cancel()
+                // A seek within the same item keeps the pending play and its new position.
+                if (intent.action != ACTION_SEEK) pausedOpusResume.cancel()
                 queueSelectionJob?.cancel()
             }
-            ACTION_RESUME, ACTION_REFRESH_QUEUE -> moments.cancel()
+            ACTION_RESUME, ACTION_REFRESH_QUEUE -> {
+                pausedOpusResume.cancel()
+                moments.cancel()
+            }
         }
         // Revoke before asynchronous Room work can wait behind a recovery checkpoint.
         if (intent?.action in setOf(ACTION_START_QUEUE, ACTION_PREPARE_QUEUE, ACTION_REFRESH_QUEUE)) recovery.cancel()
@@ -799,16 +829,18 @@ class AutPlayPlaybackService : MediaSessionService() {
             ACTION_OBSERVE_ONLINE -> Unit
             ACTION_TRANSFER_ONLINE -> if (restored?.snapshot?.listeningContext != "MOMENT" &&
                 (restored?.snapshot?.queueType in ORDINARY_QUEUE_TYPES || restored == null)) {
+                pausedOpusResume.cancel()
                 onlinePlayback.transfer()
             }
             ACTION_START_QUEUE -> scope.launch {
                 onlinePlayback.cancelStart()
                 val requested = intent.getStringExtra(EXTRA_QUEUE_SNAPSHOT_ID)
-                restoreQueue(autoplay = true, requiredSnapshotId = requested)
+                restoreQueue(requiredSnapshotId = requested,
+                    autoplayOrder = intent.getLongExtra(EXTRA_AUTOPLAY_ORDER, 0L))
             }
             ACTION_PREPARE_QUEUE -> scope.launch {
                 val requested = intent.getStringExtra(EXTRA_QUEUE_SNAPSHOT_ID)
-                restoreQueue(autoplay = false, requiredSnapshotId = requested)
+                restoreQueue(requiredSnapshotId = requested)
             }
             ACTION_REFRESH_QUEUE -> scope.launch {
                 val requested = intent.getStringExtra(EXTRA_QUEUE_SNAPSHOT_ID)
@@ -837,6 +869,7 @@ class AutPlayPlaybackService : MediaSessionService() {
                     return
                 }
                 recovery.cancel()
+                if (resumePausedOpus(ResumeOrigin.ACTION_RESUME, request)) return
                 if (currentUnavailableReason() == PlaybackUnavailableReason.VAULT_NETWORK_UNAVAILABLE.name &&
                     queue != null && entry != null) {
                     resolvedQueueEntryIds.remove(entry)
@@ -847,7 +880,7 @@ class AutPlayPlaybackService : MediaSessionService() {
             }
             ACTION_PAUSE -> {
                 waveAdvancePastMissingEntry = null
-                onlinePlayback.cancelStart()
+                queueAutoplay.pause(onlinePlayback, intent.getLongExtra(EXTRA_AUTOPLAY_ORDER, 0L))
                 cancelWaveSynchronization()
                 scheduledPlayJob?.cancel()
                 scheduledPlayJob = null
@@ -855,7 +888,7 @@ class AutPlayPlaybackService : MediaSessionService() {
             }
             ACTION_STOP -> scope.launch {
                 waveAdvancePastMissingEntry = null
-                onlinePlayback.cancelStart()
+                queueAutoplay.pause(onlinePlayback, intent.getLongExtra(EXTRA_AUTOPLAY_ORDER, 0L))
                 recovery.cancel()
                 cancelWaveSynchronization()
                 scheduledPlayJob?.cancel()
@@ -1023,7 +1056,7 @@ class AutPlayPlaybackService : MediaSessionService() {
         mediaSession.setAvailableCommands(controller, PlaybackNotification.commands(), PlaybackNotification.playerCommands(size))
     }
 
-    private suspend fun restoreQueue(autoplay: Boolean, requiredSnapshotId: String? = null) {
+    private suspend fun restoreQueue(requiredSnapshotId: String? = null, autoplayOrder: Long? = null) {
         val request = ++queueRestoreRequest
         PlaybackShutdownPersistence.awaitPending()
         val plan = stateMutex.withLock {
@@ -1109,7 +1142,9 @@ class AutPlayPlaybackService : MediaSessionService() {
         // The first resolution runs off the main looper. Build the session here on
         // main before playback, even when the requested queue has disappeared.
         if (scope.isActive && !platformSession.isInitialized()) platformSession.value
-        if (autoplay && plan != null && plan.generation == queueGeneration) onlinePlayback.start()
+        if (autoplayOrder != null) queueAutoplay.afterRestore(autoplayOrder,
+            accountSignedOut == false && request == queueRestoreRequest && plan != null &&
+                plan.generation == queueGeneration, onlinePlayback)
     }
 
     /** Use the actual Media3 successor order. ONE must not hide the rest of the queue. */
@@ -1337,6 +1372,7 @@ class AutPlayPlaybackService : MediaSessionService() {
     }
 
     private fun beginQueueGeneration(): Long {
+        pausedOpusResume.cancel()
         recovery.cancel()
         updatePreloadConfiguration()
         cancelWaveSynchronization()
@@ -1886,11 +1922,96 @@ class AutPlayPlaybackService : MediaSessionService() {
         return PlaybackRecoveryOwner(queueGeneration, item.mediaId, profile)
     }
 
+    private fun resumePausedOpus(origin: ResumeOrigin, request: PendingPlayback? = null): Boolean {
+        val snapshot = restored?.snapshot ?: return false
+        val item = player.currentMediaItem ?: return false
+        if (player.playWhenReady || player.playbackState == Player.STATE_ENDED ||
+            snapshot.queueType !in ORDINARY_QUEUE_TYPES || snapshot.listeningContext == "MOMENT" ||
+            snapshot.serverProfileId == null || !item.isEconomyStream() || currentUnavailableReason() != null) return false
+        val track = item.mediaMetadata.extras?.getString("local_user_track_ref_id") ?: return false
+        val uri = item.withEconomyStream(false).localConfiguration?.uri ?: return false
+        pausedOpusResume.start(
+            origin, onlinePlayback, target = { pausedOpusTarget(request) },
+            hasOriginal = { sourceResolver.hasDownloadedOriginal(track, uri) },
+            downloaded = { player.currentMediaItem?.mediaMetadata?.extras?.getString("selected_source") ==
+                SelectedAudioSource.MEDIA3_DOWNLOAD.name },
+            replace = { useDownloadedOriginal(requireNotNull(player.currentMediaItem)) },
+            settle = { settleCurrentSource(allowRetry = true) },
+            play = { if (request == null || request.live()) resumeSelectedTrack() },
+            idle = { player.playbackState == Player.STATE_IDLE },
+        )
+        return true
+    }
+
+    private fun pausedOpusTarget(request: PendingPlayback?): PausedOpusTarget? {
+        if (accountSignedOut != false || player.playWhenReady || player.playbackState == Player.STATE_ENDED ||
+            currentUnavailableReason() != null || (request != null && !request.live())) return null
+        val snapshot = restored?.snapshot ?: return null
+        val profile = snapshot.serverProfileId ?: return null
+        val item = player.currentMediaItem ?: return null
+        val extras = item.mediaMetadata.extras ?: return null
+        if (snapshot.queueType !in ORDINARY_QUEUE_TYPES || snapshot.listeningContext == "MOMENT" ||
+            extras.getString("queue_snapshot_id") != snapshot.queueSnapshotId) return null
+        val uri = item.withEconomyStream(false).localConfiguration?.uri ?: return null
+        if (profile != activePlaybackProfileId || profile != uri.authority ||
+            uri.scheme != AndroidPlaybackSourceResolver.VAULT_SCHEME ||
+            (!item.isNetworkTrack() && extras.getString("selected_source") != SelectedAudioSource.MEDIA3_DOWNLOAD.name)) return null
+        return PausedOpusTarget(
+            PlaybackRecoveryOwner(queueGeneration, item.mediaId, profile), onlineBinding.value,
+            snapshot.queueSnapshotId, extras.getString("local_user_track_ref_id") ?: return null,
+            uri.toString(), PlaybackRuntimeState.selection.get(), queueRestoreRequest, queueAutoplay.lastPause,
+        )
+    }
+
+    private fun useDownloadedOriginal(item: MediaItem) {
+        replaceStreamSource(item.asDownloadedOriginal())
+        publishRuntimeState(source = SelectedAudioSource.MEDIA3_DOWNLOAD.name)
+    }
+
+    private suspend fun watchDownloadedAudio(entry: String, track: String) {
+        val snapshot = restored?.snapshot ?: return
+        val profile = snapshot.serverProfileId ?: return
+        val generation = queueGeneration
+        val item = player.currentMediaItem?.takeIf { it.mediaId == entry } ?: return
+        val unavailable = currentUnavailableReason()
+        if (!refreshDownloadedAudio(unavailable, item.mediaMetadata.extras?.getString("selected_source"),
+                paused = !player.playWhenReady, ordinary = snapshot.queueType in ORDINARY_QUEUE_TYPES &&
+                    snapshot.listeningContext != "MOMENT")) return
+        val missing = unavailable.isMissingPlaybackAudio()
+        val uri = item.withEconomyStream(false).localConfiguration?.uri
+        if (!missing && (!item.isNetworkTrack() || uri?.authority != profile)) return
+        val dao = AutPlayRuntime.database(applicationContext).localAudioDao()
+        dao.observeDownloadedTrack(track, profile).first { completed ->
+            completed && (missing || sourceResolver.hasDownloadedOriginal(track, requireNotNull(uri)))
+        }
+        if (app.autplay.BuildConfig.DEBUG && !missing) qaBeforeDownloadedAudio?.invoke(entry)
+        stateMutex.withLock {
+            val queue = restored ?: return@withLock
+            val current = player.currentMediaItem ?: return@withLock
+            if (generation != queueGeneration || queue.snapshot.serverProfileId != profile ||
+                current.mediaId != entry || current.mediaMetadata.extras?.getString("local_user_track_ref_id") != track ||
+                currentUnavailableReason() != unavailable) return@withLock
+            if (missing) {
+                resolvedQueueEntryIds.remove(entry)
+                player.replaceMediaItem(player.currentMediaItemIndex, placeholder(entry))
+                scheduleQueueResolution(queue, queueGeneration)
+            } else if (!player.playWhenReady && streamOwner()?.profileId == profile &&
+                current.withEconomyStream(false).localConfiguration?.uri == uri) {
+                useDownloadedOriginal(current)
+            }
+        }
+    }
+
     private fun applyStreamQuality(): Boolean {
         val owner = streamOwner() ?: return false
         val item = player.currentMediaItem ?: return false
         val updated = item.withEconomyStream(quality.economy(owner))
         if (updated === item) return false
+        replaceStreamSource(updated)
+        return true
+    }
+
+    private fun replaceStreamSource(updated: MediaItem) {
         val index = player.currentMediaItemIndex
         val position = sourcePositionMs()
         val resume = player.playWhenReady
@@ -1901,7 +2022,6 @@ class AutPlayPlaybackService : MediaSessionService() {
         player.replaceMediaItem(index, updated)
         player.seekTo(index, position)
         if (resume && player.playbackState == Player.STATE_IDLE) player.prepare()
-        return true
     }
 
     private fun recoveryOwner(): PlaybackRecoveryOwner? {
@@ -2188,8 +2308,16 @@ class AutPlayPlaybackService : MediaSessionService() {
         val library = AutPlayRuntime.database(applicationContext).libraryDao()
         val refs = order.map { it.localUserTrackRefId }.distinct().chunked(200)
             .flatMap { ids -> library.trackRefs(ids, ids.size) }.associateBy { it.localUserTrackRefId }
-        val ctx = queue.snapshot.sourceContextId
-        val wave = PersonalWaveSession.restore(ctx, owner)
+        val ctx = app.autplay.application.recommendation.WavePath.contextFor(
+            queue.snapshot.sourceContextId, queue.entries.getOrNull(player.currentMediaItemIndex)?.takeIf {
+                it.queueEntryId == current
+            }?.wavePath,
+        )
+        val unfamiliar = PersonalWaveSession.isUnfamiliar(ctx)
+        val waveMode = when {
+            unfamiliar || !PersonalWaveSession.isPersonalQueue(ctx) -> null
+            else -> PersonalWaveSession.restore(ctx, owner)?.mode ?: queue.snapshot.listeningContext
+        }
         val album = PersonalWaveSession.albumOf(ctx)
         if (onlinePersonalQueueId() != queueId) return null
         return OnlinePlaybackCheckpoint(
@@ -2200,9 +2328,9 @@ class AutPlayPlaybackService : MediaSessionService() {
                     ref?.rawTitle, ref?.rawArtist, album != null && entry.sourceOrigin == "LIBRARY",
                 )
             },
-            current, position, mode,
-            wave?.mode ?: if (PersonalWaveSession.isPersonalQueue(ctx)) queue.snapshot.listeningContext else null,
+            current, position, mode, waveMode,
             PersonalWaveSession.genreOf(ctx), album?.title, album?.artist,
+            unfamiliarOnly = unfamiliar,
         )
     }
 
@@ -2212,7 +2340,7 @@ class AutPlayPlaybackService : MediaSessionService() {
             sourceResolver.resolve(track, System.currentTimeMillis()) is AndroidSourceResolution.Available &&
                 request == queueRestoreRequest && onlineBinding.value == owner
         } ?: return false
-        restoreQueue(autoplay = false, requiredSnapshotId = snapshot.value)
+        restoreQueue(requiredSnapshotId = snapshot.value)
         return onlinePersonalQueueId() == snapshot.value
     }
 
@@ -2250,9 +2378,9 @@ class AutPlayPlaybackService : MediaSessionService() {
                 val profile = settings.activeServerProfileId ?: return@let null
                 ClientEventBinding(user, device, profile)
             }
-            val remote = if (binding != null && app.autplay.myWaveNetworkAvailable(applicationContext)) {
+            val result = if (binding != null && app.autplay.waveVaultAvailable(applicationContext)) {
                 persistence.prepareWaveContinuation(queue, binding)?.let { request ->
-                    PersonalWaveQueue.fetchContinuation {
+                    PersonalWaveFetch.load(continuation = true) {
                         AutPlayRuntime.serverFeatures(applicationContext, binding)
                             .continueWave(request.session, request.excludedRecordingIds)
                     }
@@ -2273,7 +2401,7 @@ class AutPlayPlaybackService : MediaSessionService() {
                 val appendCheck = app.autplay.data.local.ProfileUpgradeCheck.beginExtension()
                 val additions = persistence.extendWave(
                     queue.snapshot.queueSnapshotId, queue.entries.last().queueEntryId, queue.entries.size, binding,
-                    app.autplay.myWaveNetworkAvailable(applicationContext), remote, appendCheck,
+                    result?.useVault(app.autplay.waveVaultAvailable(applicationContext)) == true, result?.response, appendCheck,
                     playingEntryId = player.currentMediaItem?.mediaId,
                     allowRecycling = !player.shuffleModeEnabled && player.currentMediaItem.isResolvedPlaybackSource(),
                 )
@@ -2525,6 +2653,7 @@ class AutPlayPlaybackService : MediaSessionService() {
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            playbackRequested.value = playWhenReady
             if (playWhenReady) moments.cancel()
             if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM &&
                 stopAfterQueueEntryId == null) moments.end()
@@ -2583,6 +2712,9 @@ class AutPlayPlaybackService : MediaSessionService() {
         internal var qaSilentOutput = false
         @androidx.annotation.VisibleForTesting
         internal var qaPlayerObserver: Player.Listener? = null
+        @androidx.annotation.VisibleForTesting
+        @Volatile
+        internal var qaBeforeDownloadedAudio: (suspend (String) -> Unit)? = null
 
         const val ACTION_OBSERVE_ONLINE = "app.autplay.playback.OBSERVE_ONLINE"
         const val ACTION_TRANSFER_ONLINE = "app.autplay.playback.TRANSFER_ONLINE"
@@ -2608,6 +2740,7 @@ class AutPlayPlaybackService : MediaSessionService() {
         const val ACTION_SET_CURRENT_LISTEN_TASTE_EXCLUDED = "app.autplay.playback.SET_CURRENT_LISTEN_TASTE_EXCLUDED"
         const val ACTION_SET_SESSION_TASTE_EXCLUDED = "app.autplay.playback.SET_SESSION_TASTE_EXCLUDED"
         const val EXTRA_QUEUE_SNAPSHOT_ID = "queue_snapshot_id"
+        internal const val EXTRA_AUTOPLAY_ORDER = "autoplay_order"
         const val EXTRA_POSITION_MS = "position_ms"
         const val EXTRA_SHUFFLE_ENABLED = "shuffle_enabled"
         const val EXTRA_REPEAT_MODE = "repeat_mode"

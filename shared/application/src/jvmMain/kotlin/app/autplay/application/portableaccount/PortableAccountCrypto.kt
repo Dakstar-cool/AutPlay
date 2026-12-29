@@ -83,7 +83,7 @@ class UnlockedPortableAccount internal constructor(val document: PortableAccount
     internal fun privateBytes(): ByteArray { check(!closed); return pkcs8.copyOf() }
     fun sign(domain: String, payload: ByteArray): ByteArray {
         check(!closed)
-        require(domain in setOf("login", "register", "claim", "reauth", "backup", "rotate"))
+        require(domain in setOf("login", "register", "claim", "reauth", "backup", "rotate", "deferred-logout"))
         require(payload.size in 2..16384)
         val key = KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(pkcs8))
         return Signature.getInstance("SHA256withECDSA").run {

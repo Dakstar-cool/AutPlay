@@ -2,6 +2,7 @@ package app.autplay.data.settings
 
 import android.content.Context
 import androidx.datastore.preferences.preferencesDataStore
+import app.autplay.data.network.SonaNetworkRelay
 
 private val Context.nonSecretPreferences by preferencesDataStore(
     name = "autplay_non_secret_settings",
@@ -20,3 +21,4 @@ private fun Context.isExistingInstallationUpdate(): Boolean = runCatching {
 /** Returns the process-singleton DataStore-backed non-secret settings adapter. */
 fun applicationNonSecretSettingsStore(context: Context): NonSecretSettingsStore =
     DataStoreNonSecretSettingsStore(context.applicationContext.nonSecretPreferences)
+        .also { SonaNetworkRelay.install(context.applicationContext, it) }

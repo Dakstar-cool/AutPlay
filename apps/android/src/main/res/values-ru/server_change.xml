@@ -1,0 +1,23 @@
+<resources>
+    <string name="server_change">Сменить сервер</string>
+    <string name="server_change_title">Новый сервер</string>
+    <string name="server_change_address">Адрес нового сервера</string>
+    <string name="server_change_check">Проверить</string>
+    <string name="server_change_current">Сейчас подключён %1$s</string>
+    <string name="server_change_unreachable_origin">Нет связи с %1$s</string>
+    <string name="server_change_same">Вы уже подключены к этому серверу.</string>
+    <string name="server_change_unavailable">Не удалось проверить новый сервер. Проверьте адрес и подключение к сети. Текущее подключение сохранено.</string>
+    <string name="server_change_confirm">Сменить сервер?</string>
+    <string name="server_change_stream">Передача музыки · %1$s</string>
+    <string name="server_change_explanation">Текущий сеанс на прежнем сервере завершится. Профиль на телефоне и сеансы на других устройствах сохранятся. На новом сервере нужно будет войти.</string>
+    <string name="server_change_ending_session">Завершаем сеанс на прежнем сервере…</string>
+    <string name="server_change_previous_unavailable">Прежний сервер недоступен. Введите пароль ещё раз, чтобы повторить попытку, или отложите выход.</string>
+    <string name="server_change_without_logout">Сменить сейчас, выйти позже</string>
+    <string name="server_change_without_logout_title">Отложить выход?</string>
+    <string name="server_change_without_logout_warning">Когда связь восстановится, телефон попробует завершить сеанс на %1$s. Пока сервер не подтвердит выход, сеанс может оставаться активным. Пароль проверим на этом телефоне. На новом сервере потребуется вход.</string>
+    <string name="server_change_switching">Меняем сервер…</string>
+    <string name="server_change_defer_failed">Не удалось запланировать выход. Прежнее подключение сохранено. Попробуйте ещё раз.</string>
+    <string name="server_change_logout_unconfirmed">Прежний сервер не подтвердил завершение сеанса. Сервер не изменён. Проверьте соединение и повторите попытку.</string>
+    <string name="server_change_failed">Не удалось сменить сервер. Проверьте адрес заново и повторите попытку.</string>
+    <string name="server_change_continue">Сменить</string>
+</resources>

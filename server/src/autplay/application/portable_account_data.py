@@ -12,10 +12,12 @@ import rfc8785
 from sqlalchemy import Text, func, literal, select, text, tuple_
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.listening_context import GENERAL_LISTEN
 from autplay.adapters.postgresql.models import (
+    DeviceSyncCursorRow,
     ListeningEventRow,
     PlaylistEntryRow,
     PlaylistRow,
@@ -27,9 +29,9 @@ from autplay.adapters.postgresql.models import (
 )
 from autplay.adapters.postgresql.models.portable_taste import PortableTasteSignalRow
 from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
-from autplay.adapters.postgresql.resource_limits import lock_resource_admission
+from autplay.adapters.postgresql.session_authority import lock_active_session_generation
 from autplay.application.music_account_reset import music_reset_generations
-from autplay.application.portable_account import PortableAccountService
+from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.domain.auth import Principal
 from autplay.domain.profile_pairing import ProfilePairingError, iso8601
 from autplay.domain.wave_activities import validate_wave_activity
@@ -364,9 +366,13 @@ class PortableAccountDataService:
         self.exclusion_writes = exclusion_writes
 
     @staticmethod
-    def _owner(session: Session, actor: Principal, now: datetime) -> UUID | None:
-        lock_resource_admission(session)
-        PortableAccountService._actor(session, actor, now)
+    def _owner(session: Session, actor: Principal) -> UUID | None:
+        # Record transfers never grant resources or change credentials.
+        generation = lock_active_session_generation(
+            session, actor.user_id, actor.device_id, actor.session_id
+        )
+        if generation is None:
+            raise ProfilePairingError("account_authentication_failed")
         account_reset, device_reset = music_reset_generations(session, actor)
         if account_reset != device_reset or account_reset != actor.music_reset_id:
             raise ProfilePairingError("account_music_reset_required")
@@ -390,7 +396,20 @@ class PortableAccountDataService:
             raise ValueError("duplicate record")
         now = datetime.now(UTC)
         with self.sessions.begin() as session:
-            account_reset = self._owner(session, actor, now)
+            # Match push/reset order: cursor -> owner -> authority. Otherwise
+            # bind can hold the device waiting for push, while push needs our
+            # owner lock. KEY SHARE waits for push's FOR UPDATE but permits
+            # bind's non-key update. Unbound devices have no cursor yet.
+            session.scalar(
+                select(DeviceSyncCursorRow.device_id)
+                .where(
+                    DeviceSyncCursorRow.user_id == actor.user_id,
+                    DeviceSyncCursorRow.device_id == actor.device_id,
+                )
+                .with_for_update(read=True, key_share=True)
+            )
+            _acquire_sync_owner_publish_lock(session, actor.user_id)
+            account_reset = self._owner(session, actor)
             # A POST sent before a reset can authenticate after this device acknowledged it.
             # Compare the generation observed by the sender while holding the same owner lock.
             if has_exclusions and exclusion_reset != (
@@ -402,7 +421,7 @@ class PortableAccountDataService:
                     PortableAccountRecordRow.user_id == actor.user_id
                 )
             )
-            # _actor holds the account row lock. Never let a changed row fall behind a cursor,
+            # The owner lock fences other writers. Never let a change fall behind a cursor,
             # including clock rollback and two changes to the same UUID in one microsecond.
             changed_at = max(now, latest + timedelta(microseconds=1) if latest else now)
             outcomes = _journal_outcomes(
@@ -948,9 +967,24 @@ class PortableAccountDataService:
     def get(
         self, actor: Principal, source: str, after_time: datetime, after_id: UUID
     ) -> dict[str, object]:
-        now = datetime.now(UTC)
+        # A concurrent authority change during FOR SHARE invalidates the
+        # snapshot. Retry only this read, once, including all authorization.
+        for _ in range(2):
+            try:
+                return self._page(actor, source, after_time, after_id)
+            except OperationalError as error:
+                if getattr(error.orig, "sqlstate", None) != "40001":
+                    raise
+        raise ProfilePairingError("operation_conflict")
+
+    def _page(
+        self, actor: Principal, source: str, after_time: datetime, after_id: UUID
+    ) -> dict[str, object]:
         with self.sessions.begin() as session:
-            self._owner(session, actor, now)
+            # Records, legacy projections and journal outcomes must come from
+            # one snapshot, without waiting for a writer's publication lock.
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+            self._owner(session, actor)
             records: list[dict[str, Any]] = []
             cursor = None
             if source in ACCOUNT_RECORD_FEEDS:

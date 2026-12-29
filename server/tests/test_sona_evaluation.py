@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from uuid import UUID
 
 import pytest
@@ -97,6 +97,8 @@ A = UUID("00000000-0000-7000-8000-000000000001")
 B = UUID("00000000-0000-7000-8000-000000000002")
 C = UUID("00000000-0000-7000-8000-000000000003")
 D = UUID("00000000-0000-7000-8000-000000000004")
+EXCLUDED = UUID("00000000-0000-7000-8000-000000000005")
+DISLIKED = UUID("00000000-0000-7000-8000-000000000006")
 HASH_A = "a" * 64
 HASH_B = "b" * 64
 HASH_C = "c" * 64
@@ -107,9 +109,11 @@ TEMPORAL_ID = UUID("00000000-0000-7000-8000-000000000013")
 TOKENIZER = "7" * 64
 TOKENIZER_MANIFEST = "8" * 64
 MODEL = "9" * 64
-P11_PIPELINE = baseline_pipeline_definition().manifest_sha256
-CUTOFF_MS = 1_000
-CREATED_AT = datetime(2026, 9, 4, tzinfo=UTC)
+HISTORY_START = datetime(2026, 10, 1, tzinfo=UTC)
+START_MS = int(HISTORY_START.timestamp() * 1000)
+CUTOFF_MS = START_MS + 2 * SONA_LABEL_DELAY_EMBARGO_MS + 250
+CREATED_AT = HISTORY_START + timedelta(days=14, milliseconds=250)
+REVIEW_MS = CUTOFF_MS + SONA_LABEL_DELAY_EMBARGO_MS
 REVIEWER_KEY = ec.generate_private_key(ec.SECP256R1())
 REVIEWER_SPKI = public_spki(REVIEWER_KEY)
 
@@ -144,16 +148,7 @@ class _Inference:
         raise AssertionError("test evidence builder does not run inference")
 
 
-_SHADOW_SERVICE = SonaShadowService(
-    _SemanticIds(),
-    _Inference(),
-    tokenizer_sha256=TOKENIZER,
-    model_manifest_sha256=MODEL,
-)
-SONA_PIPELINE = _SHADOW_SERVICE.pipeline.manifest_sha256
-
-
-def _snapshot() -> RecommendationInputSnapshot:
+def _snapshot(*, policy_version: str, owner_plays: int | None) -> RecommendationInputSnapshot:
     tracks = tuple(
         SnapshotTrack(
             recording_id,
@@ -175,9 +170,32 @@ def _snapshot() -> RecommendationInputSnapshot:
         )
         for index, recording_id in enumerate((A, B, C, D), start=1)
     )
+    if policy_version in {"9", "10", "11"}:
+        tracks = (
+            replace(tracks[0], release_key="edition", other_artist_likes=4, other_release_likes=2),
+            *tracks[1:],
+        )
+    if policy_version == "11":
+        tracks = (
+            replace(tracks[0], audio_similarity_ppm=900_000, audio_profile=HASH_A),
+            *tracks[1:],
+        )
+    if policy_version in {"6", "7", "8", "9", "10", "11"}:
+        tracks += (
+            replace(
+                tracks[0], recording_id=EXCLUDED, audio_similarity_ppm=None, audio_profile=None
+            ),
+            replace(tracks[1], recording_id=DISLIKED, preference="DISLIKED"),
+        )
     input_sha256 = sha256(
         rfc8785.dumps(
-            recommendation_input_snapshot_document(OWNER, interaction_watermark=0, tracks=tracks)
+            recommendation_input_snapshot_document(
+                OWNER,
+                interaction_watermark=0,
+                tracks=tracks,
+                policy_version=policy_version,
+                owner_organic_play_count=owner_plays,
+            )
         )
     ).hexdigest()
     availability_sha256 = sha256(
@@ -198,6 +216,8 @@ def _snapshot() -> RecommendationInputSnapshot:
         reference,
         tracks,
         CREATED_AT + timedelta(days=30),
+        policy_version,
+        owner_plays,
     )
 
 
@@ -246,12 +266,29 @@ def _sona_request() -> SonaInferenceRequest:
 
 def _case(
     *,
+    policy_version: str = "1",
+    cpu: Literal["1", "5", "6", "7", "8", "9", "10"] | None = None,
+    owner_plays: int | None = None,
+    excluded: tuple[UUID, ...] = (),
+    served: tuple[UUID, ...] = (A, B, C, D),
+    scored: tuple[UUID, ...] = (A, B, C, D),
     sona: tuple[UUID, ...] = (A, B, C, D),
     outcome_documents: tuple[Mapping[str, JsonValue], ...] | None = None,
 ) -> PairedRankingCaseEvidence:
-    snapshot = _snapshot()
-    query = RecommendationQuery(OWNER, RecommendationSurface.RECOMMENDATIONS, seed=17)
-    pipeline = baseline_pipeline_definition()
+    snapshot = _snapshot(policy_version=policy_version, owner_plays=owner_plays)
+    query = RecommendationQuery(
+        OWNER, RecommendationSurface.RECOMMENDATIONS, seed=17, excluded_recording_ids=excluded
+    )
+    if cpu is None:
+        if policy_version == "11":
+            cpu = "9"
+        elif policy_version in {"9", "10"}:
+            cpu = "8"
+        elif policy_version == "8":
+            cpu = "7"
+        else:
+            cpu = "5" if policy_version in {"6", "7"} else "1"
+    pipeline = baseline_pipeline_definition(cpu)
     canonical_request = request_document(query, pipeline, snapshot.reference)
     trace = RecommendationRequestTrace(
         REQUEST_ID,
@@ -273,7 +310,7 @@ def _case(
             f"artist-{rank}",
             None,
         )
-        for rank, recording_id in enumerate((A, B, C, D), start=1)
+        for rank, recording_id in enumerate(served, start=1)
     )
     baseline = RecommendationResponse(trace, baseline_items)
     sona_request = _sona_request()
@@ -282,7 +319,7 @@ def _case(
         (SonaGeneratedCandidate(SonaSemanticId(1, 1, 1), -0.1),),
         tuple(
             SonaRankedCandidate(recording_id, (score, score, score, score), score)
-            for score, recording_id in zip((4.0, 3.0, 2.0, 1.0), (A, B, C, D), strict=True)
+            for score, recording_id in zip((4.0, 3.0, 2.0, 1.0), scored, strict=True)
         ),
     )
     sona_items = tuple(
@@ -315,7 +352,13 @@ def _case(
     shadow = build_sona_shadow_evidence(
         baseline,
         temporal,
-        _SHADOW_SERVICE,
+        SonaShadowService(
+            _SemanticIds(),
+            _Inference(),
+            tokenizer_sha256=TOKENIZER,
+            model_manifest_sha256=MODEL,
+            baseline_version=cpu,
+        ),
         SonaShadowResult(
             sona_request,
             output,
@@ -728,8 +771,8 @@ def _approval_documents(
         "request_count": len(cases),
         "request_set_sha256": "4" * 64,
         "recording_set_sha256": "5" * 64,
-        "approved_at_ms": 100,
-        "not_after_ms": 1_000,
+        "approved_at_ms": REVIEW_MS + 100,
+        "not_after_ms": REVIEW_MS + 1_000,
         "reviewer_key_thumbprint_sha256": thumbprint,
         "privacy_delete_action": "REVOKE_DATASET_AND_DESCENDANT_ARTIFACTS_V1",
     }
@@ -760,18 +803,18 @@ def _approval_documents(
         "source_model_manifest_sha256": "b" * 64,
         "split_policy": "OWNER_TIME_ORDERED_WITH_7D_LABEL_EMBARGO_V1",
         "label_delay_embargo_ms": SONA_LABEL_DELAY_EMBARGO_MS,
-        "train_cutoff_start_ms": 0,
-        "train_cutoff_end_ms": 100,
-        "validation_cutoff_start_ms": 100 + SONA_LABEL_DELAY_EMBARGO_MS,
-        "validation_cutoff_end_ms": 200 + SONA_LABEL_DELAY_EMBARGO_MS,
-        "test_cutoff_start_ms": 200 + 2 * SONA_LABEL_DELAY_EMBARGO_MS,
-        "test_cutoff_end_ms": 300 + 2 * SONA_LABEL_DELAY_EMBARGO_MS,
+        "train_cutoff_start_ms": START_MS,
+        "train_cutoff_end_ms": START_MS + 100,
+        "validation_cutoff_start_ms": START_MS + 100 + SONA_LABEL_DELAY_EMBARGO_MS,
+        "validation_cutoff_end_ms": START_MS + 200 + SONA_LABEL_DELAY_EMBARGO_MS,
+        "test_cutoff_start_ms": START_MS + 200 + 2 * SONA_LABEL_DELAY_EMBARGO_MS,
+        "test_cutoff_end_ms": START_MS + 300 + 2 * SONA_LABEL_DELAY_EMBARGO_MS,
         "request_hash_overlap_count": 0,
         "example_hash_overlap_count": 0,
         "leakage_audit_sha256": "c" * 64,
         "owner_lineage_manifest_sha256": "d" * 64,
-        "approved_at_ms": 200,
-        "not_after_ms": 900,
+        "approved_at_ms": REVIEW_MS + 200,
+        "not_after_ms": REVIEW_MS + 900,
         "reviewer_key_thumbprint_sha256": thumbprint,
         "privacy_delete_action": "REVOKE_DATASET_AND_DESCENDANT_ARTIFACTS_V1",
     }
@@ -843,8 +886,8 @@ def _approval_documents(
         "checkpoint_manifest_sha256": checkpoint_manifest_sha256,
         "artifact_sha256": artifact_sha256,
         "artifact_manifest_sha256": artifact_manifest_sha256,
-        "p11_pipeline_manifest_sha256": P11_PIPELINE,
-        "sona_pipeline_manifest_sha256": SONA_PIPELINE,
+        "p11_pipeline_manifest_sha256": cases[0].p11_pipeline_manifest_sha256,
+        "sona_pipeline_manifest_sha256": cases[0].sona_pipeline_manifest_sha256,
         "contract_policy_sha256": compute_sona_contract_policy_sha256(),
         "evaluation_case_bundle_sha256": case_bundle_override
         or compute_sona_evaluation_case_bundle_sha256(cases),
@@ -859,8 +902,8 @@ def _approval_documents(
         "performance_evidence_sha256": compute_sona_performance_evidence_sha256(
             selected_performance
         ),
-        "approved_at_ms": 300,
-        "not_after_ms": 800,
+        "approved_at_ms": REVIEW_MS + 300,
+        "not_after_ms": REVIEW_MS + 800,
         "reviewer_key_thumbprint_sha256": thumbprint,
         "privacy_delete_action": "REVOKE_DATASET_AND_DESCENDANT_ARTIFACTS_V1",
     }
@@ -883,6 +926,7 @@ def _evaluate(
     scenarios: tuple[DirectionalScenarioEvidence, ...] | None = None,
     safety: SonaSafetyEvidence | None = None,
     performance: SonaPerformanceEvidence | None = None,
+    history_start: datetime | None = None,
 ) -> PairedEvaluationReport:
     selected_scenarios = scenarios or _scenarios()
     selected_safety = safety or _safety()
@@ -903,11 +947,12 @@ def _evaluate(
     )
     return evaluate_paired_rankings(
         cases,
+        history_start_utc=history_start,
         catalog_recording_count=catalog_recording_count,
         source_approval_document=source_document,
         dataset_approval_document=dataset_document,
         evaluation_approval_document=evaluation_document,
-        at_ms=350,
+        at_ms=REVIEW_MS + 350,
         directional_scenarios=selected_scenarios,
         execution_evidence_document_rfc8785=sona_paired_execution_evidence_document(cases),
         outcome_evidence_document_rfc8785=_outcome_evidence(cases),
@@ -943,8 +988,8 @@ def _artifact_approval(
         "contract_policy_sha256": report.contract_policy_sha256,
         "quality_gate_decision": "PASS",
         "quality_eligible": True,
-        "approved_at_ms": 400,
-        "not_after_ms": 700,
+        "approved_at_ms": REVIEW_MS + 400,
+        "not_after_ms": REVIEW_MS + 700,
         "reviewer_key_thumbprint_sha256": public_key_thumbprint(public_spki(key)).hex(),
         "privacy_delete_action": "REVOKE_DATASET_AND_DESCENDANT_ARTIFACTS_V1",
     }
@@ -960,6 +1005,304 @@ def test_paired_report_passes_exact_quality_safety_and_latency_gates() -> None:
     assert report.sona.signal_metrics["skip"].exposure_at_10 == 0.25
     assert report.sona_latency_p95_ms == 120.0
     assert report.latency_ratio_p95 == 1.2
+
+
+@pytest.mark.parametrize(
+    ("cpu", "policy_version", "plays"),
+    [
+        ("5", "6", None),
+        ("5", "7", None),
+        ("5", "7", 250),
+        ("6", "7", 250),
+        ("7", "8", 0),
+        ("8", "9", 0),
+        ("8", "10", 0),
+        ("9", "11", 0),
+        ("10", "11", 0),
+    ],
+)
+def test_r15_pair_keeps_snapshot_version_and_only_scores_eligible_tracks(
+    cpu: Literal["5", "6", "7", "8", "9", "10"], policy_version: str, plays: int | None
+) -> None:
+    evidence = _case(
+        policy_version=policy_version, cpu=cpu, owner_plays=plays, excluded=(EXCLUDED,)
+    )
+    bundle = json.loads(sona_paired_execution_evidence_document((evidence,)))
+    snapshot = bundle["cases"][0]["baseline_snapshot"]["document"]
+    assert snapshot["schema_version"] == int(policy_version)
+    assert len(snapshot["tracks"]) == 6
+    if plays is None:
+        assert "owner_organic_play_count" not in snapshot
+    else:
+        assert snapshot["owner_organic_play_count"] == plays
+    track, neutral = snapshot["tracks"][:2]
+    if policy_version in {"9", "10", "11"}:
+        assert (track["other_artist_likes"], track["other_release_likes"]) == (4, 2)
+        assert neutral["other_artist_likes"] == neutral["other_release_likes"] == 0
+    else:
+        assert "other_artist_likes" not in track and "other_release_likes" not in track
+    if policy_version == "11":
+        assert (track["audio_similarity_ppm"], track["audio_profile"]) == (900_000, HASH_A)
+        assert neutral["audio_similarity_ppm"] is neutral["audio_profile"] is None
+    else:
+        assert "audio_similarity_ppm" not in track and "audio_profile" not in track
+    assert (
+        evidence.shadow_evidence.shadow_pipeline_version
+        == {"5": "2", "6": "3", "7": "4", "8": "5", "9": "6", "10": "7"}[cpu]
+    )
+    report = _evaluate(
+        (evidence,),
+        catalog_recording_count=6,
+        approved_catalog_count=6,
+        history_start=HISTORY_START,
+    )
+    assert report.p11_pipeline_manifest_sha256 == baseline_pipeline_definition(cpu).manifest_sha256
+    assert report.baseline.coverage_at_10 == report.sona.coverage_at_10 == round(4 / 6, 8)
+
+
+@pytest.mark.parametrize(("versions", "plays"), [(("6", "7"), None), (("9", "10"), 0)])
+def test_r15_rejects_mixed_snapshot_versions_for_a_single_cpu_even_with_a_pin(
+    versions: tuple[str, str], plays: int | None
+) -> None:
+    cases = tuple(
+        _case(policy_version=v, owner_plays=plays, excluded=(EXCLUDED,)) for v in versions
+    )
+    older, newer = cases
+    assert older.baseline_response.request.pipeline == newer.baseline_response.request.pipeline
+    assert older.shadow_evidence.shadow_pipeline_manifest_sha256 == (
+        newer.shadow_evidence.shadow_pipeline_manifest_sha256
+    )
+    with pytest.raises(ValueError, match="cannot mix snapshot versions"):
+        _evaluate(
+            cases,
+            catalog_recording_count=6,
+            approved_catalog_count=6,
+            history_start=HISTORY_START,
+        )
+
+
+@pytest.mark.parametrize(("policy", "previous", "cpu"), [("7", "5", "6"), ("11", "9", "10")])
+def test_r15_rejects_mixed_cpu_versions_on_the_same_snapshot(
+    policy: str, previous: Literal["5", "9"], cpu: Literal["6", "10"]
+) -> None:
+    older = _case(policy_version=policy, cpu=previous, owner_plays=250, excluded=(EXCLUDED,))
+    newer = _case(policy_version=policy, cpu=cpu, owner_plays=250, excluded=(EXCLUDED,))
+    assert older.baseline_snapshot == newer.baseline_snapshot
+    assert older.shadow_evidence.shadow_pipeline_manifest_sha256 != (
+        newer.shadow_evidence.shadow_pipeline_manifest_sha256
+    )
+    with pytest.raises(ValueError, match="cannot mix"):
+        _evaluate(
+            (older, newer),
+            catalog_recording_count=6,
+            approved_catalog_count=6,
+            history_start=HISTORY_START,
+        )
+
+
+@pytest.mark.parametrize(
+    ("previous", "policy", "cpu", "new_policy"),
+    [("6", "7", "7", "8"), ("7", "8", "8", "9"), ("8", "10", "9", "11")],
+)
+def test_r15_rejects_mixed_cpu_and_snapshot_versions_even_with_a_pin(
+    previous: Literal["6", "7", "8"], policy: str, cpu: Literal["7", "8", "9"], new_policy: str
+) -> None:
+    older = _case(policy_version=policy, cpu=previous, owner_plays=250, excluded=(EXCLUDED,))
+    newer = _case(policy_version=new_policy, cpu=cpu, owner_plays=250, excluded=(EXCLUDED,))
+    with pytest.raises(ValueError, match="cannot mix"):
+        _evaluate(
+            (older, newer),
+            catalog_recording_count=6,
+            approved_catalog_count=6,
+            history_start=HISTORY_START,
+        )
+
+
+@pytest.mark.parametrize(
+    ("cpu", "policy"), [("6", "7"), ("7", "8"), ("8", "9"), ("8", "10"), ("9", "11"), ("10", "11")]
+)
+def test_execution_evidence_binds_the_original_owner_count(
+    cpu: Literal["6", "7", "8", "9", "10"], policy: str
+) -> None:
+    case = _case(policy_version=policy, cpu=cpu, owner_plays=250, excluded=(EXCLUDED,))
+    for plays, reason in ((None, "frozen owner play count"), (249, "persisted input binding")):
+        snapshot = replace(case.baseline_snapshot, owner_organic_play_count=plays)
+        changed = replace(case, baseline_snapshot=snapshot)
+        with pytest.raises(ValueError, match=reason):
+            _verified_cases((changed,))
+        with pytest.raises(ValueError, match=reason):
+            sona_paired_execution_evidence_document((changed,))
+
+
+@pytest.mark.parametrize(("cpu", "policy"), [("8", "9"), ("8", "10"), ("9", "11"), ("10", "11")])
+@pytest.mark.parametrize(("artist", "release"), [(4, 1), (3, 2)])
+def test_execution_evidence_rejects_changed_related_likes(
+    cpu: Literal["8", "9", "10"], policy: str, artist: int, release: int
+) -> None:
+    case = _case(policy_version=policy, cpu=cpu, owner_plays=0, excluded=(EXCLUDED,))
+    first, *rest = case.baseline_snapshot.tracks
+    changed_first = replace(first, other_artist_likes=artist, other_release_likes=release)
+    snapshot = replace(case.baseline_snapshot, tracks=(changed_first, *rest))
+    changed = replace(case, baseline_snapshot=snapshot)
+    with pytest.raises(ValueError, match="persisted input binding"):
+        _verified_cases((changed,))
+    with pytest.raises(ValueError, match="persisted input binding"):
+        sona_paired_execution_evidence_document((changed,))
+
+
+@pytest.mark.parametrize("cpu", ["9", "10"])
+@pytest.mark.parametrize(
+    ("similarity", "profile"), [(899_999, HASH_A), (900_000, HASH_B), (None, None)]
+)
+def test_evidence_binds_the_original_similarity_and_profile(
+    cpu: Literal["9", "10"], similarity: int | None, profile: str | None
+) -> None:
+    case = _case(policy_version="11", cpu=cpu, owner_plays=0, excluded=(EXCLUDED,))
+    first, *rest = case.baseline_snapshot.tracks
+    changed_first = replace(first, audio_similarity_ppm=similarity, audio_profile=profile)
+    snapshot = replace(case.baseline_snapshot, tracks=(changed_first, *rest))
+    changed = replace(case, baseline_snapshot=snapshot)
+    with pytest.raises(ValueError, match="persisted input binding"):
+        _verified_cases((changed,))
+    with pytest.raises(ValueError, match="persisted input binding"):
+        sona_paired_execution_evidence_document((changed,))
+
+
+@pytest.mark.parametrize(
+    ("cpu", "policy_version", "plays"),
+    [
+        ("5", "6", None),
+        ("5", "7", None),
+        ("6", "7", 250),
+        ("7", "8", 250),
+        ("8", "9", 250),
+        ("8", "10", 250),
+        ("9", "11", 250),
+        ("10", "11", 250),
+    ],
+)
+@pytest.mark.parametrize(
+    ("pin", "reason"),
+    [
+        (None, "pinned UTC"),
+        (HISTORY_START.replace(tzinfo=None), "pinned UTC"),
+        (HISTORY_START.replace(microsecond=1), "pinned UTC"),
+        (HISTORY_START + timedelta(seconds=1), "dataset starts before"),
+        (HISTORY_START + timedelta(days=15), "outside the approved history"),
+    ],
+)
+def test_r15_pair_requires_a_pin_covering_the_entire_approved_dataset(
+    pin: datetime | None,
+    reason: str,
+    cpu: Literal["5", "6", "7", "8", "9", "10"],
+    policy_version: str,
+    plays: int | None,
+) -> None:
+    case = _case(policy_version=policy_version, cpu=cpu, owner_plays=plays, excluded=(EXCLUDED,))
+    with pytest.raises(ValueError, match=reason):
+        _evaluate(
+            (case,),
+            catalog_recording_count=6,
+            approved_catalog_count=6,
+            history_start=pin,
+        )
+
+
+@pytest.mark.parametrize("offset_ms", [-51, 51, 350])
+def test_verified_request_must_be_in_the_signed_holdout_and_past_the_full_label_window(
+    monkeypatch: pytest.MonkeyPatch, offset_ms: int
+) -> None:
+    # Keep every approval and hash valid. Move only the verified request or the review clock.
+    if offset_ms == 350:
+        monkeypatch.setitem(globals(), "REVIEW_MS", REVIEW_MS - 350)
+    else:
+        monkeypatch.setitem(globals(), "CUTOFF_MS", CUTOFF_MS + offset_ms)
+        monkeypatch.setitem(globals(), "CREATED_AT", CREATED_AT + timedelta(milliseconds=offset_ms))
+    with pytest.raises(ValueError, match="closed window in the approved test split"):
+        _evaluate(
+            (_case(policy_version="6", excluded=(EXCLUDED,)),),
+            catalog_recording_count=6,
+            approved_catalog_count=6,
+            history_start=HISTORY_START,
+        )
+
+
+@pytest.mark.parametrize(
+    "offset", [timedelta(microseconds=-1), timedelta(milliseconds=1), timedelta(days=1)]
+)
+def test_cpu5_pair_rejects_a_signed_cutoff_detached_from_the_served_request(
+    monkeypatch: pytest.MonkeyPatch, offset: timedelta
+) -> None:
+    # Rebuild and sign both CPU and shadow evidence. A late CPU request can otherwise
+    # make the first outcome precede the recommendation while the Sona window looks closed.
+    monkeypatch.setitem(globals(), "CREATED_AT", CREATED_AT + offset)
+    with pytest.raises(ValueError, match="served request time"):
+        _evaluate(
+            (_case(policy_version="6", excluded=(EXCLUDED,)),),
+            catalog_recording_count=6,
+            approved_catalog_count=6,
+            history_start=HISTORY_START,
+        )
+
+
+def test_cpu5_pair_requires_exact_shadow_time_even_within_the_same_millisecond() -> None:
+    evidence = _case(policy_version="6", excluded=(EXCLUDED,))
+    baseline = evidence.baseline_response
+    shifted = replace(baseline.request, created_at=CREATED_AT + timedelta(microseconds=1))
+    with pytest.raises(ValueError, match="served request time"):
+        _evaluate(
+            (replace(evidence, baseline_response=replace(baseline, request=shifted)),),
+            catalog_recording_count=6,
+            approved_catalog_count=6,
+            history_start=HISTORY_START,
+        )
+
+
+@pytest.mark.parametrize("offset_ms", [-50, 50])
+def test_cpu5_pair_accepts_both_holdout_edges_after_the_last_label_millisecond(
+    monkeypatch: pytest.MonkeyPatch, offset_ms: int
+) -> None:
+    monkeypatch.setitem(globals(), "CUTOFF_MS", CUTOFF_MS + offset_ms)
+    monkeypatch.setitem(
+        globals(), "CREATED_AT", CREATED_AT + timedelta(milliseconds=offset_ms, microseconds=999)
+    )
+    # _evaluate checks the signed bundle at REVIEW_MS + 350.
+    monkeypatch.setitem(globals(), "REVIEW_MS", CUTOFF_MS + SONA_LABEL_DELAY_EMBARGO_MS - 349)
+    outcomes = _outcomes()
+    outcomes[-1]["observed_at_ms"] = CUTOFF_MS + SONA_LABEL_DELAY_EMBARGO_MS
+    report = _evaluate(
+        (_case(policy_version="6", excluded=(EXCLUDED,), outcome_documents=outcomes),),
+        catalog_recording_count=6,
+        approved_catalog_count=6,
+        history_start=HISTORY_START,
+    )
+    assert report.verdict.eligible
+
+
+def test_paired_execution_rejects_relabelled_snapshot_version() -> None:
+    evidence = _case()
+    changed = replace(
+        evidence, baseline_snapshot=replace(evidence.baseline_snapshot, policy_version="6")
+    )
+    with pytest.raises(ValueError, match="persisted input binding"):
+        sona_paired_execution_evidence_document((changed,))
+
+
+def test_paired_candidates_cannot_include_exclusions_or_omit_eligible_tracks() -> None:
+    with pytest.raises(ValueError, match="source evidence binding"):
+        _verified_cases((_case(excluded=(A,)),))
+    with pytest.raises(ValueError, match="source evidence binding"):
+        _verified_cases((_case(policy_version="6"),))
+
+
+def test_cpu5_pair_rejects_excluded_baseline_and_disliked_model_scores() -> None:
+    forbidden_baseline = _case(policy_version="6", excluded=(EXCLUDED,), served=(A, B, C, EXCLUDED))
+    forbidden_score = _case(
+        policy_version="6", excluded=(EXCLUDED,), scored=(A, B, C, DISLIKED), sona=(A, B, C)
+    )
+    for evidence in (forbidden_baseline, forbidden_score):
+        with pytest.raises(ValueError, match="source evidence binding"):
+            _verified_cases((evidence,))
 
 
 @pytest.mark.parametrize("count", (5, 4.0))
@@ -1000,7 +1343,7 @@ def test_evaluator_parses_canonical_raw_safety_and_performance_artifacts() -> No
             source_approval_document=source,
             dataset_approval_document=dataset,
             evaluation_approval_document=approval,
-            at_ms=350,
+            at_ms=REVIEW_MS + 350,
             directional_scenarios=scenarios,
             execution_evidence_document_rfc8785=rfc8785.dumps(altered_execution),
             outcome_evidence_document_rfc8785=_outcome_evidence(cases),
@@ -1022,7 +1365,7 @@ def test_evaluator_parses_canonical_raw_safety_and_performance_artifacts() -> No
             source_approval_document=source,
             dataset_approval_document=dataset,
             evaluation_approval_document=approval,
-            at_ms=350,
+            at_ms=REVIEW_MS + 350,
             directional_scenarios=scenarios,
             execution_evidence_document_rfc8785=sona_paired_execution_evidence_document(cases),
             outcome_evidence_document_rfc8785=_outcome_evidence(cases),
@@ -1039,7 +1382,7 @@ def test_evaluator_parses_canonical_raw_safety_and_performance_artifacts() -> No
             source_approval_document=source,
             dataset_approval_document=dataset,
             evaluation_approval_document=approval,
-            at_ms=350,
+            at_ms=REVIEW_MS + 350,
             directional_scenarios=scenarios,
             execution_evidence_document_rfc8785=sona_paired_execution_evidence_document(cases),
             outcome_evidence_document_rfc8785=_outcome_evidence(cases),
@@ -1069,7 +1412,7 @@ def test_evaluator_parses_canonical_raw_safety_and_performance_artifacts() -> No
             source_approval_document=source,
             dataset_approval_document=dataset,
             evaluation_approval_document=approval,
-            at_ms=350,
+            at_ms=REVIEW_MS + 350,
             directional_scenarios=scenarios,
             execution_evidence_document_rfc8785=sona_paired_execution_evidence_document(cases),
             outcome_evidence_document_rfc8785=_outcome_evidence(cases),
@@ -1090,7 +1433,7 @@ def test_evaluator_parses_canonical_raw_safety_and_performance_artifacts() -> No
             source_approval_document=source,
             dataset_approval_document=dataset,
             evaluation_approval_document=approval,
-            at_ms=350,
+            at_ms=REVIEW_MS + 350,
             directional_scenarios=scenarios,
             execution_evidence_document_rfc8785=sona_paired_execution_evidence_document(cases),
             outcome_evidence_document_rfc8785=rfc8785.dumps(altered_outcomes),
@@ -1164,7 +1507,7 @@ def test_passing_report_and_final_signed_approval_derive_artifact_quality_eligib
         source_approval_document=source,
         dataset_approval_document=dataset,
         evaluation_approval_document=evaluation,
-        at_ms=350,
+        at_ms=REVIEW_MS + 350,
         directional_scenarios=scenarios,
         execution_evidence_document_rfc8785=sona_paired_execution_evidence_document(cases),
         outcome_evidence_document_rfc8785=_outcome_evidence(cases),
@@ -1184,7 +1527,7 @@ def test_passing_report_and_final_signed_approval_derive_artifact_quality_eligib
         artifact_approval_document=artifact_approval,
         checkpoint_directory=tmp_path / "checkpoint",
         artifact_path=tmp_path / "sona-quality.onnx",
-        at_ms=450,
+        at_ms=REVIEW_MS + 450,
     )
 
     assert verified.quality_eligible is True
@@ -1200,7 +1543,7 @@ def test_passing_report_and_final_signed_approval_derive_artifact_quality_eligib
             artifact_approval_document=artifact_approval,
             checkpoint_directory=tmp_path / "checkpoint",
             artifact_path=tmp_path / "sona-quality.onnx",
-            at_ms=450,
+            at_ms=REVIEW_MS + 450,
         )
 
 
@@ -1228,7 +1571,7 @@ def test_final_candidate_rejects_rehashed_checkpoint_outside_dataset_ancestry(
         source_approval_document=source,
         dataset_approval_document=dataset,
         evaluation_approval_document=evaluation,
-        at_ms=350,
+        at_ms=REVIEW_MS + 350,
         directional_scenarios=scenarios,
         execution_evidence_document_rfc8785=sona_paired_execution_evidence_document(cases),
         outcome_evidence_document_rfc8785=_outcome_evidence(cases),
@@ -1246,7 +1589,7 @@ def test_final_candidate_rejects_rehashed_checkpoint_outside_dataset_ancestry(
             artifact_approval_document=_artifact_approval(report, REVIEWER_KEY),
             checkpoint_directory=tmp_path / "checkpoint",
             artifact_path=tmp_path / "sona-quality.onnx",
-            at_ms=450,
+            at_ms=REVIEW_MS + 450,
         )
 
 
@@ -1361,7 +1704,7 @@ def test_directional_expected_hashes_match_canonical_fixture_and_duplicates_fail
             source_approval_document=source,
             dataset_approval_document=dataset,
             evaluation_approval_document=approval,
-            at_ms=350,
+            at_ms=REVIEW_MS + 350,
             directional_scenarios=scenarios,
             execution_evidence_document_rfc8785=sona_paired_execution_evidence_document(cases),
             outcome_evidence_document_rfc8785=_outcome_evidence(cases),
@@ -1401,7 +1744,7 @@ def test_safety_and_latency_evidence_must_exactly_cover_each_paired_case() -> No
             source_approval_document=source,
             dataset_approval_document=dataset,
             evaluation_approval_document=approval,
-            at_ms=350,
+            at_ms=REVIEW_MS + 350,
             directional_scenarios=scenarios,
             execution_evidence_document_rfc8785=sona_paired_execution_evidence_document(cases),
             outcome_evidence_document_rfc8785=_outcome_evidence(cases),
@@ -1443,7 +1786,7 @@ def test_safety_and_latency_evidence_must_exactly_cover_each_paired_case() -> No
             source_approval_document=source,
             dataset_approval_document=dataset,
             evaluation_approval_document=approval,
-            at_ms=350,
+            at_ms=REVIEW_MS + 350,
             directional_scenarios=scenarios,
             execution_evidence_document_rfc8785=sona_paired_execution_evidence_document(cases),
             outcome_evidence_document_rfc8785=_outcome_evidence(cases),
@@ -1482,7 +1825,7 @@ def test_signed_evidence_hash_mismatch_is_rejected_before_metrics() -> None:
             source_approval_document=source_document,
             dataset_approval_document=dataset_document,
             evaluation_approval_document=evaluation_document,
-            at_ms=350,
+            at_ms=REVIEW_MS + 350,
             directional_scenarios=scenarios,
             execution_evidence_document_rfc8785=sona_paired_execution_evidence_document(cases),
             outcome_evidence_document_rfc8785=_outcome_evidence(cases),
@@ -1514,7 +1857,7 @@ def test_evaluation_cases_must_exactly_match_approved_test_request_membership() 
             source_approval_document=source,
             dataset_approval_document=dataset,
             evaluation_approval_document=approval,
-            at_ms=350,
+            at_ms=REVIEW_MS + 350,
             directional_scenarios=scenarios,
             execution_evidence_document_rfc8785=sona_paired_execution_evidence_document(cases),
             outcome_evidence_document_rfc8785=_outcome_evidence(cases),
@@ -1552,7 +1895,7 @@ def test_evaluation_reverifies_signed_approval_expiry_at_use() -> None:
             source_approval_document=source_document,
             dataset_approval_document=dataset_document,
             evaluation_approval_document=evaluation_document,
-            at_ms=850,
+            at_ms=REVIEW_MS + 850,
             directional_scenarios=scenarios,
             execution_evidence_document_rfc8785=sona_paired_execution_evidence_document(cases),
             outcome_evidence_document_rfc8785=_outcome_evidence(cases),

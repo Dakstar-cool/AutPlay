@@ -1,5 +1,7 @@
 """Explicit follows live on the account. Neither plays nor artist hearts write them."""
 
+from bisect import bisect_right
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import select
@@ -9,6 +11,7 @@ from autplay.adapters.postgresql.models import ArtistSubscriptionRow, DeviceRow,
 from autplay.adapters.postgresql.resource_limits import lock_resource_admission
 from autplay.application.acquisition_progress import cancel_consumers
 from autplay.application.music_library import MusicError
+from autplay.application.personal_release_audience import personal_release_audience
 from autplay.application.subscription_release import follow_consumer
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.domain.auth import Principal
@@ -51,6 +54,22 @@ class ArtistSubscriptions:
                 "artists": [str(item) for item in ids[:100]],
                 "next": str(ids[99]) if len(ids) > 100 else None,
             }
+
+    def release_audience(self, actor: Principal, after: UUID | None) -> dict[str, object]:
+        """Page the same ordered artist set as the watcher without exposing listening history."""
+        with self.sessions() as session:
+            self._authorize(session, actor)
+            members = personal_release_audience(session, actor.user_id, datetime.now(UTC))
+        start = (
+            0 if after is None else bisect_right(members, after, key=lambda row: row.artist_mbid)
+        )
+        page = members[start : start + 100]
+        return {
+            "artists": [
+                {"artist_mbid": str(row.artist_mbid), "subscribed": row.explicit} for row in page
+            ],
+            "next": str(page[-1].artist_mbid) if start + len(page) < len(members) else None,
+        }
 
     def state(
         self,

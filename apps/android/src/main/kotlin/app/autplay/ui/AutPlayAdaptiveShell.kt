@@ -348,30 +348,36 @@ private fun AutPlayTopBar(
     titleOverride: String?,
     containerColor: Color,
 ) {
+    val settingsPage = destination.isSettingsDestination || destination == UiDestination.Profile ||
+        destination == UiDestination.Statistics || destination == UiDestination.Downloads
     CenterAlignedTopAppBar(
         title = {
             if (destination != UiDestination.Home && titleOverride != "") {
                 Text(
                     titleOverride ?: stringResource(topBarTitle(destination)),
                     style = MaterialTheme.typography.titleLarge,
-                    maxLines = if (destination.isSettingsDestination) 2 else 1,
+                    maxLines = if (settingsPage) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         },
         navigationIcon = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                AutPlayIconButton(
-                    AutPlayIcon.Profile, R.string.action_open_profile_settings, onSettingsClick,
-                    modifier = Modifier.testTag("open-profile-settings"),
-                )
+                if (!settingsPage || !canNavigateBack && !destination.isSettingsDestination) {
+                    AutPlayIconButton(
+                        AutPlayIcon.Profile, R.string.action_open_profile_settings, onSettingsClick,
+                        modifier = Modifier.testTag("open-profile-settings"),
+                    )
+                }
                 if (canNavigateBack && destination != UiDestination.Home) {
                     AutPlayIconButton(AutPlayIcon.Back, R.string.action_back, onNavigateBack)
                 }
             }
         },
         actions = {
-            if (activeArtistDownloadCount > 0 && destination != UiDestination.Downloads) {
+            if (destination == UiDestination.Library) {
+                app.autplay.ui.downloads.LibraryDownloadsButton(activeArtistDownloadCount, onDownloadsClick)
+            } else if (activeArtistDownloadCount > 0 && destination != UiDestination.Downloads) {
                 androidx.compose.material3.BadgedBox(badge = {
                     androidx.compose.material3.Badge { Text(activeArtistDownloadCount.coerceAtMost(99).toString()) }
                 }) {

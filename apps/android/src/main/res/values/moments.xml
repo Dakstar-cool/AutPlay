@@ -12,9 +12,7 @@
     <string name="moments_interval">Intervals</string>
     <string name="moments_seconds">Rest in seconds (1–3600)</string>
     <string name="moments_rest">Rest · %1$d s</string>
-    <string name="moments_wait">Next moment ready. Press Play.</string>
     <string name="moments_cancel_rest">Cancel countdown</string>
-    <string name="moments_set_hint">Press Play to start each new moment.</string>
     <string name="moments_empty">Save a selection from the player to add it here.</string>
     <string name="moments_unavailable">Recording unavailable or changed. Select the passage again.</string>
     <string name="moments_error">Could not complete the action. Reopen the playlist and try again.</string>
@@ -37,4 +35,10 @@
     <string name="moments_cut">Selected passage</string>
     <string name="moments_fine">%1$s · %2$s seconds</string>
     <string name="moments_finish">Close</string>
+    <string name="moments_edit_title">Edit moment</string>
+    <string name="moments_clip_duration">Clip · %1$s</string>
+    <string name="moments_start_label">Start</string>
+    <string name="moments_end_label">End</string>
+    <string name="moments_custom_title">Moment title (optional)</string>
+    <string name="moments_name_hint">Moment title</string>
 </resources>

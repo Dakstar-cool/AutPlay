@@ -1,0 +1,35 @@
+<resources>
+    <plurals name="device_active_sessions">
+        <item quantity="one">%1$d active session</item>
+        <item quantity="other">%1$d active sessions</item>
+    </plurals>
+    <string name="device_no_sessions">No active sessions</string>
+    <string name="device_sessions_unavailable">Could not check sessions</string>
+    <string name="device_no_sessions_hint">A device stays linked after you sign out or a session expires.</string>
+    <string name="device_same_name_hint">Reinstalling AutPlay can make the same device appear twice.</string>
+    <string name="device_registered">Linked · %1$s</string>
+    <string name="device_show_all">Show all devices (%1$d)</string>
+    <string name="device_show_fewer">Collapse list</string>
+    <string name="device_access_manage">Manage access</string>
+    <string name="device_access_here">This phone</string>
+    <string name="device_access_everywhere">All devices</string>
+    <string name="account_sign_out_server">Your current server session will end. This phone will stay on the device list. Your library and history will be kept.</string>
+    <string name="device_access_revoke">End all sessions for this copy of AutPlay and remove it from the device list.</string>
+    <string name="device_access_logout_all">Sign-in will be required for server access on every device, including this phone.</string>
+    <string name="device_access_confirm_logout">Sign out</string>
+    <string name="device_access_confirm_revoke">Revoke</string>
+    <string name="device_access_confirm_unlink">Unlink</string>
+    <string name="device_access_confirm_logout_all">End all</string>
+    <string name="device_access_unconfirmed">Could not confirm the result. Check your ID, password and connection status.</string>
+    <string name="device_access_working">Working…</string>
+    <string name="account_sign_out_offline_help">Can’t reach the server?</string>
+    <string name="account_sign_out_unavailable">The server is unreachable. Enter your password again to retry, or sign out of the server later.</string>
+    <string name="account_sign_out_defer">Sign out now, end session later</string>
+    <string name="account_sign_out_deferred_title">Sign out on this phone?</string>
+    <string name="account_sign_out_deferred_warning">This phone will check your password. When %1$s is reachable again, AutPlay will try to end your session. It may stay active until the server confirms. Your library and history will be kept.</string>
+    <string name="account_sign_out_defer_failed">Couldn’t schedule sign-out. You’re still signed in. Please try again.</string>
+    <string name="account_sign_out_local_title">Sign out on this phone only?</string>
+    <string name="account_sign_out_local_warning">You’ll return to sign-in. Your server session may stay active. Your library and history will be kept.</string>
+    <string name="account_sign_out_local_confirm">Sign out on phone</string>
+    <string name="account_sign_out_unconfirmed">Could not confirm that the session ended. You’re still signed in on this phone.</string>
+</resources>

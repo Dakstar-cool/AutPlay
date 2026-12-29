@@ -271,8 +271,7 @@ internal fun LegacySecondaryRouteRenderer(
             "SettingsAccount" -> ProfileFrontendScreen(state.profilePairing, actions.profilePairing, showHero = false)
             "Settings" -> SettingsFrontendScreen(
                 page = state.destination,
-                profileName = state.profilePairing.accountLabel ?: state.profilePairing.portableAccount?.status?.publicId
-                    ?: state.settings.pendingPublicId,
+                profileName = state.profileDisplayName(),
                 accountSummary = stringResource(settingsAccountSummary(state.profilePairing,
                     linked = state.isProfileBound && !state.settings.accountSignedOut)),
                 onChooseAudio = actions.importActions.chooseAudio,

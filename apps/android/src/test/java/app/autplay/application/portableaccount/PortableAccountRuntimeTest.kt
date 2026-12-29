@@ -7,29 +7,143 @@ import app.autplay.application.profilepairing.*
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.security.CredentialJournalSlots
 import app.autplay.data.security.CredentialStore
+import app.autplay.data.security.isReservedCredentialProfile
 import app.autplay.data.security.M5DeviceKeyStore
+import app.autplay.data.security.M5SessionRotationClient
+import app.autplay.data.security.SessionCredentialEnvelopeCodec
+import app.autplay.data.security.SettingsM5RotationContextResolver
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.NonSecretSettingsStore
 import app.autplay.domain.LocalId
 import app.autplay.domain.ServerProfileId
 import java.io.IOException
 import java.security.KeyPairGenerator
+import java.security.KeyFactory
+import java.security.MessageDigest
+import java.security.Signature
+import java.security.spec.X509EncodedKeySpec
 import java.security.spec.ECGenParameterSpec
+import java.time.Duration
 import java.time.Instant
+import java.util.Base64
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.*
 import org.junit.Test
 
 class PortableAccountRuntimeTest {
+    @Test fun replacingTheAccountScreenOnBindingDoesNotCancelSessionCompletion() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture7!".toCharArray()
+            try {
+                assertTrue(h.runtime.create("fixture_user", password))
+                val account = requireNotNull(h.store.read())
+                h.acceptEnrollment(server, account)
+                h.trust()
+                val form = launch(start = CoroutineStart.LAZY) {
+                    h.runtime.connect(account.publicId, password, register = true)
+                }
+                h.settings.afterBindingPublished = {
+                    form.cancel()
+                    yield()
+                }
+                form.start()
+                form.join()
+                assertTrue(form.isCancelled)
+                val saved = requireNotNull(h.settings.settings.value.m5Binding)
+                assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+                val state = withTimeout(10_000) { h.pairing.state.first { it.pairing is PairingState.Connected } }
+                assertEquals(saved.bindingCommitId, (state.pairing as PairingState.Connected).snapshot.bindingCommitId)
+                h.restart()
+                h.pairing.recoverAndRefresh()
+                assertTrue(h.pairing.state.value.pairing is PairingState.Connected)
+                assertEquals(saved, h.settings.settings.value.m5Binding)
+                assertEquals(1, h.completions)
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun committedEnrollmentRestoresTheSameSessionWhenJournalCleanupWasInterrupted() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture7!".toCharArray()
+            try {
+                assertTrue(h.runtime.create("fixture_user", password))
+                val account = requireNotNull(h.store.read())
+                h.acceptEnrollment(server, account)
+                h.trust()
+                h.credentials.failNextEnrollmentClear = true
+                assertFalse(h.runtime.connect(account.publicId, password, register = true))
+                val saved = h.settings.settings.value
+                val binding = requireNotNull(saved.m5Binding)
+                assertTrue(h.credentials.hasPortableAccountPendingEnrollment())
+                h.restart()
+                assertTrue(h.runtime.resume())
+                val connected = h.pairing.state.value.pairing as PairingState.Connected
+                assertEquals(binding.bindingCommitId, connected.snapshot.bindingCommitId)
+                assertEquals(saved.activeUserId, connected.snapshot.expectedUserId)
+                assertEquals(saved.deviceId, connected.snapshot.expectedDeviceId)
+                assertEquals(binding, h.settings.settings.value.m5Binding)
+                assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+                assertFalse(h.runtime.state.value.pendingEnrollment)
+                assertTrue(h.runtime.state.value.serverCopyReady)
+                assertEquals(1, h.completions)
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun startupResumeWaitsForConcurrentStatusRefreshAndReplaysOnlyThePendingRequest() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture7!".toCharArray()
+            try {
+                assertTrue(h.runtime.create("fixture_user", password))
+                val account = requireNotNull(h.store.read())
+                h.acceptEnrollment(server, account, loseFirstResponse = true)
+                h.trust()
+                assertFalse(h.runtime.connect(account.publicId, password, register = true))
+                assertNull(h.settings.settings.value.m5Binding)
+                h.restart()
+                val releaseRefresh = CompletableDeferred<Unit>()
+                h.credentials.nextEnrollmentRead = { releaseRefresh.await() }
+                val refresh = launch(start = CoroutineStart.UNDISPATCHED) { h.runtime.refresh() }
+                val retry = async { h.runtime.resume() }
+                try {
+                    assertNull(withTimeoutOrNull(500) { retry.await() })
+                } finally { releaseRefresh.complete(Unit) }
+                refresh.join()
+                assertTrue(withTimeout(10_000) { retry.await() })
+                assertFalse(h.runtime.state.value.pendingEnrollment)
+                assertEquals(2, h.completions)
+                assertTrue(h.pairing.state.value.pairing is PairingState.Connected)
+                assertEquals(account.accountId, h.settings.settings.value.activeUserId?.value)
+            } finally { password.fill('\u0000') }
+        }
+    }
+
     @Test fun legacyLogoutUsesDeviceSessionAndKeepsBindingUntilServerConfirms() = runBlocking {
         MockWebServer().use { server ->
             server.start()
@@ -39,10 +153,13 @@ class PortableAccountRuntimeTest {
             val profile = requireNotNull(bound.activeServerProfileId)
             val session = requireNotNull(h.credentials.read(profile))
             assertFalse(h.runtime.confirmLifecycle(RuntimeLifecycleAction.LOGOUT_CURRENT, "", charArrayOf()))
+            assertFalse(h.settings.settings.value.accountSignedOut)
+            assertNull(h.pairing.state.value.pendingLifecycle)
             assertEquals(bound.m5Binding, h.settings.settings.value.m5Binding)
             assertArrayEquals(session, h.credentials.read(profile))
             h.lifecycleResult = PairingNetworkResult.Success(Unit)
             assertTrue(h.runtime.confirmLifecycle(RuntimeLifecycleAction.LOGOUT_CURRENT, "", charArrayOf()))
+            assertTrue(h.settings.settings.value.accountSignedOut)
             assertNull(h.settings.settings.value.m5Binding)
             assertNull(h.settings.settings.value.activeServerProfileId)
             assertNull(h.credentials.read(profile))
@@ -50,20 +167,993 @@ class PortableAccountRuntimeTest {
             assertEquals(2, h.lifecycleCalls.size)
             assertEquals(h.lifecycleCalls[0], h.lifecycleCalls[1])
             assertNull(h.lifecycleCalls[0].portableAuthorization)
+            assertTrue(h.logoutJobs.isEmpty())
             session.fill(0)
+        }
+    }
+
+    @Test fun cancellingTheFormAsTheBindingDisappearsCannotInterruptConfirmedLogout() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            h.bindLegacy()
+            val profile = requireNotNull(h.settings.settings.value.activeServerProfileId)
+            h.lifecycleResult = PairingNetworkResult.Success(Unit)
+            val form = launch(start = CoroutineStart.LAZY) {
+                h.runtime.confirmLifecycle(RuntimeLifecycleAction.LOGOUT_CURRENT, "", charArrayOf())
+            }
+            h.settings.afterBindingCleared = {
+                assertTrue(h.settings.settings.value.accountSignedOut)
+                form.cancel()
+                yield()
+            }
+            form.start()
+            form.join()
+            assertTrue(form.isCancelled)
+            assertEquals(1, h.lifecycleCalls.size)
+            assertNull(h.credentials.read(profile))
+            assertEquals(PairingState.NotConnected, h.pairing.state.value.pairing)
+            assertFalse(h.gate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT))
+            h.restart()
+            assertTrue(h.settings.settings.value.accountSignedOut)
+        }
+    }
+
+    @Test fun confirmedLogoutCannotClearANewerBindingForTheSameServer() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            h.bindLegacy()
+            val bound = h.settings.settings.value
+            val replacement = requireNotNull(bound.m5Binding).copy(bindingCommitId = java.util.UUID.randomUUID().toString())
+            h.lifecycleResult = PairingNetworkResult.Success(Unit)
+            h.beforeLifecycleResponse = { h.settings.update(bound.copy(m5Binding = replacement)) }
+            assertFalse(h.runtime.confirmLifecycle(RuntimeLifecycleAction.LOGOUT_CURRENT, "", charArrayOf()))
+            assertEquals(1, h.lifecycleCalls.size)
+            assertEquals(replacement, h.settings.settings.value.m5Binding)
+            assertFalse(h.settings.settings.value.accountSignedOut)
+            assertNotNull(h.credentials.read(requireNotNull(bound.activeServerProfileId)))
+            assertNull(h.pairing.state.value.pendingLifecycle)
+        }
+    }
+
+    @Test fun authenticatedLogoutEndsOneSessionAndKeepsTheSavedAccount() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture7!".toCharArray()
+            try {
+                assertTrue(h.runtime.create("fixture_user", password))
+                val account = requireNotNull(h.store.read())
+                h.acceptEnrollment(server, account)
+                h.trust()
+                assertTrue(h.runtime.connect(account.publicId, password, register = true))
+                h.lifecycleResult = PairingNetworkResult.Success(Unit)
+                assertTrue(h.runtime.confirmLifecycle(RuntimeLifecycleAction.LOGOUT_CURRENT, account.publicId, password))
+                assertTrue(h.settings.settings.value.accountSignedOut)
+                assertNull(h.settings.settings.value.m5Binding)
+                assertEquals(account.fields, h.store.read()?.fields)
+                val command = h.lifecycleCalls.single()
+                assertEquals(LifecycleAction.LOGOUT_CURRENT, command.action)
+                assertNotNull(command.portableAuthorization)
+                assertTrue(h.logoutJobs.isEmpty())
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun offlineSignOutRequiresAnOutageExplicitConfirmationAndTheLocalPassword() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            assertFalse(h.runtime.signOut())
+            assertFalse(h.runtime.signOutDeferred(account.publicId, password))
+            h.rejectReauthentication = true
+            h.assertSignOutUnavailable(account, password)
+            assertFalse(h.runtime.signOutDeferred(account.publicId, "wrong7!".toCharArray()))
+            assertEquals("ACCOUNT_AUTHENTICATION_FAILED", h.runtime.state.value.error)
+            assertTrue(h.logoutJobs.isEmpty())
+            assertEquals(bound, h.settings.settings.value)
+            assertTrue(h.runtime.signOutDeferred(account.publicId, password))
+            h.assertSignedOutWithPendingExit(bound, account)
+            assertEquals(1, h.reauthRequests.size)
+            assertTrue(h.lifecycleCalls.isEmpty())
+        }
+    }
+
+    @Test fun timedOutSignOutReplaysOnlyTheDeferredExitAfterRestart() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            val binding = requireNotNull(bound.m5Binding)
+            h.lifecycleResult = serverTimeout()
+            h.assertSignOutUnavailable(account, password)
+            assertTrue(h.runtime.signOutDeferred(account.publicId, password))
+            h.assertSignedOutWithPendingExit(bound, account)
+            val signedOut = h.settings.settings.value
+            val job = h.logoutJobs.single()
+            assertNotEquals(h.lifecycleCalls.single().operationId, job.toString())
+            var pending: JsonObject? = null
+            assertFalse(DeferredLogout.deliver(job, h.credentials, h.settings) { origin, body ->
+                assertEquals(h.origin, origin)
+                val request = body.getValue("request").jsonObject
+                assertEquals("LOGOUT_DEFERRED", request.string("action"))
+                assertEquals(job.toString(), request.string("operation_id"))
+                assertEquals(binding.sessionId, request.string("session_id"))
+                assertEquals(binding.sessionFamilyId, request.string("family_id"))
+                pending = body
+                false
+            })
+            h.restart()
+            var deliveries = 0
+            assertTrue(DeferredLogout.deliver(job, h.credentials, h.settings) { origin, body ->
+                assertEquals(h.origin, origin)
+                assertEquals(requireNotNull(pending), body)
+                deliveries++
+                true
+            })
+            assertEquals(1, deliveries)
+            assertNull(h.credentials.read(CredentialJournalSlots.deferredLogout(job)))
+            assertEquals(signedOut, h.settings.settings.value)
+            assertEquals(account.fields, h.store.read()?.fields)
+            assertEquals(1, h.reauthRequests.size)
+            assertEquals(1, h.lifecycleCalls.size)
+        }
+    }
+
+    private suspend fun Harness.logoutStart(job: UUID): Long {
+        val bytes = requireNotNull(credentials.read(CredentialJournalSlots.deferredLogout(job)))
+        return try {
+            val entry = requireNotNull(SessionCredentialEnvelopeCodec.decode(bytes).portableAccountPendingCommand)
+            Json.parseToJsonElement(entry).jsonObject.number("expires") - 90 * dayMs
+        } finally { bytes.fill(0) }
+    }
+
+    @Test fun signOutSwitchesToDailyRetriesAt24HoursAndStopsOnSuccess() = runBlocking {
+        withPendingSignOut { h, _, _, _, job ->
+            val start = h.logoutStart(job)
+            val attempts = mutableListOf<Long>()
+            val scheduled = mutableListOf<Long>()
+            val payloads = mutableSetOf<JsonObject>()
+            suspend fun attempt(now: Long, success: Boolean = false) = DeferredLogout.deliver(
+                job, h.credentials, h.settings, nowMs = now, scheduleAt = { scheduled += it },
+            ) { origin, body ->
+                assertEquals(h.origin, origin)
+                payloads += body
+                attempts += now
+                success
+            }
+            assertFalse(attempt(start))
+            assertFalse(attempt(start + dayMs - 1))
+            assertTrue(scheduled.isEmpty())
+            assertTrue(attempt(start + dayMs))
+            val due = start + 2 * dayMs
+            assertEquals(listOf(due), scheduled)
+            assertNotNull(h.credentials.read(CredentialJournalSlots.deferredLogout(job)))
+            h.restart()
+            assertTrue(attempt(due - 1))
+            assertEquals(listOf(due, due), scheduled)
+            assertTrue(attempt(due, success = true))
+            assertNull(h.credentials.read(CredentialJournalSlots.deferredLogout(job)))
+            assertTrue(attempt(due + dayMs))
+            assertEquals(listOf(start, start + dayMs - 1, start + dayMs, due), attempts)
+            assertEquals(1, payloads.size)
+            assertEquals(listOf(due, due), scheduled)
+        }
+    }
+
+    @Test fun dailySignOutSurvivesInterruptionDuringDeliveryOrScheduling() = runBlocking {
+        withPendingSignOut { h, _, _, _, job ->
+            val first = h.logoutStart(job) + dayMs + 1234
+            val stopped = IOException("worker stopped")
+            for (now in listOf(first, first + dayMs)) {
+                val due = now + dayMs
+                var attempts = 0
+                val failure = runCatching {
+                    DeferredLogout.deliver(job, h.credentials, h.settings, nowMs = now, scheduleAt = {
+                        assertEquals(due, it)
+                        throw stopped
+                    }) { _, _ ->
+                        attempts++
+                        if (now == first) throw stopped
+                        false
+                    }
+                }.exceptionOrNull()
+                assertSame(stopped, failure)
+                assertEquals(1, attempts)
+                h.restart()
+                val scheduled = mutableListOf<Long>()
+                assertTrue(DeferredLogout.deliver(job, h.credentials, h.settings,
+                    nowMs = now + 1, scheduleAt = { scheduled += it },
+                ) { _, _ -> error("restart sent a second request before the daily retry") })
+                assertEquals(listOf(due), scheduled)
+            }
+        }
+    }
+
+    @Test fun signInDuringDailyDeliveryDoesNotRequeueTheRetiredLogout() = runBlocking {
+        withPendingSignOut { h, account, password, previous, job ->
+            val now = h.logoutStart(job) + dayMs
+            assertTrue(withTimeout(15_000) {
+                DeferredLogout.deliver(job, h.credentials, h.settings, nowMs = now,
+                    scheduleAt = { error("rescheduled after concurrent login") },
+                ) { _, _ ->
+                    assertTrue(h.runtime.connect(account.publicId, password, register = false))
+                    false
+                }
+            })
+            assertTrue(h.logoutJobs.isEmpty())
+            assertNull(h.credentials.read(CredentialJournalSlots.deferredLogout(job)))
+            h.assertNewSession(previous, account, password)
+        }
+    }
+
+    @Test fun lastDailySignOutRetryIsCappedAtExpiryAndNeverSendsAfterwards() = runBlocking {
+        withPendingSignOut { h, _, _, _, job ->
+            val expires = h.logoutStart(job) + 90 * dayMs
+            val scheduled = mutableListOf<Long>()
+            var attempts = 0
+            assertTrue(DeferredLogout.deliver(job, h.credentials, h.settings,
+                nowMs = expires - 1, scheduleAt = { scheduled += it },
+            ) { _, _ -> attempts++; false })
+            assertEquals(1, attempts)
+            assertEquals(listOf(expires), scheduled)
+            assertNotNull(h.credentials.read(CredentialJournalSlots.deferredLogout(job)))
+            assertTrue(DeferredLogout.deliver(job, h.credentials, h.settings,
+                nowMs = expires, scheduleAt = { error("rescheduled expired logout") },
+            ) { _, _ -> error("sent expired logout") })
+            assertNull(h.credentials.read(CredentialJournalSlots.deferredLogout(job)))
+        }
+    }
+
+    @Test fun signingBackInOnTheSameDeviceCancelsTheDeferredExitAndErasesItsCommand() = runBlocking {
+        withPendingSignOut { h, account, password, previous, job ->
+            val now = h.logoutStart(job) + dayMs
+            val scheduled = mutableListOf<Long>()
+            assertTrue(DeferredLogout.deliver(job, h.credentials, h.settings,
+                nowMs = now, scheduleAt = { scheduled += it },
+            ) { _, _ -> false })
+            assertEquals(listOf(now + dayMs), scheduled)
+            h.restart()
+            h.trust()
+            assertNotNull(h.credentials.read(CredentialJournalSlots.deferredLogout(job)))
+            assertTrue(h.runtime.connect(account.publicId, password, register = false))
+            assertEquals(listOf(job), h.cancellationAttempts)
+            assertTrue(h.logoutJobs.isEmpty())
+            assertNull(h.credentials.read(CredentialJournalSlots.deferredLogout(job)))
+            assertTrue(DeferredLogout.deliver(job, h.credentials, h.settings,
+                nowMs = scheduled.single(), scheduleAt = { error("rescheduled after login") },
+            ) { _, _ -> error("stale worker sent an exit") })
+            h.assertNewSession(previous, account, password)
+        }
+    }
+
+    @Test fun cleanupRequiresTheSameServerAccountAndDeviceAndANewSessionFamily() = runBlocking {
+        withPendingSignOut { h, account, password, previous, job ->
+            fun id() = UUID.randomUUID().toString()
+            val old = requireNotNull(previous.m5Binding)
+            val session = id()
+            val next = old.copy(bindingCommitId = id(), sessionId = session, sessionFamilyId = session)
+            val active = previous.copy(m5Binding = next)
+            val other = id()
+            for (unrelated in listOf(
+                active.copy(activeUserId = app.autplay.domain.UserId(other), portableAccountId = other),
+                active.copy(deviceId = app.autplay.domain.DeviceId(other)),
+                active.copy(m5Binding = next.copy(serverInstanceId = other)),
+                active.copy(m5Binding = next.copy(identityEpoch = old.identityEpoch + 1)),
+                active.copy(m5Binding = next.copy(identityThumbprintSha256 = "f".repeat(64))),
+                active.copy(m5Binding = next.copy(sessionFamilyId = old.sessionFamilyId, sessionGeneration = 1)),
+            )) {
+                DeferredLogout.discardSuperseded(h.logoutQueue, h.credentials, unrelated)
+                assertTrue(h.cancellationAttempts.isEmpty())
+                assertNotNull(h.credentials.read(CredentialJournalSlots.deferredLogout(job)))
+            }
+            // An unreadable job must not prevent cleanup of any of the matching jobs.
+            val unreadable = UUID.randomUUID()
+            h.credentials.write(CredentialJournalSlots.deferredLogout(unreadable), byteArrayOf(1))
+            h.logoutJobs.add(0, unreadable)
+            PortableAccountCrypto.unlock(account, password).use {
+                DeferredLogout.sign(it, h.keys, previous).stage(h.credentials, h.logoutQueue::enqueue)
+            }
+            val duplicate = h.logoutJobs.last()
+            DeferredLogout.discardSuperseded(h.logoutQueue, h.credentials, active)
+            assertEquals(listOf(unreadable), h.logoutJobs)
+            assertEquals(listOf(job, duplicate), h.cancellationAttempts)
+            assertNull(h.credentials.read(CredentialJournalSlots.deferredLogout(job)))
+            assertNull(h.credentials.read(CredentialJournalSlots.deferredLogout(duplicate)))
+        }
+    }
+
+    @Test fun resumingAnInterruptedLoginAlsoDiscardsTheOldLogout() = runBlocking {
+        withPendingSignOut { h, account, password, previous, job ->
+            h.failListing = true
+            h.credentials.failNextEnrollmentClear = true
+            assertFalse(h.runtime.connect(account.publicId, password, register = false))
+            assertNotNull(h.settings.settings.value.m5Binding)
+            assertTrue(h.credentials.hasPortableAccountPendingEnrollment())
+            assertEquals(listOf(job), h.logoutJobs)
+            h.restart()
+            h.failListing = false
+            assertTrue(h.runtime.resume())
+            assertTrue(h.logoutJobs.isEmpty())
+            assertNull(h.credentials.read(CredentialJournalSlots.deferredLogout(job)))
+            h.assertNewSession(previous, account, password)
+        }
+    }
+
+    @Test fun failedLoginAndLocalSignInLeaveTheServerExitPending() = runBlocking {
+        withPendingSignOut { h, account, password, _, job ->
+            val slot = CredentialJournalSlots.deferredLogout(job)
+            val original = requireNotNull(h.credentials.read(slot))
+            assertFalse(h.runtime.connect(account.publicId, "wrong7!".toCharArray(), register = false))
+            assertEquals("ACCOUNT_AUTHENTICATION_FAILED", h.runtime.state.value.error)
+            assertTrue(h.settings.settings.value.accountSignedOut)
+            assertEquals(listOf(job), h.logoutJobs)
+            assertArrayEquals(original, h.credentials.read(slot))
+            assertTrue(h.runtime.signInLocal(account.publicId, password))
+            assertFalse(h.settings.settings.value.accountSignedOut)
+            assertNull(h.settings.settings.value.m5Binding)
+            assertTrue(h.cancellationAttempts.isEmpty())
+            assertEquals(listOf(job), h.logoutJobs)
+            assertArrayEquals(original, h.credentials.read(slot))
+        }
+    }
+
+    @Test fun queueFailuresDoNotBreakLoginOrSendTheSupersededExit() = runBlocking {
+        for (failListing in listOf(true, false)) withPendingSignOut { h, account, password, previous, job ->
+            h.failListing = failListing
+            h.failCancellation = !failListing
+            assertTrue(h.runtime.connect(account.publicId, password, register = false))
+            assertEquals(listOf(job), h.logoutJobs)
+            val slot = CredentialJournalSlots.deferredLogout(job)
+            if (failListing) {
+                assertTrue(h.cancellationAttempts.isEmpty())
+                assertNotNull(h.credentials.read(slot))
+            } else {
+                assertEquals(listOf(job), h.cancellationAttempts)
+                assertNull(h.credentials.read(slot))
+            }
+            assertTrue(DeferredLogout.deliver(job, h.credentials, h.settings) { _, _ -> error("sent after login") })
+            assertNull(h.credentials.read(slot))
+            h.assertNewSession(previous, account, password)
+        }
+    }
+
+    private suspend fun withPendingSignOut(
+        block: suspend (Harness, PortableAccountDocument, CharArray, NonSecretSettings, UUID) -> Unit,
+    ) {
+        withEnrolledAccount { server, h, account, password ->
+            val previous = h.settings.settings.value
+            h.rejectReauthentication = true
+            h.assertSignOutUnavailable(account, password)
+            assertTrue(h.runtime.signOutDeferred(account.publicId, password))
+            h.assertSignedOutWithPendingExit(previous, account)
+            val job = h.logoutJobs.single()
+            h.restart()
+            h.rejectReauthentication = false
+            h.acceptEnrollment(server, account, loginDeviceId = requireNotNull(previous.deviceId).value)
+            h.trust()
+            block(h, account, password, previous, job)
+        }
+    }
+
+    private suspend fun Harness.assertNewSession(previous: NonSecretSettings, account: PortableAccountDocument, password: CharArray) {
+        val current = settings.settings.value
+        val binding = requireNotNull(current.m5Binding)
+        val old = requireNotNull(previous.m5Binding)
+        assertNull(runtime.state.value.error)
+        assertFalse(current.accountSignedOut)
+        assertEquals(previous.activeUserId, current.activeUserId)
+        assertEquals(previous.deviceId, current.deviceId)
+        assertEquals(old.serverInstanceId, binding.serverInstanceId)
+        assertNotEquals(old.sessionFamilyId, binding.sessionFamilyId)
+        assertEquals(old.deviceKeyAlias, binding.deviceKeyAlias)
+        val profile = requireNotNull(current.activeServerProfileId)
+        val envelope = SessionCredentialEnvelopeCodec.decode(requireNotNull(credentials.read(profile)))
+        assertEquals(binding.sessionId, envelope.sessionId)
+        assertEquals(binding.sessionFamilyId, envelope.sessionFamilyId)
+        assertTrue(store.verify(account.publicId, password))
+        assertTrue(pairing.state.value.pairing is PairingState.Connected)
+    }
+
+    @Test fun offlineStartupCanQueueSignOutWithoutAnotherRemoteRequest() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            h.restart()
+            h.capabilitiesFailure = serverTimeout()
+            h.pairing.recoverAndRefresh()
+            assertEquals(h.origin, h.pairing.state.value.unreachableServerOrigin)
+            assertFalse(h.runtime.signOut())
+            assertEquals(bound, h.settings.settings.value)
+            assertTrue(h.runtime.signOutDeferred(account.publicId, password))
+            h.assertSignedOutWithPendingExit(bound, account)
+            assertTrue(h.reauthRequests.isEmpty())
+            assertTrue(h.lifecycleCalls.isEmpty())
+        }
+    }
+
+    @Test fun rejectedOrMalformedSignOutRetryRevokesTheOfflineChoice() = runBlocking {
+        for (issue in listOf(
+            PairingConnectionIssue(PairingConnectionFailure.HTTP, UUID.randomUUID().toString(), 401),
+            PairingConnectionIssue(PairingConnectionFailure.RESPONSE, UUID.randomUUID().toString(), 200),
+        )) withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            h.lifecycleResult = serverTimeout()
+            h.assertSignOutUnavailable(account, password)
+            h.lifecycleResult = PairingNetworkResult.Failure(
+                if (issue.status == 401) "authentication_required" else "server_unavailable", connectionIssue = issue,
+            )
+            assertFalse(h.runtime.confirmLifecycle(RuntimeLifecycleAction.LOGOUT_CURRENT, account.publicId, password))
+            assertNotEquals("ACCOUNT_SIGN_OUT_SERVER_UNAVAILABLE", h.runtime.state.value.error)
+            assertFalse(h.runtime.signOutDeferred(account.publicId, password))
+            assertTrue(h.logoutJobs.isEmpty())
+            assertEquals(bound, h.settings.settings.value)
+            assertEquals(2, h.lifecycleCalls.size)
+        }
+    }
+
+    @Test fun reauthOutageAfterSessionRotationRequiresANewSignOutAttempt() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            val profile = requireNotNull(bound.activeServerProfileId)
+            val binding = requireNotNull(bound.m5Binding)
+            val next = binding.copy(sessionId = UUID.randomUUID().toString(), sessionGeneration = binding.sessionGeneration + 1)
+            h.reauthFailure = {
+                val old = SessionCredentialEnvelopeCodec.decode(requireNotNull(h.credentials.read(profile)))
+                h.credentials.write(profile, SessionCredentialEnvelopeCodec.encode(old.copy(
+                    generation = old.generation + 1, sessionId = next.sessionId, sessionGeneration = next.sessionGeneration,
+                )))
+                h.settings.update(bound.copy(m5Binding = next))
+                MockResponse().setResponseCode(503)
+            }
+            assertFalse(h.runtime.confirmLifecycle(RuntimeLifecycleAction.LOGOUT_CURRENT, account.publicId, password))
+            assertEquals("ACCOUNT_CONTEXT_CHANGED", h.runtime.state.value.error)
+            assertFalse(h.runtime.signOutDeferred(account.publicId, password))
+            assertEquals(next, h.settings.settings.value.m5Binding)
+            assertTrue(h.logoutJobs.isEmpty())
+            assertTrue(h.lifecycleCalls.isEmpty())
+            h.reauthFailure = null
+            assertTrue(h.runtime.confirmLifecycle(RuntimeLifecycleAction.LOGOUT_CURRENT, account.publicId, password))
+            assertTrue(h.settings.settings.value.accountSignedOut)
+            assertEquals(2, h.reauthRequests.size)
+            assertEquals(1, h.lifecycleCalls.size)
+            assertTrue(h.logoutJobs.isEmpty())
+        }
+    }
+
+    @Test fun interruptedForbiddenReauthResponseDoesNotPermitDeferredSignOut() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            h.reauthFailure = {
+                errorResponse("forbidden").setResponseCode(403).setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+            }
+            assertFalse(h.runtime.confirmLifecycle(RuntimeLifecycleAction.LOGOUT_CURRENT, account.publicId, password))
+            assertEquals("ACCOUNT_EXIT_UNAVAILABLE", h.runtime.state.value.error)
+            assertFalse(h.runtime.signOutDeferred(account.publicId, password))
+            assertEquals(bound, h.settings.settings.value)
+            assertEquals(1, h.reauthRequests.size)
+            assertTrue(h.lifecycleCalls.isEmpty())
+            assertTrue(h.logoutJobs.isEmpty())
+        }
+    }
+
+    @Test fun deferredSignOutRejectsAReplacementSessionAndPendingEnrollment() = runBlocking {
+        for (pending in listOf(true, false)) withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            h.rejectReauthentication = true
+            h.assertSignOutUnavailable(account, password)
+            if (pending) {
+                h.credentials.write(CredentialJournalSlots.portableEnrollment, "pending".toByteArray())
+            } else {
+                val next = requireNotNull(bound.m5Binding).copy(sessionId = UUID.randomUUID().toString())
+                h.settings.update(bound.copy(m5Binding = next))
+            }
+            val current = h.settings.settings.value
+            assertFalse(h.runtime.signOutDeferred(account.publicId, password))
+            assertTrue(h.logoutJobs.isEmpty())
+            assertEquals(current, h.settings.settings.value)
+            assertNotNull(h.credentials.read(requireNotNull(bound.activeServerProfileId)))
+        }
+    }
+
+    @Test fun failedSchedulingKeepsTheSessionUntilSignOutCanBeQueued() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            h.rejectReauthentication = true
+            h.assertSignOutUnavailable(account, password)
+            h.failScheduling = true
+            assertFalse(h.runtime.signOutDeferred(account.publicId, password))
+            assertEquals("ACCOUNT_DEFERRED_LOGOUT_UNAVAILABLE", h.runtime.state.value.error)
+            assertTrue(h.logoutJobs.isEmpty())
+            assertEquals(bound, h.settings.settings.value)
+            assertNotNull(h.credentials.read(requireNotNull(bound.activeServerProfileId)))
+            assertFalse(h.gate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT))
+            h.failScheduling = false
+            assertTrue(h.runtime.signOutDeferred(account.publicId, password))
+            h.assertSignedOutWithPendingExit(bound, account)
+        }
+    }
+
+    private suspend fun Harness.assertSignOutUnavailable(account: PortableAccountDocument, password: CharArray) {
+        val bound = settings.settings.value
+        assertFalse(runtime.confirmLifecycle(RuntimeLifecycleAction.LOGOUT_CURRENT, account.publicId, password))
+        assertEquals("ACCOUNT_SIGN_OUT_SERVER_UNAVAILABLE", runtime.state.value.error)
+        assertEquals(bound, settings.settings.value)
+        assertTrue(logoutJobs.isEmpty())
+    }
+
+    private suspend fun Harness.assertSignedOutWithPendingExit(bound: NonSecretSettings, account: PortableAccountDocument) {
+        val signedOut = settings.settings.value
+        assertTrue(signedOut.accountSignedOut)
+        assertEquals(bound.serverBaseUrl, signedOut.serverBaseUrl)
+        assertNull(signedOut.activeServerProfileId)
+        assertNull(signedOut.activeUserId)
+        assertNull(signedOut.m5Binding)
+        assertNull(credentials.read(requireNotNull(bound.activeServerProfileId)))
+        assertEquals(account.fields, store.read()?.fields)
+        assertEquals(PairingState.NotConnected, pairing.state.value.pairing)
+        assertNull(pairing.state.value.lastUnknownLifecycle)
+        assertNotNull(credentials.read(CredentialJournalSlots.deferredLogout(logoutJobs.single())))
+    }
+
+    @Test fun failedOrSupersededServerChecksKeepTheExistingConnection() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            h.bindLegacy()
+            val current = h.pairing.state.value.pairing
+            val bound = h.settings.settings.value
+            val remote = h.alternateServer()
+            h.discover = { error("Malformed or unchanged address must not be queried") }
+            assertNull(h.pairing.prepareServerChange(h.origin + "/"))
+            assertNull(h.pairing.prepareServerChange("https://invalid.example/path"))
+            h.discover = { PairingNetworkResult.Failure("server_unavailable") }
+            assertNull(h.pairing.prepareServerChange("offline.example"))
+            for (invalid in listOf(
+                remote.copy(apiOrigin = h.origin),
+                remote.copy(expiresAt = Instant.EPOCH),
+                remote.copy(supportedApiMajors = setOf(2)),
+            )) {
+                h.discover = { PairingNetworkResult.Success(invalid) }
+                assertNull(h.pairing.prepareServerChange("alias.example"))
+            }
+            val release = CompletableDeferred<Unit>()
+            h.discover = { address ->
+                if (address == "https://slow.example") release.await()
+                PairingNetworkResult.Success(remote)
+            }
+            val delayed = async(start = CoroutineStart.UNDISPATCHED) { h.pairing.prepareServerChange("slow.example") }
+            try {
+                assertNotNull(h.pairing.prepareServerChange("new.example"))
+            } finally { release.complete(Unit) }
+            assertNull(delayed.await())
+            assertSame(current, h.pairing.state.value.pairing)
+            assertEquals(bound, h.settings.settings.value)
+            assertFalse(h.gate.isReservedBy(FirstBindCeremonyOwner.M5))
+        }
+    }
+
+    @Test fun serverChangeChecksDestinationAndPasswordBeforeLoggingOutTheOldSession() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            val profile = requireNotNull(bound.activeServerProfileId)
+            val session = requireNotNull(h.credentials.read(profile))
+            val connected = h.pairing.state.value.pairing
+            val remote = h.alternateServer()
+            h.discover = { address ->
+                assertEquals("https://new.example", address)
+                PairingNetworkResult.Success(remote)
+            }
+            val stale = requireNotNull(h.pairing.prepareServerChange("new.example"))
+            val candidate = requireNotNull(h.pairing.prepareServerChange("  NEW.example:443/  "))
+            assertEquals(ServerChangeCandidate(remote.apiOrigin, remote.streamOrigin, remote.labelHint), candidate)
+            assertFalse(h.runtime.switchServer(stale, account.publicId, password))
+            assertFalse(h.runtime.switchServer(candidate, account.publicId, "wrong7!".toCharArray()))
+            assertTrue(h.reauthRequests.isEmpty())
+            assertTrue(h.lifecycleCalls.isEmpty())
+            assertSame(connected, h.pairing.state.value.pairing)
+            assertEquals(bound, h.settings.settings.value)
+            assertArrayEquals(session, h.credentials.read(profile))
+            session.fill(0)
+            assertTrue(h.runtime.switchServer(candidate, account.publicId, password))
+            assertTrue(h.logoutJobs.isEmpty())
+            assertNull(h.credentials.read(profile))
+            assertNull(h.settings.settings.value.m5Binding)
+            assertFalse(h.settings.settings.value.accountSignedOut)
+            assertEquals(account.fields, h.store.read()?.fields)
+            assertEquals(1, h.lifecycleCalls.size)
+            assertEquals(1, h.reauthRequests.size)
+            val state = h.pairing.state.value
+            val snapshot = (state.pairing as PairingState.AwaitingTrust).snapshot
+            assertNotEquals(profile, snapshot.serverProfileId)
+            assertEquals(remote.apiOrigin, snapshot.apiOrigin)
+            assertEquals(remote.streamOrigin, snapshot.streamOrigin)
+            assertEquals(remote.identity.serverInstanceId, snapshot.expectedServerInstanceId)
+            assertFalse(state.trustConfirmed)
+            h.pairing.confirmTrust()
+            assertTrue(h.pairing.state.value.trustConfirmed)
+        }
+    }
+
+    @Test fun unavailableReauthenticationNeedsExplicitConsentAndTheCorrectPassword() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            val candidate = requireNotNull(h.pairing.prepareServerChange("new.example"))
+            assertFalse(h.runtime.switchServerWithoutLogout(candidate, account.publicId, password))
+            h.rejectReauthentication = true
+            assertFalse(h.runtime.switchServer(candidate, account.publicId, password))
+            assertEquals("ACCOUNT_PREVIOUS_SERVER_UNAVAILABLE", h.runtime.state.value.error)
+            assertEquals(bound, h.settings.settings.value)
+            assertTrue(h.pairing.state.value.pairing is PairingState.Connected)
+            assertNull(h.pairing.state.value.pendingLifecycle)
+            assertFalse(h.runtime.switchServerWithoutLogout(candidate, account.publicId, "wrong7!".toCharArray()))
+            assertTrue(h.logoutJobs.isEmpty())
+            assertEquals(bound, h.settings.settings.value)
+
+            assertTrue(h.runtime.switchServerWithoutLogout(candidate, account.publicId, password))
+            assertEquals(1, h.reauthRequests.size)
+            assertTrue(h.lifecycleCalls.isEmpty())
+            h.assertAwaitingNewServer(candidate, account, bound)
+        }
+    }
+
+    @Test fun deferredExitSurvivesRestartAndRetriesOnlyTheSignedOldSession() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            val binding = requireNotNull(bound.m5Binding)
+            val candidate = requireNotNull(h.pairing.prepareServerChange("new.example"))
+            h.rejectReauthentication = true
+            assertFalse(h.runtime.switchServer(candidate, account.publicId, password))
+            assertTrue(h.logoutJobs.isEmpty())
+            assertTrue(h.runtime.switchServerWithoutLogout(candidate, account.publicId, password))
+            val job = h.logoutJobs.single()
+            val slot = CredentialJournalSlots.deferredLogout(job)
+            assertTrue(slot.isReservedCredentialProfile())
+            assertNotNull(h.credentials.read(slot))
+            h.restart()
+            val newSession = UUID.randomUUID().toString()
+            val next = bound.copy(deviceId = app.autplay.domain.DeviceId(UUID.randomUUID().toString()), m5Binding = binding.copy(
+                bindingCommitId = UUID.randomUUID().toString(), sessionId = newSession, sessionFamilyId = newSession,
+            ))
+            h.settings.update(next)
+            var first: JsonObject? = null
+            assertFalse(DeferredLogout.deliver(job, h.credentials, h.settings) { origin, body ->
+                assertEquals(h.origin, origin)
+                assertEquals(setOf("request", "proof", "device_signature_b64url"), body.keys)
+                val request = body.getValue("request").jsonObject
+                assertEquals(setOf("contract_version", "schema_version", "action", "operation_id", "server_instance_id",
+                    "identity_epoch", "identity_thumbprint_sha256", "account_id", "device_id", "session_id", "family_id"), request.keys)
+                assertEquals("LOGOUT_DEFERRED", request.string("action"))
+                assertEquals(job.toString(), request.string("operation_id"))
+                assertEquals(account.accountId, request.string("account_id"))
+                assertEquals(binding.sessionId, request.string("session_id"))
+                assertEquals(binding.sessionFamilyId, request.string("family_id"))
+                assertEquals(bound.deviceId?.value, request.string("device_id"))
+                assertEquals(binding.serverInstanceId, request.string("server_instance_id"))
+                assertEquals(binding.identityEpoch, request.number("identity_epoch"))
+                assertEquals(binding.identityThumbprintSha256, request.string("identity_thumbprint_sha256"))
+                val canonical = canonicalAccountRequest(request)
+                val publicKey = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(account.publicKeySpki))
+                assertTrue(Signature.getInstance("SHA256withECDSA").run {
+                    initVerify(publicKey)
+                    update("autplay:portable-account:deferred-logout:v1\n".toByteArray())
+                    update(canonical)
+                    verify(Base64.getDecoder().decode(body.string("proof")))
+                })
+                assertTrue(Signature.getInstance("SHA256withECDSAinP1363Format").run {
+                    initVerify(h.keys.pair.public)
+                    update("AutPlay deferred logout v1\n".toByteArray())
+                    update(MessageDigest.getInstance("SHA-256").digest(canonical))
+                    verify(Base64.getUrlDecoder().decode(body.string("device_signature_b64url")))
+                })
+                first = body
+                false
+            })
+            assertNotNull(h.credentials.read(slot))
+            assertTrue(DeferredLogout.deliver(job, h.credentials, h.settings) { origin, body ->
+                assertEquals(h.origin, origin)
+                assertEquals(first, body)
+                true
+            })
+            assertNull(h.credentials.read(slot))
+            assertTrue(DeferredLogout.deliver(job, h.credentials, h.settings) { _, _ -> error("already delivered") })
+            assertEquals(next, h.settings.settings.value)
+        }
+    }
+
+    @Test fun interruptedSwitchCannotLogOutAnActiveBinding() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val original = h.settings.settings.value
+            val command = PortableAccountCrypto.unlock(account, password).use { DeferredLogout.sign(it, h.keys, original) }
+            command.stage(h.credentials) { h.logoutJobs += it }
+            val job = h.logoutJobs.single()
+            assertTrue(DeferredLogout.deliver(job, h.credentials, h.settings) { _, _ -> error("old binding still active") })
+            assertNull(h.credentials.read(CredentialJournalSlots.deferredLogout(job)))
+            assertEquals(original, h.settings.settings.value)
+        }
+    }
+
+    @Test fun interruptedSwitchAfterCredentialRemovalStillDeliversTheExit() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val original = h.settings.settings.value
+            val command = PortableAccountCrypto.unlock(account, password).use { DeferredLogout.sign(it, h.keys, original) }
+            command.stage(h.credentials) { h.logoutJobs += it }
+            val job = h.logoutJobs.single()
+            h.credentials.clear(requireNotNull(original.activeServerProfileId))
+            var delivered = false
+            assertTrue(DeferredLogout.deliver(job, h.credentials, h.settings) { origin, _ ->
+                assertEquals(h.origin, origin)
+                delivered = true
+                true
+            })
+            assertTrue(delivered)
+            assertNull(h.credentials.read(CredentialJournalSlots.deferredLogout(job)))
+            assertEquals(original, h.settings.settings.value)
+        }
+    }
+
+    @Test fun failedSchedulingDoesNotDetachTheCurrentAccount() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            h.rejectReauthentication = true
+            val candidate = requireNotNull(h.pairing.prepareServerChange("new.example"))
+            assertFalse(h.runtime.switchServer(candidate, account.publicId, password))
+            h.failScheduling = true
+            assertFalse(h.runtime.switchServerWithoutLogout(candidate, account.publicId, password))
+            assertEquals("ACCOUNT_DEFERRED_LOGOUT_UNAVAILABLE", h.runtime.state.value.error)
+            assertEquals(bound, h.settings.settings.value)
+            assertNotNull(h.credentials.read(requireNotNull(bound.activeServerProfileId)))
+            assertTrue(h.logoutJobs.isEmpty())
+            h.failScheduling = false
+            assertTrue(h.runtime.switchServerWithoutLogout(candidate, account.publicId, password))
+            assertEquals(1, h.logoutJobs.size)
+        }
+    }
+
+    @Test fun explicitChangeAfterLogoutTimeoutDoesNotRetryTheRemoteCommand() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            val candidate = requireNotNull(h.pairing.prepareServerChange("new.example"))
+            h.lifecycleResult = serverTimeout()
+            assertFalse(h.runtime.switchServer(candidate, account.publicId, password))
+            assertEquals("ACCOUNT_PREVIOUS_SERVER_UNAVAILABLE", h.runtime.state.value.error)
+            assertEquals(bound, h.settings.settings.value)
+            assertTrue(h.runtime.switchServerWithoutLogout(candidate, account.publicId, password))
+            assertEquals(1, h.reauthRequests.size)
+            assertEquals(1, h.lifecycleCalls.size)
+            h.assertAwaitingNewServer(candidate, account, bound)
+        }
+    }
+
+    @Test fun retryThatReachesTheServerRevokesThePreviousOfflineChoice() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            val candidate = requireNotNull(h.pairing.prepareServerChange("new.example"))
+            h.lifecycleResult = serverTimeout()
+            assertFalse(h.runtime.switchServer(candidate, account.publicId, password))
+            assertEquals("ACCOUNT_PREVIOUS_SERVER_UNAVAILABLE", h.runtime.state.value.error)
+            h.lifecycleResult = PairingNetworkResult.Failure("authentication_required", connectionIssue =
+                PairingConnectionIssue(PairingConnectionFailure.HTTP, java.util.UUID.randomUUID().toString(), 401))
+            assertFalse(h.runtime.switchServer(candidate, account.publicId, password))
+            assertEquals("ACCOUNT_SERVER_LOGOUT_UNCONFIRMED", h.runtime.state.value.error)
+            assertFalse(h.runtime.switchServerWithoutLogout(candidate, account.publicId, password))
+            assertEquals(bound, h.settings.settings.value)
+            assertEquals(2, h.lifecycleCalls.size)
+            assertEquals(h.lifecycleCalls.first().operationId, h.lifecycleCalls.last().operationId)
+        }
+    }
+
+    @Test fun authorizationAndResponseErrorsDoNotPermitSkippingLogout() = runBlocking {
+        for (issue in listOf(
+            PairingConnectionIssue(PairingConnectionFailure.HTTP, java.util.UUID.randomUUID().toString(), 401),
+            PairingConnectionIssue(PairingConnectionFailure.RESPONSE, java.util.UUID.randomUUID().toString(), 200),
+        )) withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            val candidate = requireNotNull(h.pairing.prepareServerChange("new.example"))
+            h.lifecycleResult = PairingNetworkResult.Failure(
+                if (issue.status == 401) "authentication_required" else "server_unavailable", connectionIssue = issue,
+            )
+            assertFalse(h.runtime.switchServer(candidate, account.publicId, password))
+            assertEquals("ACCOUNT_SERVER_LOGOUT_UNCONFIRMED", h.runtime.state.value.error)
+            assertFalse(h.runtime.switchServerWithoutLogout(candidate, account.publicId, password))
+            assertEquals(bound, h.settings.settings.value)
+            assertEquals(1, h.lifecycleCalls.size)
+            assertEquals(1, h.reauthRequests.size)
+        }
+    }
+
+    @Test fun offlinePermissionDoesNotCarryOverToAnotherDestinationOrBinding() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            val candidate = requireNotNull(h.pairing.prepareServerChange("new.example"))
+            h.rejectReauthentication = true
+            assertFalse(h.runtime.switchServer(candidate, account.publicId, password))
+            h.discover = { PairingNetworkResult.Success(h.alternateServer().copy(apiOrigin = it)) }
+            val other = requireNotNull(h.pairing.prepareServerChange("other.example"))
+            assertFalse(h.runtime.switchServerWithoutLogout(candidate, account.publicId, password))
+            assertFalse(h.runtime.switchServerWithoutLogout(other, account.publicId, password))
+            assertEquals(bound, h.settings.settings.value)
+            assertFalse(h.runtime.switchServer(other, account.publicId, password))
+            assertEquals("ACCOUNT_PREVIOUS_SERVER_UNAVAILABLE", h.runtime.state.value.error)
+            val replacement = requireNotNull(bound.m5Binding).copy(bindingCommitId = java.util.UUID.randomUUID().toString())
+            h.settings.update(bound.copy(m5Binding = replacement))
+            assertFalse(h.runtime.switchServerWithoutLogout(other, account.publicId, password))
+            assertEquals(replacement, h.settings.settings.value.m5Binding)
+            assertEquals(2, h.reauthRequests.size)
+            assertTrue(h.lifecycleCalls.isEmpty())
+        }
+    }
+
+    @Test fun coldStartWithUnreachableBoundServerAllowsAnExplicitChange() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            h.restart()
+            h.capabilitiesFailure = serverTimeout()
+            h.pairing.recoverAndRefresh()
+            assertEquals(PairingFailure.SERVER_UNAVAILABLE, (h.pairing.state.value.pairing as PairingState.Blocked).code)
+            assertEquals(h.origin, h.pairing.state.value.unreachableServerOrigin)
+            assertEquals(bound.m5Binding, h.settings.settings.value.m5Binding)
+            val candidate = requireNotNull(h.pairing.prepareServerChange("new.example"))
+            assertTrue(h.runtime.switchServerWithoutLogout(candidate, account.publicId, password))
+            assertTrue(h.reauthRequests.isEmpty())
+            assertTrue(h.lifecycleCalls.isEmpty())
+            h.assertAwaitingNewServer(candidate, account, bound)
+        }
+    }
+
+    @Test fun restoredConnectionInvalidatesTheOfflineChoice() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value.m5Binding
+            h.restart()
+            h.capabilitiesFailure = serverTimeout()
+            h.pairing.recoverAndRefresh()
+            val candidate = requireNotNull(h.pairing.prepareServerChange("new.example"))
+            h.capabilitiesFailure = null
+            h.pairing.recoverAndRefresh()
+            assertTrue(h.pairing.state.value.pairing is PairingState.Connected)
+            assertNull(h.pairing.state.value.unreachableServerOrigin)
+            assertFalse(h.runtime.switchServerWithoutLogout(candidate, account.publicId, password))
+            assertFalse(h.runtime.signOutDeferred(account.publicId, password))
+            assertTrue(h.logoutJobs.isEmpty())
+            assertEquals(bound, h.settings.settings.value.m5Binding)
+            assertTrue(h.lifecycleCalls.isEmpty())
+        }
+    }
+
+    private fun serverTimeout() = PairingNetworkResult.Failure("server_unavailable",
+        connectionIssue = PairingConnectionIssue(PairingConnectionFailure.TIMEOUT, java.util.UUID.randomUUID().toString()))
+
+    private suspend fun Harness.assertAwaitingNewServer(
+        candidate: ServerChangeCandidate, account: PortableAccountDocument, previous: NonSecretSettings,
+    ) {
+        val state = pairing.state.value
+        assertEquals(candidate.apiOrigin, (state.pairing as PairingState.AwaitingTrust).snapshot.apiOrigin)
+        assertFalse(state.trustConfirmed)
+        assertNull(state.unreachableServerOrigin)
+        assertNull(state.lastUnknownLifecycle)
+        assertNotNull(credentials.read(CredentialJournalSlots.deferredLogout(logoutJobs.single())))
+        assertNull(credentials.read(requireNotNull(previous.activeServerProfileId)))
+        assertNull(settings.settings.value.m5Binding)
+        assertFalse(settings.settings.value.accountSignedOut)
+        assertEquals(account.fields, store.read()?.fields)
+    }
+
+    @Test fun unconfirmedServerChangeKeepsTheOldBindingAndRetriesTheSameLogoutOperation() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            val profile = requireNotNull(bound.activeServerProfileId)
+            val session = requireNotNull(h.credentials.read(profile))
+            val candidate = requireNotNull(h.pairing.prepareServerChange("new.example"))
+            h.lifecycleResult = PairingNetworkResult.Failure("server_unavailable")
+            assertFalse(h.runtime.switchServer(candidate, account.publicId, password))
+            assertEquals("ACCOUNT_SERVER_LOGOUT_UNCONFIRMED", h.runtime.state.value.error)
+            assertEquals(bound, h.settings.settings.value)
+            assertArrayEquals(session, h.credentials.read(profile))
+            session.fill(0)
+            assertTrue(h.pairing.state.value.pairing is PairingState.Connected)
+            assertNull(h.pairing.state.value.pendingLifecycle)
+            val operation = h.lifecycleCalls.single().operationId
+
+            h.lifecycleResult = PairingNetworkResult.Success(Unit)
+            assertFalse(h.runtime.switchServer(candidate, account.publicId, "wrong7!".toCharArray()))
+            assertEquals(1, h.lifecycleCalls.size)
+            assertTrue(h.runtime.switchServer(candidate, account.publicId, password))
+            assertEquals(listOf(operation, operation), h.lifecycleCalls.map { it.operationId })
+            assertEquals(h.lifecycleCalls.first(), h.lifecycleCalls.last())
+            assertEquals(1, h.reauthRequests.size)
+            assertNull(h.pairing.state.value.lastUnknownLifecycle)
+            assertTrue(h.pairing.state.value.pairing is PairingState.AwaitingTrust)
+            assertNull(h.credentials.read(profile))
+            assertFalse(h.settings.settings.value.accountSignedOut)
+        }
+    }
+
+    @Test fun lateServerChangeLogoutCannotDisconnectANewerBinding() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val bound = h.settings.settings.value
+            val profile = requireNotNull(bound.activeServerProfileId)
+            val candidate = requireNotNull(h.pairing.prepareServerChange("new.example"))
+            val replacement = requireNotNull(bound.m5Binding).copy(bindingCommitId = java.util.UUID.randomUUID().toString())
+            h.beforeLifecycleResponse = { h.settings.update(bound.copy(m5Binding = replacement)) }
+            assertFalse(h.runtime.switchServer(candidate, account.publicId, password))
+            assertEquals(1, h.lifecycleCalls.size)
+            assertEquals(replacement, h.settings.settings.value.m5Binding)
+            assertNotNull(h.credentials.read(profile))
+            assertFalse(h.settings.settings.value.accountSignedOut)
+            assertFalse(h.pairing.state.value.pairing is PairingState.AwaitingTrust)
+            assertNull(h.pairing.state.value.pendingLifecycle)
+        }
+    }
+
+    @Test fun removingTheSettingsFormDuringServerChangeStillPublishesTheTrustReview() = runBlocking {
+        withConnectedAccount { h, account, password ->
+            val candidate = requireNotNull(h.pairing.prepareServerChange("new.example"))
+            val form = launch(start = CoroutineStart.LAZY) { h.runtime.switchServer(candidate, account.publicId, password) }
+            h.settings.afterBindingCleared = {
+                form.cancel()
+                yield()
+            }
+            form.start()
+            form.join()
+            assertTrue(form.isCancelled)
+            assertEquals(1, h.lifecycleCalls.size)
+            assertEquals(account.fields, h.store.read()?.fields)
+            assertFalse(h.settings.settings.value.accountSignedOut)
+            assertNull(h.settings.settings.value.activeServerProfileId)
+            assertTrue(h.pairing.state.value.pairing is PairingState.AwaitingTrust)
+            assertFalse(h.pairing.state.value.trustConfirmed)
+            assertTrue(h.gate.isReservedBy(FirstBindCeremonyOwner.M5))
+        }
+    }
+
+    private suspend fun withEnrolledAccount(block: suspend (MockWebServer, Harness, PortableAccountDocument, CharArray) -> Unit) {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture7!".toCharArray()
+            try {
+                assertTrue(h.runtime.create("fixture_user", password))
+                val account = requireNotNull(h.store.read())
+                h.acceptEnrollment(server, account)
+                h.trust()
+                assertTrue(h.runtime.connect(account.publicId, password, register = true))
+                block(server, h, account, password)
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    private suspend fun withConnectedAccount(block: suspend (Harness, PortableAccountDocument, CharArray) -> Unit) {
+        withEnrolledAccount { server, h, account, password ->
+            val requests = server.requestCount
+            val oldProfile = requireNotNull(h.settings.settings.value.activeServerProfileId)
+            h.discover = { PairingNetworkResult.Success(h.alternateServer()) }
+            h.lifecycleResult = PairingNetworkResult.Success(Unit)
+            block(h, account, password)
+            // Only the original server receives the authenticated challenge. No destination login yet.
+            assertEquals(requests + h.reauthRequests.size, server.requestCount)
+            assertTrue(h.reauthRequests.all { it.string("action") == "LOGOUT_CURRENT" })
+            if (!h.rejectReauthentication) {
+                assertEquals(h.lifecycleCalls.map { it.operationId }.toSet(),
+                    h.reauthRequests.map { it.string("operation_id") }.toSet() - h.failedReauthIds)
+            }
+            assertTrue(h.lifecycleProfiles.all { it == oldProfile })
+            h.lifecycleCalls.forEach {
+                assertEquals(LifecycleAction.LOGOUT_CURRENT, it.action)
+                assertNull(it.targetDeviceId)
+                assertNotNull(it.portableAuthorization)
+            }
         }
     }
 
     @Test fun legacyLogoutCannotBypassPortableRootMarkerOrPendingEnrollment() = runBlocking {
         MockWebServer().use { server ->
             server.start()
-            for (guard in listOf("root", "marker", "pending")) {
+            for (guard in listOf("root", "marker", "pending", "admission", "firstBind")) {
                 val h = Harness(server)
                 h.bindLegacy()
                 val bound = h.settings.settings.value
                 when (guard) {
                     "marker" -> h.settings.update(bound.copy(portableAccountId = bound.activeUserId!!.value))
                     "pending" -> h.credentials.write(CredentialJournalSlots.portableEnrollment, "pending".toByteArray())
+                    "admission" -> h.settings.update(bound.copy(m5AdmissionCheckpoint = "pending"))
+                    "firstBind" -> assertTrue(h.gate.reserve(FirstBindCeremonyOwner.SELF_DEVICE_PAIRING))
                     else -> PortableAccountCrypto.create("fixture_owner", "fixture7!".toCharArray()).use { created ->
                         h.credentials.write(CredentialJournalSlots.portableAccount,
                             app.autplay.data.security.SessionCredentialEnvelopeCodec.encode(
@@ -73,6 +1163,7 @@ class PortableAccountRuntimeTest {
                 }
                 h.lifecycleResult = PairingNetworkResult.Success(Unit)
                 assertFalse(guard, h.runtime.confirmLifecycle(RuntimeLifecycleAction.LOGOUT_CURRENT, "", charArrayOf()))
+                assertFalse(h.settings.settings.value.accountSignedOut)
                 assertEquals(bound.m5Binding, h.settings.settings.value.m5Binding)
                 assertTrue(h.lifecycleCalls.isEmpty())
             }
@@ -90,6 +1181,7 @@ class PortableAccountRuntimeTest {
                 assertFalse(h.settings.settings.value.accountSignedOut)
                 assertTrue(h.runtime.signOut())
                 assertTrue(h.settings.settings.value.accountSignedOut)
+                assertTrue(h.logoutJobs.isEmpty())
                 h.restart()
                 assertEquals(before.fields, h.store.read()?.fields)
                 assertFalse(h.runtime.signInLocal("other_owner", password))
@@ -114,6 +1206,7 @@ class PortableAccountRuntimeTest {
             assertEquals(null, signedOut.m5Binding)
             assertEquals(null, h.credentials.read(requireNotNull(bound.activeServerProfileId)))
             assertTrue(h.lifecycleCalls.isEmpty())
+            assertTrue(h.logoutJobs.isEmpty())
         }
     }
 
@@ -303,16 +1396,73 @@ class PortableAccountRuntimeTest {
         lateinit var pairing: ProfilePairingRuntime
         lateinit var runtime: PortableAccountRuntime
         private val serverId = java.util.UUID.randomUUID().toString()
-        private var legacySnapshot: PairingFlowSnapshot? = null
+        var completions = 0
+        fun acceptEnrollment(server: MockWebServer, account: PortableAccountDocument, loseFirstResponse: Boolean = false,
+            loginDeviceId: String? = null) {
+            val device = loginDeviceId ?: java.util.UUID.randomUUID().toString()
+            val session = java.util.UUID.randomUUID().toString()
+            var firstBody: String? = null
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    "/portable-accounts/login-challenge" -> if (loginDeviceId == null) errorResponse("account_authentication_failed")
+                        else json(challenge(account, "LOGIN"))
+                    "/portable-accounts/register-challenge" -> json(challenge(account, "REGISTER"))
+                    "/portable-accounts/complete" -> {
+                        val body = request.body.readUtf8()
+                        if (firstBody == null) firstBody = body
+                        val payload = Json.parseToJsonElement(body).jsonObject["request"]!!.jsonObject
+                        completions++
+                        if (firstBody != body) errorResponse("unexpected_request")
+                        else if (loseFirstResponse && completions == 1) errorResponse("account_server_unavailable")
+                        else json(buildJsonObject {
+                            put("account_id", account.accountId)
+                            put("binding_commit_id", payload.string("binding_commit_id"))
+                            put("device_id", device)
+                            put("session_id", session)
+                            put("session_family_id", session)
+                            put("generation", 0)
+                            put("access_token", "fixture-access")
+                        })
+                    }
+                    "/portable-accounts/current" -> json(buildJsonObject {
+                        put("account", account.fields)
+                        put("public_id", account.publicId)
+                    })
+                    "/portable-accounts/reauth-challenge" -> {
+                        val requestBody = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                        reauthRequests += requestBody
+                        if (request.getHeader("Authorization") != "Bearer fixture-access") errorResponse("unauthorized")
+                        else if (reauthFailure != null) {
+                            failedReauthIds += requestBody.string("operation_id")
+                            runBlocking { requireNotNull(reauthFailure).invoke() }
+                        }
+                        else if (rejectReauthentication) MockResponse().setResponseCode(503).setBody("<html>Unavailable</html>")
+                        else json(challenge(account, "REAUTH") {
+                            put("operation_id", requestBody.string("operation_id"))
+                            put("action", requestBody.string("action"))
+                            put("actor_device_id", device)
+                            put("actor_session_id", requireNotNull(settings.settings.value.m5Binding).sessionId)
+                        })
+                    }
+                    else -> errorResponse("unexpected_request")
+                }
+            }
+        }
+        @Volatile var rejectReauthentication = false
+        @Volatile var reauthFailure: (suspend () -> MockResponse)? = null
+        val failedReauthIds = CopyOnWriteArrayList<String>()
+        val reauthRequests = CopyOnWriteArrayList<JsonObject>()
+        val lifecycleProfiles = mutableListOf<ServerProfileId>()
         val lifecycleCalls = mutableListOf<LifecycleCommand>()
         var lifecycleResult: PairingNetworkResult<Unit> = PairingNetworkResult.Failure("server_unavailable")
+        var capabilitiesFailure: PairingNetworkResult.Failure? = null
+        var beforeLifecycleResponse: suspend () -> Unit = {}
 
         suspend fun bindLegacy() {
             fun uuid() = java.util.UUID.randomUUID().toString()
             val snapshot = PairingFlowSnapshot(uuid(), origin, origin, ServerProfileId(serverId), serverId, 1,
                 hash(keys.spki), app.autplay.domain.UserId(uuid()), app.autplay.domain.DeviceId(uuid()),
                 hash(keys.spki), null, uuid())
-            legacySnapshot = snapshot
             assertTrue(gate.reserve(FirstBindCeremonyOwner.PUBLIC_ACCESS))
             credentials.write(snapshot.serverProfileId, app.autplay.data.security.SessionCredentialEnvelopeCodec.encode(
                 app.autplay.data.security.SessionCredentialEnvelope("pending-account-registration", null, 0,
@@ -326,17 +1476,40 @@ class PortableAccountRuntimeTest {
 
         suspend fun trust() { pairing.startDiscovery(origin).join(); pairing.confirmTrust() }
         fun restart() { gate = FirstBindCeremonyGate(); pairing = pairing(); runtime = runtime() }
-        fun challenge(document: PortableAccountDocument, purpose: String): JsonObject = buildJsonObject {
+        fun challenge(document: PortableAccountDocument, purpose: String, extra: JsonObjectBuilder.() -> Unit = {}): JsonObject = buildJsonObject {
             put("account", document.fields)
             put("challenge", buildJsonObject {
                 put("account_id", document.accountId); put("purpose", purpose)
                 put("server_instance_id", serverId); put("identity_epoch", 1)
                 put("identity_thumbprint_sha256", hash(keys.spki)); put("api_origin", origin); put("stream_origin", origin)
                 put("document_sha256", hash(document.encode())); put("expires_at", Instant.now().plusSeconds(120).toString())
+                extra()
             })
         }
+        val logoutJobs = CopyOnWriteArrayList<UUID>()
+        var failScheduling = false
+        var failListing = false
+        var failCancellation = false
+        val cancellationAttempts = CopyOnWriteArrayList<UUID>()
+        val logoutQueue = object : DeferredLogoutQueue {
+            override suspend fun enqueue(id: UUID) {
+                if (failScheduling) throw IOException("fixture scheduler unavailable")
+                logoutJobs += id
+            }
+            override suspend fun pending(): List<UUID> {
+                if (failListing) throw IOException("fixture queue unavailable")
+                return logoutJobs.toList()
+            }
+            override suspend fun cancel(id: UUID) {
+                cancellationAttempts += id
+                if (failCancellation) throw IOException("fixture cancellation unavailable")
+                logoutJobs.remove(id)
+            }
+        }
         private fun runtime(): PortableAccountRuntime = PortableAccountRuntime(store, settings, credentials, keys,
-            pairing, discovery, gate, { PortableAccountPort(it, credentials) }, "Fixture phone", "fixture-1")
+            pairing, discovery, gate, { PortableAccountPort(it, credentials,
+                M5SessionRotationClient(SettingsM5RotationContextResolver(settings), keys)) }, "Fixture phone", "fixture-1",
+            deferredLogouts = logoutQueue)
         private fun pairing(): ProfilePairingRuntime = ProfilePairingRuntime(
             CoroutineScope(Dispatchers.Unconfined), settings, credentials, keys, discovery,
             M5BindingMaterializationCoordinator(settings, credentials, keys, object : M5LocalIntentMaterializer {
@@ -344,16 +1517,23 @@ class PortableAccountRuntimeTest {
                 override suspend fun materialize(binding: ClientEventBinding, localChangeId: LocalId, eventId: LocalId, materializedAtMs: Long): LocalId = error("unexpected materialization")
             }), "Fixture phone", {}, allowUnsafeDevelopmentHttp = true, firstBindGate = gate,
         )
-        private val discovery = object : ProfilePairingPort {
-            override suspend fun discovery(apiOrigin: String) = PairingNetworkResult.Success(DiscoveryDocument(
+        fun alternateServer() = DiscoveryDocument(
+            TrustedServerIdentity(java.util.UUID.randomUUID().toString(), 1, hash(keys.spki)), "New server",
+            "https://api.new.example", "https://music.new.example", setOf(1), Instant.now().plusSeconds(300), keys.spki.copyOf(),
+        )
+        var discover: suspend (String) -> PairingNetworkResult<DiscoveryDocument> = {
+            PairingNetworkResult.Success(DiscoveryDocument(
                 TrustedServerIdentity(serverId, 1, hash(keys.spki)), "Fixture", origin, origin, setOf(1), Instant.now().plusSeconds(300), keys.spki.copyOf()))
+        }
+        private val discovery = object : ProfilePairingPort {
+            override suspend fun discovery(apiOrigin: String) = discover(apiOrigin)
             override suspend fun capabilities(profileId: ServerProfileId, snapshot: PairingFlowSnapshot): PairingNetworkResult<CapabilityDocument> =
-                legacySnapshot?.let {
+                capabilitiesFailure ?: snapshot.let {
                     PairingNetworkResult.Success(CapabilityDocument(CapabilityState(
                         TrustedServerIdentity(serverId, 1, hash(keys.spki)), requireNotNull(it.expectedUserId),
                         requireNotNull(it.expectedDeviceId), 1, 1, System.currentTimeMillis() + 300_000, emptySet()),
                         "fixture".toByteArray(), "1".repeat(64)))
-                } ?: PairingNetworkResult.Failure("unused")
+                }
             override suspend fun exchange(request: EnrollmentExchangeCommand) = PairingNetworkResult.Failure("unused")
             override suspend fun createInvitation(profileId: ServerProfileId, operationId: String, expiresInSeconds: Int) = PairingNetworkResult.Failure("unused")
             override suspend fun cancelInvitation(profileId: ServerProfileId, invitationId: String, operationId: String) = PairingNetworkResult.Failure("unused")
@@ -361,7 +1541,9 @@ class PortableAccountRuntimeTest {
             override suspend fun devices(profileId: ServerProfileId) = PairingNetworkResult.Failure("unused")
             override suspend fun sessions(profileId: ServerProfileId) = PairingNetworkResult.Failure("unused")
             override suspend fun lifecycle(profileId: ServerProfileId, command: LifecycleCommand): PairingNetworkResult<Unit> {
+                lifecycleProfiles += profileId
                 lifecycleCalls += command
+                beforeLifecycleResponse()
                 return lifecycleResult
             }
         }
@@ -370,12 +1552,26 @@ class PortableAccountRuntimeTest {
 
     private class MemorySettings : NonSecretSettingsStore {
         override val settings = MutableStateFlow(NonSecretSettings())
-        override suspend fun update(settings: NonSecretSettings) { this.settings.value = settings }
+        var afterBindingPublished: (suspend () -> Unit)? = null
+        var afterBindingCleared: (suspend () -> Unit)? = null
+        override suspend fun update(settings: NonSecretSettings) {
+            val cleared = this.settings.value.m5Binding != null && settings.m5Binding == null
+            this.settings.value = settings
+            if (settings.m5Binding != null) afterBindingPublished?.also { afterBindingPublished = null }?.invoke()
+            if (cleared) afterBindingCleared?.also { afterBindingCleared = null }?.invoke()
+        }
     }
     private class MemoryCredentials : CredentialStore {
         private val values = ConcurrentHashMap<ServerProfileId, ByteArray>()
         var failNextRootWrite = false
-        override suspend fun read(profileId: ServerProfileId): ByteArray? = values[profileId]?.copyOf()
+        var failNextEnrollmentClear = false
+        var nextEnrollmentRead: (suspend () -> Unit)? = null
+        override suspend fun read(profileId: ServerProfileId): ByteArray? {
+            if (profileId == CredentialJournalSlots.portableEnrollment) {
+                nextEnrollmentRead?.also { nextEnrollmentRead = null }?.invoke()
+            }
+            return values[profileId]?.copyOf()
+        }
         override suspend fun write(profileId: ServerProfileId, material: ByteArray) {
             if (profileId == CredentialJournalSlots.portableAccount && failNextRootWrite) {
                 failNextRootWrite = false
@@ -383,18 +1579,32 @@ class PortableAccountRuntimeTest {
             }
             values.put(profileId, material.copyOf())?.fill(0)
         }
-        override suspend fun clear(profileId: ServerProfileId) { values.remove(profileId)?.fill(0) }
+        override suspend fun clear(profileId: ServerProfileId) {
+            if (profileId == CredentialJournalSlots.portableEnrollment && failNextEnrollmentClear) {
+                failNextEnrollmentClear = false
+                throw IOException("fixture journal cleanup interrupted")
+            }
+            values.remove(profileId)?.fill(0)
+        }
         override suspend fun hasPublicAccessPendingRegistration(): Boolean = false
     }
     private class Keys : M5DeviceKeyStore {
-        val spki: ByteArray = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair().public.encoded
+        val pair = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
+        val spki: ByteArray = pair.public.encoded
         override fun ensure(alias: String) = Unit
         override fun delete(alias: String) = Unit
         override fun publicKeySpki(alias: String): ByteArray = spki.copyOf()
         override fun publicKeyThumbprintSha256(alias: String): String = hash(spki)
-        override fun signP1363(alias: String, domainSeparator: String, payloadSha256: ByteArray): ByteArray = error("unused device signing")
+        override fun signP1363(alias: String, domainSeparator: String, payloadSha256: ByteArray): ByteArray =
+            Signature.getInstance("SHA256withECDSAinP1363Format").run {
+                initSign(pair.private)
+                update(domainSeparator.toByteArray(Charsets.US_ASCII))
+                update(payloadSha256)
+                sign()
+            }
     }
     private companion object {
+        val dayMs = Duration.ofDays(1).toMillis()
         fun json(value: JsonObject): MockResponse = MockResponse().setHeader("Content-Type", "application/json").setBody(value.toString())
         fun errorResponse(code: String): MockResponse = json(buildJsonObject {
             put("error", buildJsonObject { put("code", code) })

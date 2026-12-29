@@ -1,5 +1,6 @@
 package app.autplay.application.profilepairing
 
+import app.autplay.data.security.SessionRotationUnavailable
 import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
 import java.time.Instant
@@ -27,6 +28,25 @@ sealed interface PairingNetworkResult<out T> {
 
 enum class PairingConnectionFailure { DNS, TLS, TIMEOUT, TRANSPORT, HTTP, RESPONSE }
 
+internal fun Int.isUnavailableStatus() = this == 408 || this in 502..504
+
+internal fun java.io.IOException.isServerUnreachable() = when (this) {
+    is SessionRotationUnavailable -> status.isUnavailableStatus()
+    is java.net.UnknownHostException, is java.net.SocketException,
+    is java.io.InterruptedIOException, is java.io.EOFException -> true
+    // OkHttp can wrap EOF when the peer disconnects before sending response headers.
+    else -> javaClass == java.io.IOException::class.java && cause is java.io.EOFException
+}
+
+/** Never infer an outage solely from a rejected credential or an invalid server response. */
+internal fun PairingNetworkResult.Failure.isServerUnavailable(): Boolean {
+    val issue = connectionIssue ?: return false
+    if (issue.status != null && issue.status !in 200..299) return issue.status.isUnavailableStatus()
+    // A 2xx header can arrive before a timeout while reading the logout receipt.
+    return issue.failure == PairingConnectionFailure.DNS || issue.failure == PairingConnectionFailure.TIMEOUT ||
+        issue.failure == PairingConnectionFailure.TRANSPORT
+}
+
 data class PairingConnectionIssue(
     val failure: PairingConnectionFailure,
     val requestId: String,
@@ -47,7 +67,8 @@ data class DeviceSummary(
     val current: Boolean,
     val registered: String? = null,
     val lastSeenAtMs: Long? = null,
-    val authorizationCount: Int = 0,
+    /** Null when the session list is unavailable. Zero means no active sessions were returned. */
+    val authorizationCount: Int? = null,
 )
 data class SessionSummary(val sessionId: String, val deviceId: DeviceId, val generation: Long, val current: Boolean)
 data class LifecycleCommand(val action: LifecycleAction, val operationId: String, val targetDeviceId: DeviceId? = null, val reasonCode: String? = null, val portableAuthorization: String? = null) {

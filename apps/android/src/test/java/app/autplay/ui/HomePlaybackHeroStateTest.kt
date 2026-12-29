@@ -1,5 +1,9 @@
 package app.autplay.ui
 
+import app.autplay.application.playback.ActiveQueueContext
+import app.autplay.application.playback.ArtistPlayback
+import app.autplay.application.recommendation.AlbumWave
+import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.playback.presentation.PlaybackControlGate
 import app.autplay.playback.presentation.PlaybackControlLockReason
@@ -10,6 +14,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HomePlaybackHeroStateTest {
+    @Test fun unfamiliarFilterFollowsThePlayingEntryAndSurvivesPause() {
+        val session = PersonalWaveSession.start("GENERAL").copy(unfamiliarOnly = true)
+        val queue = ActiveQueueContext.Loaded(session.id.value, "entry", "USER", session.queueContext(null))
+        fun active(context: ActiveQueueContext, playing: Boolean = false) = buildHomePlaybackHeroUiState(
+            homeState(null), PlaybackPresentationState(mediaId = "entry", context = context, isPlaying = playing),
+            null, false,
+        ).unfamiliarOnly
+        assertTrue(active(queue, playing = true))
+        assertTrue(active(queue))
+        assertFalse(active(queue.copy(queueType = "LIBRARY")))
+        assertFalse(active(queue.copy(currentEntryId = "other")))
+        assertFalse(active(queue.copy(sourceContextId = session.copy(unfamiliarOnly = false).queueContext(null))))
+        assertFalse(active(ActiveQueueContext.Loading))
+    }
+
+    @Test fun onlyMatchingNamedSourcesOfferReturnEvenWhenPausedOrControlsAreLocked() {
+        val album = AlbumWave("Record", "Performer")
+        val contexts = listOf(
+            "USER" to PersonalWaveSession.start("GENERAL", album = album).queueContext(null),
+            "USER" to PersonalWaveSession.start("GENERAL", genre = "mue:aggressive+genre:rock").queueContext(null),
+            "LIBRARY" to ArtistPlayback("id", "Artist", true).source(),
+            "LIBRARY" to ArtistPlayback("id", "Artist", false).source(),
+        )
+        for ((type, source) in contexts) for (playing in listOf(true, false)) {
+            val queue = ActiveQueueContext.Loaded("queue", "entry", type, source)
+            fun hero(context: ActiveQueueContext) = buildHomePlaybackHeroUiState(homeState(null),
+                PlaybackPresentationState(mediaId = "entry", context = context, isPlaying = playing), null, false)
+            assertTrue(hero(queue).offersWaveReturn)
+            assertFalse(hero(queue.copy(currentEntryId = "new")).offersWaveReturn)
+            assertFalse(hero(queue.copy(queueType = "WAVE")).offersWaveReturn)
+            assertFalse(hero(queue.copy(sourceContextId = null)).offersWaveReturn)
+            val personal = PersonalWaveSession.start("GENERAL").queueContext(null)
+            assertFalse(hero(queue.copy(queueType = "USER", sourceContextId = personal)).offersWaveReturn)
+        }
+    }
+
     @Test
     fun fallbackLikeReflectsStoredPreferenceBeforePlaybackStarts() {
         val home = homeState(HomeContinueUiItem("fallback", "Title", "Artist", "0:00"))

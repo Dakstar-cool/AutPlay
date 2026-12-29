@@ -1,0 +1,31 @@
+<resources>
+    <string name="moments_first">Откройте трек в плеере и нажмите «Сохранить момент», чтобы добавить первый отрывок.</string>
+    <string name="moments_first_list">Создайте плейлист для этого момента.</string>
+    <string name="moments_working">Подождите…</string>
+    <string name="moments_loading_list">Загружаем плейлист…</string>
+    <string name="moments_continuous_hint">Следующий момент начнётся сразу.</string>
+    <string name="moments_interval_hint">Следующий момент начнётся после отдыха от 1 до 3 600 секунд.</string>
+    <string name="moments_manual_hint">Чтобы начать следующий момент, нажмите «Воспроизвести».</string>
+    <string name="moments_next_ready">Следующий момент готов. Нажмите «Воспроизвести».</string>
+    <string name="moments_starting_next">Готовим следующий момент…</string>
+    <string name="moments_choose_action">Выбрать плейлист</string>
+    <string name="moments_bounds">%1$s – %2$s</string>
+    <string name="moments_menu">Действия с отрывком «%1$s», %2$s</string>
+    <string name="moments_now_playing">Сейчас звучит</string>
+    <string name="moments_missing">Исходной записи нет в этой медиатеке.</string>
+    <string name="moments_preview_loading">Готовим отрывок…</string>
+    <string name="moments_preview_position">Позиция · %1$s</string>
+    <string name="moments_stop_action">Остановить</string>
+    <string name="moments_mode_action">Изменить плейлист и режим воспроизведения</string>
+    <string name="moments_reorder">Изменить порядок</string>
+    <string name="moments_drag">Переместить отрывок «%1$s», %2$s</string>
+    <string name="moments_remove_entry">Удалить отрывок «%1$s», %2$s</string>
+    <string name="moments_replace_range">Запись изменилась. Выберите новый участок перед сохранением.</string>
+    <string name="moments_duration">Длительность · %1$s</string>
+    <plurals name="moments_count">
+        <item quantity="one">%1$d отрывок</item>
+        <item quantity="few">%1$d отрывка</item>
+        <item quantity="many">%1$d отрывков</item>
+        <item quantity="other">%1$d отрывка</item>
+    </plurals>
+</resources>

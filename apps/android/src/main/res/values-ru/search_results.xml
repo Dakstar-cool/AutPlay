@@ -1,0 +1,15 @@
+<resources>
+    <string name="search_open_artist">Открыть треки исполнителя %1$s</string>
+    <string name="search_artist_catalog_actions">Другие действия в каталоге</string>
+    <string name="search_artist_catalog_tracks">Треки · %1$s</string>
+    <string name="search_artist_catalog_albums">Альбомы · %1$s</string>
+    <string name="search_numbered_item">%1$d. %2$s</string>
+    <string name="search_show_editions">Издания (%1$d)</string>
+    <string name="search_hide_editions">Скрыть издания (%1$d)</string>
+    <string name="search_edition_library">Открыть в медиатеке</string>
+    <string name="search_edition_catalog">Открыть в каталоге</string>
+    <string name="search_edition_local_label">Медиатека</string>
+    <string name="search_edition_catalog_label">Каталог</string>
+    <string name="search_edition_more">Другие способы открыть издание</string>
+    <string name="search_use_source">Выбрать источник %1$s</string>
+</resources>

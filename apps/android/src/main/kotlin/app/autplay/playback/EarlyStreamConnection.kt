@@ -126,11 +126,6 @@ internal class EarlyStreamConnection(
         val authorized = chain.request().newBuilder()
         for ((key, value) in granted) authorized.header(key, value)
         sending = true
-        val response = chain.proceed(authorized.build())
-        // OkHttp can follow a 503 with Retry-After: 0 even when connection retries
-        // are disabled. Let Media3 apply the existing policy to the original 503.
-        return if (response.code == 503 && response.header("Retry-After")?.toIntOrNull() == 0) {
-            response.newBuilder().removeHeader("Retry-After").build()
-        } else response
+        return chain.proceed(authorized.build())
     }
 }

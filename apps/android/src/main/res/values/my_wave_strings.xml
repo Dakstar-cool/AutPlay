@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="home_unfamiliar_wave">Unfamiliar</string>
+    <string name="home_unfamiliar_wave_start">Play unfamiliar tracks in My Wave</string>
+    <string name="home_unfamiliar_wave_loading">Finding tracks…</string>
+    <string name="home_unfamiliar_wave_empty">No matching unfamiliar tracks are available yet.</string>
+    <string name="home_unfamiliar_wave_unavailable">Couldn’t start unfamiliar tracks. Check your connection to Sona and try again.</string>
     <string name="home_my_wave_locked">Wait for the player to be ready or leave Listen together.</string>
     <string name="home_my_wave_empty">No playable music right now. Add a local track, download music, or connect to your server.</string>
     <string name="home_my_wave_syncing">Your library is syncing. Try playback again when the first tracks appear.</string>

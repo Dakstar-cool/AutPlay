@@ -15,10 +15,12 @@ from fastapi import FastAPI
 from starlette.responses import Response
 
 from autplay.adapters.filesystem.vault import FilesystemVaultStorage
+from autplay.adapters.postgresql.diagnostic_history import PostgresDiagnosticStore
 from autplay.adapters.postgresql.runtime_database import create_runtime_engine
 from autplay.application.auth import AuthService
 from autplay.entrypoints.auth_http import bearer_authentication
 from autplay.ports.vault import VaultStorage
+from autplay.runtime.diagnostic_history import DiagnosticRecorder, recording
 from autplay.runtime.http import RequestRuntimeMiddleware, install_error_handlers
 from autplay.runtime.logging import configure_json_logging
 from autplay.runtime.metrics import RuntimeMetrics
@@ -124,7 +126,8 @@ def create_stream_app(
         elif process_gateway is not None:
             process_gateway.coordinator.start()
         try:
-            yield
+            async with recording(runtime_metrics.recorder):
+                yield
         finally:
             if resource_runtime is not None:
                 application.state.unconfirmed_resource_io = await resource_runtime.shutdown()
@@ -186,6 +189,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             settings,
             lookup=build_stream_lookup(engine),
             auth_service=build_stream_auth_service(settings, engine),
+            metrics=RuntimeMetrics(recorder=DiagnosticRecorder(PostgresDiagnosticStore(engine))),
         )
         uvicorn.run(
             app,

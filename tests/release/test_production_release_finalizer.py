@@ -366,6 +366,6 @@ def test_finalizer_rejects_dirty_source_before_creating_output(
 def test_repository_alembic_inventory_has_one_expected_head() -> None:
     identity = finalizer._alembic_identity()
 
-    assert identity["head"] == "0099_portable_kinds"
-    assert identity["revision_count"] == 101
-    assert identity["head_revision_path"].endswith("0099_portable_kinds.py")
+    assert identity["head"] == "0100_diagnostic_history"
+    assert identity["revision_count"] == 102
+    assert identity["head_revision_path"].endswith("0100_diagnostic_history.py")

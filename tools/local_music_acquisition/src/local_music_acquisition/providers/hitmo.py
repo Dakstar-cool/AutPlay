@@ -32,6 +32,7 @@ from playwright.async_api import Error as _PlaywrightError
 from playwright.async_api import TimeoutError as _PlaywrightTimeoutError
 from playwright.async_api import async_playwright as _async_playwright
 
+from .. import network_budget as _network_budget
 from ..acoustic_gate import EXCHANGE as _EXCHANGE
 from ..acoustic_gate import check_candidate as _check_candidate
 from ..acoustic_gate import current_check as _current_check
@@ -365,6 +366,9 @@ def _validate_arguments(
     if browser not in {"http", "firefox", "edge", "cdp"}:
         raise _HitmoError("browser_invalid")
     _validate_cdp_endpoint(cdp_endpoint)
+    if download and browser != "http" and _network_budget.enabled():
+        # A browser saves the entire attachment before returning any bytes to us.
+        raise _network_budget.BudgetUnavailable()
 
 
 def _validate_cdp_endpoint(value: str) -> None:

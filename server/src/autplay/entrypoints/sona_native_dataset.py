@@ -31,6 +31,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--train-end", type=_boundary, required=True)
     parser.add_argument("--validation-end", type=_boundary, required=True)
+    parser.add_argument(
+        "--r15",
+        action="store_true",
+        help="Inspect only V2 captures matching the configured UTC history start.",
+    )
     parser.add_argument("--excluded-events-file", type=Path)
     args = parser.parse_args(arguments)
     engine = None
@@ -44,6 +49,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 raise NativeDatasetRejected("EXCLUSION_FILE_INVALID")
             excluded = frozenset(UUID(item) for item in raw)
         settings = load_api_settings()
+        history_start = None
+        if args.r15:
+            if settings.native_history_start_utc is None:
+                raise NativeDatasetRejected("HISTORY_START_REQUIRED")
+            history_start = datetime.fromisoformat(settings.native_history_start_utc)
         ledger = build_training_consent_ledger(settings)
         if ledger is None:
             raise NativeDatasetRejected("INDEPENDENT_LEDGER_REQUIRED")
@@ -71,6 +81,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 train_end_ms=args.train_end,
                 validation_end_ms=args.validation_end,
                 excluded_event_ids=excluded,
+                history_start=history_start,
             )
             session.rollback()
         if ledger.read() != history:

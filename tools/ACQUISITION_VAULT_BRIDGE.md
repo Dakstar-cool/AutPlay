@@ -13,6 +13,13 @@ to its Vault and checkpoint directories. Do not expose download directories thro
 python acquisition_vault_bridge.py --root /music --state /checkpoints --owner OWNER_UUID --provision-device
 ```
 
+For [personal new releases](../docs/operations/ARTIST_RELEASES.md), append
+`--personal-releases vault` to the owner's existing continuous bridge command.
+`--personal-releases metadata` refreshes the same catalogues without queueing audio.
+The default is `off`. The bridge does not install a client or schedule a phone download.
+Keep each owner's checkpoint directory private and separate. The optional Jamendo ID
+must be readable by the bridge itself as well as by the API.
+
 Android playlist imports enqueue catalog requests after the recipient syncs the playlist.
 Confirmed external playlist and favorites imports queue one request per named track as part of
 saving the collection. A track shared by multiple imports for the same account has one request.

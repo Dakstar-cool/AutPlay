@@ -1,6 +1,7 @@
 package app.autplay.data.network
 
 import okhttp3.Dispatcher
+import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import java.time.Duration
 
@@ -32,4 +33,14 @@ fun OkHttpClient.withAutPlayRedirectPolicy(): OkHttpClient =
     newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
+        .apply {
+            if (SonaVersionHeader !in this@withAutPlayRedirectPolicy.interceptors) {
+                addInterceptor(SonaVersionHeader)
+                val original = this@withAutPlayRedirectPolicy.eventListenerFactory
+                eventListenerFactory { call ->
+                    val listener = original.create(call)
+                    if (listener === EventListener.NONE) SonaNetworkRelay.forCall(call) else listener
+                }
+            }
+        }
         .build()

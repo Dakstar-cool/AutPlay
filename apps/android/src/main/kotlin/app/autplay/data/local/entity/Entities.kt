@@ -438,6 +438,7 @@ data class QueueEntryEntity(
     @ColumnInfo(name = "recommendation_attribution_json") val recommendationAttributionJson: String? = null,
     val moment: String? = null,
     @ColumnInfo(name = "automatic", defaultValue = "0") val automatic: Boolean = false,
+    @ColumnInfo(name = "wave_path") val wavePath: String? = null,
 )
 
 /** No bearer token, URL or media bytes are persisted in Wave state. */

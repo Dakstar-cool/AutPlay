@@ -111,6 +111,10 @@ def test_d01_refresh_is_private_p3_and_reuses_the_same_approval(
         uuid4(),
         "Track 0",
         artist="Artist",
+        artist_members=(
+            {"mbid": str(artist), "name": "Artist"},
+            {"mbid": str(joint), "name": "Joint"},
+        ),
         release_id=release,
         recording_id=recording,
         release_date=now.date().isoformat(),

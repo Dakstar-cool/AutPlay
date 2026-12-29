@@ -12,12 +12,14 @@ from uuid import UUID
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from psycopg import Error as PostgresError
 from sqlalchemy import event, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from autplay.adapters.portable_account_crypto import canonical_request, validate_account_document
 from autplay.domain.auth import (
+    AccessAuthenticationUnavailableError,
     AccessTokenClaims,
     AccountRole,
     InvalidAccessTokenError,
@@ -25,6 +27,8 @@ from autplay.domain.auth import (
     Principal,
 )
 from autplay.domain.device_compatibility import DeviceCompatibilityError, NegotiationIdentity
+from autplay.domain.sync_binding_v2 import SyncBindingV2Error
+from autplay.runtime.database_failures import transient_database_failure
 
 from .device_platform_evidence import has_v2_key_evidence_conflict
 from .models.account import DeviceRow, UserAccountRow, UserSessionRow
@@ -154,8 +158,13 @@ class SqlAlchemyPortableAccessReader:
                     event.remove(connection, "before_cursor_execute", budget.before_statement)
         except InvalidAccessTokenError:
             raise
+        except SyncBindingV2Error as error:
+            if error.code == "sync_binding_unavailable" and error.status == 503:
+                raise AccessAuthenticationUnavailableError from None
+        except (SQLAlchemyError, PostgresError) as error:
+            if transient_database_failure(error) is not None:
+                raise AccessAuthenticationUnavailableError from None
         except (
-            SQLAlchemyError,
             DeviceCompatibilityError,
             ValueError,
             TypeError,

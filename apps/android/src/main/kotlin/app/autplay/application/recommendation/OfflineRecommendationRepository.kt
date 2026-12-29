@@ -349,8 +349,12 @@ class OfflineRecommendationRepository(
         if (cursor.deviceId != binding.deviceId.value ||
             database.journalDao().lineageById(cursor.journalLineageId)?.userId != binding.userId.value) return this
         val dao = database.recommendationPackDao()
-        val artists = recommendedReleaseArtists(recommendationSections.values.flatten(),
-            dao.releaseArtistActivity(profile, nowMs - 30L * 86_400_000, nowMs))
+        // Account history can contain the very same listens as the local profile. Use one authoritative source.
+        val account = database.portableAccountDao()
+        val owner = binding.userId.value
+        val totals = if (account.historyAvailable(owner, profile)) account.releaseArtistTotals(owner, nowMs)
+            else database.historyDao().releaseArtistTotals(profile, nowMs)
+        val artists = recommendedReleaseArtists(totals)
         if (artists.isEmpty()) return this
         val today = java.time.Instant.ofEpochMilli(nowMs).atZone(java.time.ZoneId.systemDefault()).toLocalDate()
         val releases = dao.recentRelevantReleases(profile, binding.userId.value, today.minusDays(6).toString(), today.toString())

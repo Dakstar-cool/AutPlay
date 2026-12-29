@@ -73,6 +73,33 @@ class OfflineRecommendationPackTest {
     }
 
     @Test
+    fun contributionRankCanReachTheServerCandidateLimitIndependentlyOfItemRank() {
+        fun decode(itemRank: Int, contributionRank: Int) = OfflineRecommendationPackCodec.decode(
+            entity(payload(itemCount = 1, itemRank = itemRank, relatedLikesRank = contributionRank)),
+            BINDING,
+            NOW,
+        )
+
+        val item = decode(itemRank = 1000, contributionRank = 1024).items.single()
+        assertEquals(1000, item.sourceRank)
+        assertEquals(1, item.packPosition)
+        assertEquals("RELATED_ARTIST_RELEASE_METADATA", item.reasonCode)
+        assertEquals(listOf(item.reasonCode), item.reasonCodes)
+        val contribution = item.contributions.single()
+        assertEquals("related_likes", contribution.sourceKey)
+        assertEquals(1024, contribution.sourceRank)
+
+        for (invalidRank in listOf(0, 1025)) {
+            assertCode(OfflinePackErrorCode.PAYLOAD_BOUNDS_EXCEEDED) {
+                decode(itemRank = 1, contributionRank = invalidRank)
+            }
+        }
+        assertCode(OfflinePackErrorCode.PAYLOAD_BOUNDS_EXCEEDED) {
+            decode(itemRank = 1001, contributionRank = 1)
+        }
+    }
+
+    @Test
     fun localRerankIsDeterministicFiltersHardSignalsAndRetainsSourceRank() {
         val decoded = OfflineRecommendationPackCodec.decode(entity(payload(itemCount = 6)), BINDING, NOW)
         val items = decoded.items.associateBy(OfflinePackItem::sourceRank)
@@ -174,9 +201,21 @@ class OfflineRecommendationPackTest {
         expiresAtMs = expiresAtMs,
     )
 
-    private fun payload(itemCount: Int, expiresAtMs: Long = EXPIRES, requestLimit: Int = itemCount.coerceAtMost(100)): String {
+    private fun payload(
+        itemCount: Int,
+        expiresAtMs: Long = EXPIRES,
+        requestLimit: Int = itemCount.coerceAtMost(100),
+        itemRank: Int? = null,
+        relatedLikesRank: Int? = null,
+    ): String {
+        val reason = if (relatedLikesRank == null) "AFFINITY" else "RELATED_ARTIST_RELEASE_METADATA"
         val items = (1..itemCount).joinToString(",") { rank ->
-            """{"offline_pack_id":"$PACK","recording_id":"${uuid(100 + rank)}","source_rank":$rank,"pack_position":$rank,"section":"for_you","score":${100 - rank}.0,"reason_code":"AFFINITY","reason_codes":["AFFINITY"],"contributions":[{"source_key":"library_affinity","source_version":"1","source_rank":$rank,"raw_score":${100 - rank}.0,"provenance":{"kind":"explicit"}}]}"""
+            val contribution = if (relatedLikesRank == null) {
+                """{"source_key":"library_affinity","source_version":"1","source_rank":$rank,"raw_score":${100 - rank}.0,"provenance":{"kind":"explicit"}}"""
+            } else {
+                """{"source_key":"related_likes","source_version":"1","source_rank":$relatedLikesRank,"raw_score":0.1,"provenance":{"artist_affinity":true,"release_affinity":false}}"""
+            }
+            """{"offline_pack_id":"$PACK","recording_id":"${uuid(100 + rank)}","source_rank":${itemRank ?: rank},"pack_position":$rank,"section":"for_you","score":${100 - rank}.0,"reason_code":"$reason","reason_codes":["$reason"],"contributions":[$contribution]}"""
         }
         val raw = """{"payload_version":1,"offline_pack_id":"$PACK","recommendation_request_id":"$REQUEST","user_id":"$USER","device_id":"$DEVICE","pipeline":{"key":"cpu_baseline","version":"cpu-v1","manifest_sha256":"${"a".repeat(64)}"},"input_snapshot_sha256":"${"b".repeat(64)}","catalog_snapshot":7,"availability_snapshot":"availability-7","created_at_ms":$CREATED,"expires_at_ms":$expiresAtMs,"request":{"schema_version":1,"canonicalization_version":1,"surface":"home","context":"GENERAL","limit":$requestLimit,"exploration":0.1,"seed":42,"shadow":false},"items":[$items]}"""
         return JsonCanonicalizer(raw).encodedString

@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from threading import Event
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4, uuid7
 
@@ -27,11 +28,13 @@ from autplay.adapters.postgresql.sona_native_dataset import audit_native_dataset
 from autplay.application.recommendations import (
     RecommendationService,
     StaticRecommendationVersionRegistry,
+    baseline_pipeline_definition,
 )
 from autplay.application.sona_shadow import recommendation_ranking_document
 from autplay.application.sync import SyncService, _aggregate, _server_event
 from autplay.domain.recommendations import JsonValue, RecommendationQuery, RecommendationSurface
-from autplay.domain.training_consent import TrainingConsentEvidenceError
+from autplay.domain.training_consent import TrainingConsentEvidenceError, TrainingConsentHistory
+from autplay.entrypoints import sona_native_dataset as native_cli
 from psycopg import Connection
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -55,15 +58,24 @@ from .test_training_consent import pair as pair
 
 
 def _runtime(
-    pair: PairingHarness, *, enabled: bool = True, history_start: datetime | None = None
+    pair: PairingHarness,
+    *,
+    enabled: bool = True,
+    history_start: datetime | None = None,
+    cpu_version: str = "1",
+    policy: str = "1",
 ) -> tuple[RecommendationService, SqlAlchemySonaNativeCapture]:
     sessions = sessionmaker(pair.engine, expire_on_commit=False)
     capture = SqlAlchemySonaNativeCapture(service(pair), history_start=history_start)
-    runtime = SqlAlchemyRecommendationRuntime(sessions, native_capture=capture if enabled else None)
+    runtime = SqlAlchemyRecommendationRuntime(
+        sessions,
+        native_capture=capture if enabled else None,
+        snapshot_policy_version=policy,
+    )
     return RecommendationService(
         snapshots=runtime,
         traces=runtime,
-        registry=StaticRecommendationVersionRegistry(),
+        registry=StaticRecommendationVersionRegistry(baseline_pipeline_definition(cpu_version)),
         ids=uuid7,
         clock=lambda: datetime.now(UTC),
         packs=SqlAlchemyOfflinePackRepository(runtime),
@@ -216,6 +228,7 @@ def test_original_inputs_and_all_surfaces_are_collected(
 
 def test_history_start_is_inclusive_and_never_rewrites_prior_facts(pair: PairingHarness) -> None:
     service(pair).decide(pair.actor, command(pair, "GRANTED"))
+    _track(pair)
     prior = _fact(pair, proven=False)
     current = _fact(pair, sequence=2)
     with Session(pair.engine) as db, db.begin():
@@ -264,6 +277,150 @@ def test_history_start_is_inclusive_and_never_rewrites_prior_facts(pair: Pairing
     counts = report["rejection_counts"]
     assert isinstance(counts, dict) and counts["SCOPED_HISTORY_REVIEW_REQUIRED"] == 1
     assert report["training_started"] is False
+    with Session(pair.engine) as session:
+        session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        restricted = audit_native_dataset(
+            session,
+            consent=service(pair),
+            history=pair.consent_ledger.read(),
+            train_end_ms=int((start + timedelta(days=10)).timestamp() * 1000),
+            validation_end_ms=int((start + timedelta(days=20)).timestamp() * 1000),
+            history_start=start,
+        )
+    assert restricted["scope_verified"] == restricted["capture_count"] == 1
+    assert restricted["closed_test_windows"] == 0
+    assert restricted["capture_decode_rejections"] == {"HISTORY_SCOPE_MISMATCH": 1}
+    assert restricted["rejection_counts"] == {"SCOPED_HISTORY_REVIEW_REQUIRED": 1}
+    assert restricted["model_comparison_started"] is restricted["quality_eligible"] is False
+    assert str(pair.actor.user_id) not in str(restricted)
+    assert _documents(pair) == docs
+
+
+@pytest.mark.parametrize(
+    ("cpu", "policy"),
+    [("5", "6"), ("6", "7"), ("7", "8"), ("8", "9"), ("8", "10"), ("9", "11"), ("10", "11")],
+)
+def test_r15_cli_counts_scoped_baseline_and_discards_report_if_consent_changes(
+    pair: PairingHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cpu: str,
+    policy: str,
+) -> None:
+    service(pair).decide(pair.actor, command(pair, "GRANTED"))
+    _track(pair)
+    start = datetime.now(UTC).replace(microsecond=0) - timedelta(days=30)
+    recommendations, _ = _runtime(pair, history_start=start, cpu_version=cpu, policy=policy)
+    recommendations.recommend(RecommendationQuery(pair.actor.user_id, RecommendationSurface.HOME))
+    before = _documents(pair)
+    assert before[0]["input_snapshot"]["schema_version"] == int(policy)
+    if policy in {"9", "10", "11"}:
+        assert (
+            before[0]["input_snapshot"]["selection_policy"]
+            == {
+                "9": "related_likes_v9",
+                "10": "balanced_liked_rotation_v10",
+                "11": "audio_similarity_v11",
+            }[policy]
+        )
+    if cpu != "5":
+        assert before[0]["input_snapshot"]["owner_organic_play_count"] == 0
+    [track] = before[0]["input_snapshot"]["tracks"]
+    for field in ("other_artist_likes", "other_release_likes"):
+        if policy in {"9", "10", "11"}:
+            assert track[field] == 0
+        else:
+            assert field not in track
+    for field in ("audio_similarity_ppm", "audio_profile"):
+        if policy == "11":
+            assert track[field] is None
+        else:
+            assert field not in track
+    settings = SimpleNamespace(
+        native_history_start_utc=start.isoformat().replace("+00:00", "Z"),
+        database_url=SimpleNamespace(get_secret_value=lambda: pair.engine.url),
+    )
+    monkeypatch.setattr(native_cli, "load_api_settings", lambda: settings)
+    monkeypatch.setattr(native_cli, "build_training_consent_ledger", lambda _: pair.consent_ledger)
+    args = [
+        "--r15",
+        "--train-end",
+        (start + timedelta(days=10)).isoformat(),
+        "--validation-end",
+        (start + timedelta(days=20)).isoformat(),
+    ]
+    capsys.readouterr()
+    assert native_cli.main(args) == 0
+    output = capsys.readouterr()
+    assert str(pair.actor.user_id) not in output.out and str(pair.actor.device_id) not in output.out
+    report = json.loads(output.out)
+    assert report["scope_verified"] == report[f"cpu{cpu}_snapshot{policy}_count"] == 1
+    assert (
+        report["cpu5_snapshot6_count"]
+        + report["cpu5_snapshot7_count"]
+        + report["cpu6_snapshot7_count"]
+        + report["cpu7_snapshot8_count"]
+        + report["cpu8_snapshot9_count"]
+        + report["cpu8_snapshot10_count"]
+        + report["cpu9_snapshot11_count"]
+        + report["cpu10_snapshot11_count"]
+        == 1
+    )
+    assert report["closed_test_windows"] == report["structurally_valid_cases"] == 0
+    assert report["quality_eligible"] is report["model_comparison_started"] is False
+
+    reads = iter((pair.consent_ledger.read(), TrainingConsentHistory({}, {})))
+    monkeypatch.setattr(pair.consent_ledger, "read", lambda: next(reads))
+    assert native_cli.main(args) == 2
+    blocked = capsys.readouterr()
+    assert not blocked.out
+    assert json.loads(blocked.err)["code"] == "CONSENT_CHANGED_DURING_AUDIT"
+    assert _documents(pair) == before
+
+
+@pytest.mark.parametrize(("cpu", "policy"), [("8", "9"), ("8", "10"), ("9", "11"), ("10", "11")])
+def test_related_likes_are_frozen_before_the_queued_recording_leaves_the_snapshot(
+    pair: PairingHarness, database_connection: Connection[Any], cpu: str, policy: str
+) -> None:
+    service(pair).decide(pair.actor, command(pair, "GRANTED"))
+    owner = pair.actor.user_id
+    with Session(pair.engine) as session, session.begin():
+        liked = _seed_many_candidates(session, pair.actor, 1025)
+    db = database_connection
+    ref = _insert_user_track_ref(db, owner)
+    matcher, calibrator, threshold = _prepare_active_policy(db, _insert_user(db, role="OWNER"))
+    _append_applied_auto_match(
+        db,
+        user_id=owner,
+        user_track_ref_id=ref,
+        selected_recording_id=liked,
+        second_recording_id=_insert_recording(db, "other"),
+        matcher=matcher,
+        calibrator=calibrator,
+        threshold=threshold,
+    )
+    db.execute(
+        "INSERT INTO library.user_track_preference (user_track_ref_id, preference) "
+        "VALUES (%s, 'LIKED')",
+        (ref,),
+    )
+    db.commit()
+    recommendations, _ = _runtime(pair, cpu_version=cpu, policy=policy)
+    response = recommendations.recommend(
+        RecommendationQuery(
+            owner, RecommendationSurface.RECOMMENDATIONS, excluded_recording_ids=(liked,)
+        )
+    )
+    [document] = _documents(pair)
+    tracks = document["input_snapshot"]["tracks"]
+    assert len(tracks) == 1024
+    assert all(t["recording_id"] != str(liked) for t in tracks)
+    assert all(t["other_artist_likes"] == 1 and t["other_release_likes"] == 0 for t in tracks)
+    assert document["input_snapshot_sha256"] == response.request.snapshot.input_snapshot_sha256
+    assert document["ranking"] == recommendation_ranking_document(response.items)
+    assert any(
+        c.source_key == "related_likes" for item in response.items for c in item.contributions
+    )
 
 
 def test_preference_binding_is_server_only_and_survives_ref_deletion(

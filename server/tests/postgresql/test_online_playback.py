@@ -98,8 +98,46 @@ def test_checkpoint_only_accepts_custom_tags_in_a_wave() -> None:
         )
 
 
-@pytest.mark.parametrize("wave", [False, True])
-def test_online_playback_handoff_fences_the_first_device(database_url: str, wave: bool) -> None:
+def test_unfamiliar_flag_preserves_legacy_checkpoint_shape() -> None:
+    entry = uuid4()
+    payload = {"items": [{"entry_id": entry}], "current_entry_id": entry, "position_ms": 0}
+    old = PlaybackCheckpoint.model_validate(payload)
+    explicit = PlaybackCheckpoint.model_validate({**payload, "unfamiliar_only": False})
+    assert old.unfamiliar_only is False
+    assert "unfamiliar_only" not in old.model_dump()
+    assert old.model_dump(mode="json") == explicit.model_dump(mode="json")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"unfamiliar_only": 1},
+        {"unfamiliar_only": "false"},
+        {"unfamiliar_only": None},
+        {"wave_mode": "GENERAL"},
+        {"genre": "workout"},
+        {"album_title": "Album"},
+        {"album_artist": ""},
+    ],
+)
+def test_unfamiliar_checkpoint_rejects_mixed_modes_and_non_boolean_flags(
+    fields: dict[str, object],
+) -> None:
+    entry = uuid4()
+    with pytest.raises(ValidationError):
+        PlaybackCheckpoint.model_validate(
+            {
+                "items": [{"entry_id": entry}],
+                "current_entry_id": entry,
+                "position_ms": 0,
+                "unfamiliar_only": True,
+                **fields,
+            }
+        )
+
+
+@pytest.mark.parametrize("kind", ["ordinary", "thematic", "unfamiliar"])
+def test_online_playback_handoff_fences_the_first_device(database_url: str, kind: str) -> None:
     engine = create_engine(database_url)
     sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
     try:
@@ -134,8 +172,11 @@ def test_online_playback_handoff_fences_the_first_device(database_url: str, wave
             "current_entry_id": entry,
             "position_ms": 1200,
         }
+        wave = kind == "thematic"
         if wave:
             checkpoint.update(wave_mode="GENERAL", genre="tag:post rock")
+        elif kind == "unfamiliar":
+            checkpoint.update(wave_mode=None, unfamiliar_only=True)
         with TestClient(app) as http:
 
             def command(
@@ -163,6 +204,24 @@ def test_online_playback_handoff_fences_the_first_device(database_url: str, wave
             old = (first, second)[index]
             new = (second, first)[index]
             original_lease = str(results[index]["lease_id"])
+            if kind == "unfamiliar":
+                rejected = http.post(
+                    "/online-playback",
+                    headers={"authorization": str(old.device_id)},
+                    json={
+                        "action": "release",
+                        "lease_id": original_lease,
+                        "checkpoint": {
+                            **checkpoint,
+                            "items": [
+                                {"entry_id": entry},
+                                {"entry_id": str(uuid4()), "album_track": True},
+                            ],
+                        },
+                    },
+                )
+                assert rejected.status_code == 422
+                assert command(other, "transfer")["state"] == "empty"
             if wave:
                 rejected = http.post(
                     "/online-playback",
@@ -199,6 +258,10 @@ def test_online_playback_handoff_fences_the_first_device(database_url: str, wave
             assert saved["position_ms"] == 8700
             assert saved["genre"] == ("tag:post rock" if wave else None)
             assert saved["wave_mode"] == ("GENERAL" if wave else None)
+            if kind == "unfamiliar":
+                assert saved["unfamiliar_only"] is True
+            else:
+                assert "unfamiliar_only" not in saved
             assert command(old, "checkpoint", original_lease, checkpoint)["state"] == "lost"
             assert command(old, "acquire")["state"] == "busy"
             UUID(str(accepted["lease_id"]))

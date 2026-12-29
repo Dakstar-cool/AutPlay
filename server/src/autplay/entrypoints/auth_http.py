@@ -13,6 +13,7 @@ from starlette.responses import JSONResponse, Response
 from autplay.application.auth import AuthService
 from autplay.domain.auth import (
     AccessAuthenticationUnavailableError,
+    AccessTokenClaims,
     AccountReauthenticationRequiredError,
     InvalidAccessTokenError,
     InvalidRefreshTokenError,
@@ -135,7 +136,14 @@ def bearer_authentication(
         if separator != " " or scheme.lower() != "bearer" or not credential:
             raise _access_error()
         try:
-            principal = service.authenticate_access(credential)
+            # The built-in service verifies the original portable grant inside the
+            # same transaction that returns the principal. Decoding it again can
+            # repeat every identity, device, receipt and session lock for one GET.
+            claims: AccessTokenClaims | None = None
+            if type(service) is AuthService:
+                principal, claims = service.authenticate_access_with_claims(credential)
+            else:
+                principal = service.authenticate_access(credential)
             if (
                 principal.pending_music_reset_id is not None
                 and not allow_music_reset
@@ -153,14 +161,22 @@ def bearer_authentication(
                     headers=dict(_NO_STORE_HEADERS),
                 )
             request.state.principal = principal
-            decode_access = getattr(service, "decode_access", None)
-            if callable(decode_access):
-                claims = decode_access(credential)
+            if claims is None:
+                decode_access = getattr(service, "decode_access", None)
+                if callable(decode_access):
+                    claims = decode_access(credential)
+            if claims is not None:
                 request.state.access_token_id = claims.token_id
         except AccessAuthenticationUnavailableError:
             if unavailable_error is not None:
                 raise unavailable_error() from None
-            raise _access_error() from None
+            raise ApiError(
+                code="server_unavailable",
+                message="Authentication is temporarily unavailable.",
+                status_code=503,
+                retryable=True,
+                headers={**_NO_STORE_HEADERS, "Retry-After": "5"},
+            ) from None
         except InvalidAccessTokenError as error:
             raise _access_error() from error
 

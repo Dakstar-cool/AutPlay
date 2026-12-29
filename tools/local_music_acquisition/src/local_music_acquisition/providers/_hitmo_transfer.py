@@ -11,6 +11,7 @@ import requests
 
 from ..recording import check_id3_prefix
 from ._hitmo_search import Download, allowed_download
+from ._transfer_deadline import TransferDeadline
 
 
 class TransferError(RuntimeError):
@@ -81,7 +82,7 @@ def fetch(
         raise TransferError("download_url_invalid")
     if target.size is not None and not 0 < target.size <= max_bytes:
         raise TransferError("download_size_invalid")
-    deadline = time.monotonic() + timeout
+    transfer = TransferDeadline(time.monotonic() + timeout)
     session.cookies.clear()
     try:
         with session.get(
@@ -119,7 +120,8 @@ def fetch(
             # Batch writes separately to reduce round trips to mounted storage.
             with output.open("xb", buffering=4 * 1024 * 1024) as handle:
                 for block in response.iter_content(64 * 1024):
-                    if time.monotonic() > deadline:
+                    transfer.charge(len(block))
+                    if time.monotonic() > transfer.deadline:
                         raise TransferError("download_timeout")
                     if received + len(block) > expected:
                         raise TransferError("download_size_invalid")

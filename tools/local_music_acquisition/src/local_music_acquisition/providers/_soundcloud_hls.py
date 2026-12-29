@@ -15,6 +15,8 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
+from .. import network_budget
+
 # https://developers.soundcloud.com/blog/api-streaming-urls/
 PLAYBACK_HOST = "playback.media-streaming.soundcloud.cloud"
 _MANIFEST_BYTES = 2 * 1024 * 1024
@@ -113,6 +115,9 @@ def _blocks(session: requests.Session, url: str, budget: int) -> Iterator[bytes]
             raise MediaError("download_too_large")
         received = 0
         for block in response.iter_content(64 * 1024):
+            # Covers the manifest and fragments, before the shared size lock.
+            if block:
+                network_budget.charge(len(block))
             received += len(block)
             if received > budget:
                 raise MediaError("download_too_large")

@@ -69,6 +69,12 @@ class JamendoProvider:
                 exact.sort(key=lambda candidate: abs(candidate.duration_seconds - duration))
             if not exact:
                 raise ProviderMiss(self.name, "exact_match_not_found")
+            # A recording ID from a different catalogue cannot distinguish two
+            # Jamendo profiles with the same artist name, title and duration.
+            if item.catalogue_id and len({candidate.track_id for candidate in exact}) > 1:
+                profiles = {candidate.artist_id for candidate in exact}
+                if None in profiles or len(profiles) != 1:
+                    raise ProviderMiss(self.name, "ambiguous_artist")
             result = jamendo.download_track(
                 jamendo.RankedTrack(exact[0], 1.0),
                 output_directory,

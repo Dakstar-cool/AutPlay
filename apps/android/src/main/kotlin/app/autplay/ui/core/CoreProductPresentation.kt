@@ -35,7 +35,8 @@ internal fun buildLibraryTrackSummaries(
     val audioByTrack = audioStates.groupBy(CoreLocalAudioSummary::stableId)
     return entries.asSequence().filter { it.removed == removedOnly }.mapIndexed { index, entry ->
         val audio = audioByTrack[entry.localUserTrackRefId].orEmpty()
-        val downloaded = entry.localUserTrackRefId in downloadedTrackIds
+        val downloaded = entry.localUserTrackRefId in downloadedTrackIds ||
+            entry.sources.any { it.localUserTrackRefId in downloadedTrackIds }
         CoreTrackSummary(
             stableId = entry.localUserTrackRefId,
             title = entry.title ?: untitledTrack,
@@ -45,9 +46,11 @@ internal fun buildLibraryTrackSummaries(
             loved = entry.loved,
             likedAtMs = entry.likedAtMs,
             genre = entry.genre,
+            aliasIds = if (entry.sources.isEmpty()) emptyList() else entry.sources
+                .map { it.localUserTrackRefId }.filterNot { it == entry.localUserTrackRefId },
             onDevice = entry.onDevice,
             removed = entry.removed,
-            canRemove = entry.localLibraryEntryId != null || entry.loved,
+            canRemove = entry.localLibraryEntryId != null || entry.loved || entry.sources.any { it.localLibraryEntryId != null },
             downloaded = downloaded,
             availability = resolveTrackAvailability(
                 entry.availabilityStatus,
@@ -103,35 +106,47 @@ internal fun buildHomeScreenUiState(
     recommendationError: Boolean,
     untitledTrack: String,
     unknownArtist: String = "",
+    lastRelease: CoreReleaseSummary? = null,
 ): HomeScreenUiState {
-    val playableTrackIds = libraryTracks.asSequence()
-        .filter { it.availability == TrackAvailability.Available }
-        .map(CoreTrackSummary::stableId)
-        .toSet()
+    fun releaseItem(it: CoreReleaseSummary) = HomeReleaseUiItem(
+        it.stableId, it.title, it.artistName ?: unknownArtist, it.releaseDateText,
+        releaseMbid = it.mbid, artworkTrackId = it.artworkTrackId, inLibrary = (it.ownedTrackCount ?: 0) > 0,
+        catalogueOnly = it.catalogueOnly, fromSubscription = it.fromSubscription,
+    )
+    val playableTrackIds = buildMap {
+        for (track in libraryTracks) if (track.availability == TrackAvailability.Available) {
+            put(track.stableId, track.stableId)
+            track.aliasIds.forEach { put(it, track.stableId) }
+        }
+    }
+    fun cards(items: List<CoreHomeTrackSummary>) = items.mapNotNull { item ->
+        playableTrackIds[item.stableId]?.let { HomeTrackUiItem(it, item.title ?: untitledTrack, item.artistName) }
+    }.distinctBy { it.id }
     return HomeScreenUiState(
     localMode = localMode,
     localLibraryEmpty = libraryTracks.isEmpty(),
-    likedTrackIds = libraryTracks.filter { it.loved }.map { it.stableId }.toSet(),
+    likedTrackIds = buildSet {
+        for (track in libraryTracks) if (track.loved) {
+            add(track.stableId)
+            addAll(track.aliasIds)
+        }
+    },
     recommendationLoading = recommendationLoading,
     offlineFallback = offlineFallback,
-    releases = releases.map {
-        HomeReleaseUiItem(it.stableId, it.title, it.artistName ?: unknownArtist, it.releaseDateText,
-            releaseMbid = it.mbid, artworkTrackId = it.artworkTrackId, inLibrary = (it.ownedTrackCount ?: 0) > 0,
-            catalogueOnly = it.catalogueOnly, fromSubscription = it.fromSubscription)
-    },
+    releases = releases.map(::releaseItem),
+    lastRelease = lastRelease?.let(::releaseItem),
     recommendations = recommendations,
     continueListening = continueListening?.takeIf { it.localUserTrackRefId in playableTrackIds }?.let { queue ->
         HomeContinueUiItem(
+            // Resume requires the actual saved queue reference, even if another alias won the row.
             trackId = queue.localUserTrackRefId,
             title = queue.title ?: untitledTrack,
             artist = queue.artistName,
             positionText = DateUtils.formatElapsedTime(queue.positionMs.coerceAtLeast(0) / 1_000),
         )
     },
-    recentlyPlayed = recentlyPlayed.filter { it.stableId in playableTrackIds }
-        .map { HomeTrackUiItem(it.stableId, it.title ?: untitledTrack, it.artistName) },
-    recentlyAdded = recentlyAdded.filter { it.stableId in playableTrackIds }
-        .map { HomeTrackUiItem(it.stableId, it.title ?: untitledTrack, it.artistName) },
+    recentlyPlayed = cards(recentlyPlayed),
+    recentlyAdded = cards(recentlyAdded),
     offlineReady = libraryTracks.filter(CoreTrackSummary::downloaded).take(8)
         .map { HomeTrackUiItem(it.stableId, it.title, it.artist) },
     problems = problems,
@@ -182,6 +197,7 @@ internal fun buildLibraryScreenUiState(
             genre = item.genre,
         )
     val rankedArtists = mostListenedArtists?.mapNotNull { item ->
+        if (item.listenedMs < 3_600_000L) return@mapNotNull null
         val name = item.artistName?.takeIf(String::isNotBlank) ?: return@mapNotNull null
         LibraryOverviewArtistUiItem(
             name, item.listenedMs, listenedArtistSummaries[name], item.portraitTrackId, item.changeMs,
@@ -189,14 +205,14 @@ internal fun buildLibraryScreenUiState(
     }
     val overview = if (section == LibrarySection.Overview) {
         val loved = tracks.filter(CoreTrackSummary::loved)
+        val device = tracks.filter { it.onDevice || it.downloaded }
         LibraryOverviewUiState(
+            deviceCount = device.size,
+            deviceArtwork = device.takeLast(2).asReversed().map { it.stableId },
             likedCount = loved.size,
             likedPreview = loved.take(12).map(::trackRow),
             firstPlayableFavorite = loved.firstOrNull { it.availability == TrackAvailability.Available }?.stableId,
             mostListenedArtists = rankedArtists,
-            sectionArtwork = buildMap {
-                playlists.firstNotNullOfOrNull { it.artworkTrackId }?.let { put(LibrarySection.Playlists, it) }
-            },
         )
     } else null
     return LibraryScreenUiState(

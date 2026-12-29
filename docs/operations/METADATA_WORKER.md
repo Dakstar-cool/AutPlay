@@ -25,6 +25,22 @@ For Compose deployments, set `AUTPLAY_RUNTIME_DISCOGS_TOKEN_FILE` to the absolut
 
 This application uses Discogs’ API but is not affiliated with, sponsored or endorsed by Discogs. ‘Discogs’ is a trademark of Zink Media, LLC.
 
+## Personal release metadata
+
+The [owner's release watcher](ARTIST_RELEASES.md) and the API share cached artist metadata.
+MusicBrainz provides verified artist IDs. The Apple catalogue, Yandex Music, ListenBrainz
+and optionally Jamendo add release candidates. The watcher runs in the continuous Vault
+bridge and needs its own environment. The popular releases job has separate settings.
+
+To enable Jamendo metadata, store a [Jamendo client ID](https://developer.jamendo.com/)
+in a private file outside the repository. Set `AUTPLAY_RUNTIME_JAMENDO_CLIENT_ID_FILE` to its
+absolute host path and append `-f compose.jamendo.yaml` after the API Compose files.
+Only `api` and `mobile-api` receive the mount. Set `AUTPLAY_JAMENDO_CLIENT_ID_FILE` to the
+path readable by the bridge and any manually deployed API process. Set only one of a
+variable and its file form. This does not enable manual Jamendo discovery or audio access.
+The other catalogues still work without this key. Yandex lookups respect
+`AUTPLAY_YANDEX_ARTIST_LOOKUP` (enabled by default).
+
 ## Track names and performer credits
 
 The upload path derives display names from the current release credit, local tags and the source label. Vault stores the public recording label when it accepts verified audio. The account receives its own metadata revision when its display fields change. A later enrichment or an existing Vault name rewrite uses the same rules.

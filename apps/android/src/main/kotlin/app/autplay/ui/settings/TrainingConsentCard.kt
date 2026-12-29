@@ -6,6 +6,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.autplay.R
@@ -13,26 +14,7 @@ import app.autplay.TrainingConsentUi
 import app.autplay.application.trainingconsent.TRAINING_CONSENT_MAX_REVISION
 
 @Composable
-internal fun TrainingConsentCard(ui: TrainingConsentUi, inDialog: Boolean = false, expanded: Boolean = false) {
-    if (inDialog) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            TrainingConsentContent(ui)
-        }
-    } else if (expanded) {
-        TrainingConsentContent(ui)
-    } else {
-        app.autplay.ui.PreferenceSection(
-            title = stringResource(R.string.training_consent_title),
-            icon = app.autplay.ui.AutPlayIcon.Privacy,
-            summary = stringResource(R.string.training_consent_summary),
-        ) { TrainingConsentContent(ui) }
-    }
-}
-
-@Composable
-private fun TrainingConsentContent(ui: TrainingConsentUi) {
-    Text(stringResource(R.string.training_consent_explanation))
-    Text(stringResource(R.string.training_consent_weights))
+internal fun TrainingConsentCard(ui: TrainingConsentUi, inDialog: Boolean = false) {
     val policy = ui.state.confirmed
     val status = when {
         ui.state.pending -> R.string.training_consent_pending
@@ -43,13 +25,41 @@ private fun TrainingConsentContent(ui: TrainingConsentUi) {
         policy.decision == "UNKNOWN" -> R.string.training_consent_unknown
         else -> R.string.training_consent_private
     }
-    Text(stringResource(status))
+    if (inDialog) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(stringResource(status))
+            TrainingConsentContent(ui)
+        }
+    } else {
+        app.autplay.ui.PreferenceSection(
+            title = stringResource(R.string.training_consent_title),
+            icon = app.autplay.ui.AutPlayIcon.Privacy,
+            summary = stringResource(if (ui.available) status else R.string.training_consent_summary),
+        ) {
+            if (!ui.available) Text(stringResource(status))
+            TrainingConsentContent(ui)
+        }
+    }
+}
+
+@Composable
+private fun TrainingConsentContent(ui: TrainingConsentUi) {
+    SettingsHint(stringResource(R.string.training_consent_explanation))
+    SettingsHint(stringResource(R.string.training_consent_weights))
+    val policy = ui.state.confirmed
     if (ui.available && policy != null && !ui.state.pending && policy.revision < TRAINING_CONSENT_MAX_REVISION) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val choices: @Composable (Modifier) -> Unit = { modifier ->
             OutlinedButton(onClick = { ui.choose("GRANTED") }, enabled = !ui.state.busy && !policy.granted,
-                modifier = Modifier.weight(1f)) { Text(stringResource(R.string.training_consent_allow)) }
+                modifier = modifier) { Text(stringResource(R.string.training_consent_allow)) }
             OutlinedButton(onClick = { ui.choose(if (policy.granted) "WITHDRAWN" else "DENIED") }, enabled = !ui.state.busy,
-                modifier = Modifier.weight(1f)) { Text(stringResource(if (policy.granted) R.string.training_consent_withdraw else R.string.training_consent_refuse)) }
+                modifier = modifier) { Text(stringResource(if (policy.granted) R.string.training_consent_withdraw else R.string.training_consent_refuse)) }
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            if (policy.granted || maxWidth < 280.dp * LocalDensity.current.fontScale) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { choices(Modifier.fillMaxWidth()) }
+            } else {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) { choices(Modifier.weight(1f)) }
+            }
         }
     }
     if (ui.available && ui.state.pending) {

@@ -146,6 +146,7 @@ public fun CoreProductDetailScreen(
     onOpenReview: () -> Unit = {},
     onOpenDetail: (DetailTarget) -> Unit = {},
     onArtistCollapsed: (Boolean) -> Unit = {},
+    onPlaylistBack: (() -> Unit)? = null,
 ) {
     var addTrackToPlaylistId by remember { mutableStateOf<String?>(null) }
     var trackLimit by rememberSaveable(state.target?.stableId) { androidx.compose.runtime.mutableIntStateOf(25) }
@@ -186,7 +187,8 @@ public fun CoreProductDetailScreen(
             PlaylistDetailScreen(state.playlist, contentPadding,
                 manualPlaylistActions.copy(playEntry = onPlayPlaylistEntry),
                 state.pendingPlaylistRemovals, state.updatePlaylistViewport,
-                state.playlistTrackPreference, state.playlistOnDevice, state.playlistCanDownload, onLike, onDownload)
+                state.playlistTrackPreference, state.playlistOnDevice, state.playlistCanDownload, onLike, onDownload,
+                onBack = onPlaylistBack)
         }
         return@SaveableStateProvider
     }

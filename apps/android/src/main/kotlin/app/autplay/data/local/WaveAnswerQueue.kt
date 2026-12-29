@@ -48,8 +48,14 @@ private const val ANSWER_TARGET = ANSWER_BINDING + " AND server_recording_id=:se
 
 @Dao
 abstract class WaveAnswerQueueDao {
+    // A reference can outlive its library entry. Sync's initial AVAILABLE placeholder
+    // does not yet identify one of the three playable states accepted by Sona.
     @Query(
-        """SELECT u.* FROM user_track_ref u WHERE u.server_profile_id=:profileId
+        """SELECT u.* FROM user_track_ref u
+           JOIN library_entry e ON e.local_user_track_ref_id = u.local_user_track_ref_id
+               AND e.server_profile_id = u.server_profile_id
+           WHERE u.server_profile_id=:profileId AND e.removed_at_ms IS NULL
+           AND e.availability_status IN ('LOCAL', 'VAULT', 'EXTERNAL')
            AND u.server_recording_id=:serverRecordingId AND u.deleted_at_ms IS NULL AND """ +
             WAVE_ALLOWED + " ORDER BY u.local_user_track_ref_id",
     )

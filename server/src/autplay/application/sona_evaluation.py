@@ -8,7 +8,7 @@ import struct
 from ast import literal_eval
 from collections.abc import Mapping
 from dataclasses import InitVar, dataclass
-from datetime import UTC
+from datetime import UTC, datetime, timedelta
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
@@ -20,13 +20,20 @@ import onnx
 import rfc8785
 
 from autplay.application.recommendations import (
+    RecommendationPipelineRunner,
+    baseline_pipeline_definition,
     recommendation_availability_snapshot_document,
     recommendation_input_snapshot_document,
     recommendation_policy_snapshot_document,
     request_document,
     validate_evaluation_catalog,
 )
-from autplay.application.sona import sona_inference_request_document
+from autplay.application.sona import (
+    SONA_SHADOW_PIPELINE_KEY,
+    sona_inference_request_document,
+    sona_shadow_version,
+)
+from autplay.application.sona_native_dataset import R15_BASELINES
 from autplay.application.sona_shadow import (
     recommendation_ranking_document,
     recommendation_ranking_sha256,
@@ -36,6 +43,7 @@ from autplay.domain.recommendations import (
     JsonValue,
     RankedRecommendation,
     RecommendationInputSnapshot,
+    RecommendationRequestTrace,
     RecommendationResponse,
 )
 from autplay.domain.sona import (
@@ -43,6 +51,7 @@ from autplay.domain.sona import (
     SONA_MAX_HISTORY_EVENTS,
     SONA_RANKING_HEADS,
     SONA_SID_DEPTH,
+    UNKNOWN_SEMANTIC_ID,
     SonaInferenceRequest,
     SonaShadowEvidence,
     SonaShadowStatus,
@@ -79,6 +88,8 @@ SONA_SAFETY_EVIDENCE_MAX_BYTES: Final = 4 * 1024 * 1024
 SONA_PERFORMANCE_EVIDENCE_MAX_BYTES: Final = 64 * 1024 * 1024
 SONA_OUTCOME_EVIDENCE_MAX_BYTES: Final = 64 * 1024 * 1024
 SONA_EXECUTION_EVIDENCE_MAX_BYTES: Final = 64 * 1024 * 1024
+_R15_POLICIES: Final = frozenset(policy for _, policy in R15_BASELINES)
+_R15_OWNER_HISTORY_CPUS: Final = frozenset(cpu for cpu, _ in R15_BASELINES if cpu != "5")
 SONA_ONNX_INPUT_NAMES: Final = (
     "history_sids",
     "history_actions",
@@ -260,6 +271,30 @@ def sona_paired_execution_evidence_document(
     )
 
 
+def _bound_input_snapshot(
+    trace: RecommendationRequestTrace, snapshot: RecommendationInputSnapshot
+) -> dict[str, JsonValue]:
+    reference = snapshot.reference
+    cpu = trace.pipeline.version
+    if cpu in _R15_OWNER_HISTORY_CPUS and (
+        (cpu, snapshot.policy_version) not in R15_BASELINES
+        or snapshot.owner_organic_play_count is None
+    ):
+        raise ValueError(
+            f"CPU {cpu} requires the frozen owner play count from its matching snapshot"
+        )
+    input_snapshot = recommendation_input_snapshot_document(
+        trace.query.user_id,
+        interaction_watermark=reference.interaction_watermark,
+        tracks=snapshot.tracks,
+        policy_version=snapshot.policy_version,
+        owner_organic_play_count=snapshot.owner_organic_play_count,
+    )
+    if reference.input_snapshot_sha256 != sha256(rfc8785.dumps(input_snapshot)).hexdigest():
+        raise ValueError("Sona paired execution persisted input binding is invalid")
+    return input_snapshot
+
+
 def _paired_execution_case_document(
     evidence: PairedRankingCaseEvidence,
 ) -> dict[str, JsonValue]:
@@ -267,11 +302,7 @@ def _paired_execution_case_document(
     snapshot = evidence.baseline_snapshot
     reference = snapshot.reference
     expected_request = request_document(trace.query, trace.pipeline, reference)
-    input_snapshot = recommendation_input_snapshot_document(
-        trace.query.user_id,
-        interaction_watermark=reference.interaction_watermark,
-        tracks=snapshot.tracks,
-    )
+    input_snapshot = _bound_input_snapshot(trace, snapshot)
     availability_snapshot = recommendation_availability_snapshot_document(snapshot.tracks)
     policy_snapshot = recommendation_policy_snapshot_document(snapshot.tracks)
     catalog_snapshot = max(
@@ -284,7 +315,6 @@ def _paired_execution_case_document(
     if (
         trace.canonical_request != expected_request
         or trace.request_sha256 != sha256(rfc8785.dumps(expected_request)).hexdigest()
-        or reference.input_snapshot_sha256 != sha256(rfc8785.dumps(input_snapshot)).hexdigest()
         or reference.availability_snapshot
         != sha256(rfc8785.dumps(availability_snapshot)).hexdigest()
         or reference.policy_snapshot_sha256 != sha256(rfc8785.dumps(policy_snapshot)).hexdigest()
@@ -422,6 +452,20 @@ def build_paired_ranking_case(
 
     trace = baseline_response.request
     sona_shadow_evidence_document(shadow_evidence)
+    # A caller may build an individual case without serializing an execution bundle.
+    if trace.pipeline.version in _R15_OWNER_HISTORY_CPUS or (
+        baseline_snapshot.policy_version in _R15_POLICIES
+        and baseline_snapshot.policy_version != "6"
+    ):
+        _bound_input_snapshot(trace, baseline_snapshot)
+    # Keep the entire frozen catalogue for replay and coverage. Only the tracks
+    # admitted by the original mandatory filter may reach either ranking.
+    eligible_ids = {
+        track.recording_id
+        for track in RecommendationPipelineRunner().filter_snapshot_tracks(
+            trace.query, baseline_snapshot
+        )
+    }
     if (
         shadow_evidence.status is not SonaShadowStatus.SUCCEEDED
         or shadow_evidence.output is None
@@ -443,8 +487,9 @@ def build_paired_ranking_case(
         or recommendation_ranking_sha256(baseline_response.items)
         != shadow_evidence.p11_ranking_sha256
         or baseline_snapshot.reference != trace.snapshot
-        or {track.recording_id for track in baseline_snapshot.tracks}
-        != {candidate.recording_id for candidate in sona_request.candidates}
+        or {candidate.recording_id for candidate in sona_request.candidates} != eligible_ids
+        or {item.recording_id for item in shadow_evidence.output.ranked} != eligible_ids
+        or any(item.recording_id not in eligible_ids for item in baseline_response.items)
     ):
         raise ValueError("Sona evaluation case source evidence binding is invalid")
     baseline_ids = tuple(value.recording_id for value in baseline_response.items)
@@ -1521,8 +1566,60 @@ def evaluate_paired_rankings(
     safety_evidence_document_rfc8785: bytes,
     performance_evidence_document_rfc8785: bytes,
     ort_benchmark_evidence_document_rfc8785: bytes,
+    history_start_utc: datetime | None = None,
 ) -> PairedEvaluationReport:
     """Verify raw evidence, compute one report and apply every automatic R1B threshold."""
+
+    # R15 comparisons are prospective only. Never infer the
+    # operator's pin from the first available request or from an approval timestamp.
+    baselines = {
+        (entry.baseline_response.request.pipeline.version, entry.baseline_snapshot.policy_version)
+        for entry in case_evidence
+    }
+    if history_start_utc is not None or any(
+        cpu in _R15_OWNER_HISTORY_CPUS or policy in _R15_POLICIES for cpu, policy in baselines
+    ):
+        if (
+            history_start_utc is None
+            or history_start_utc.utcoffset() != timedelta(0)
+            or history_start_utc.microsecond
+            or history_start_utc.year < 1970
+        ):
+            raise ValueError("R15 comparison requires a pinned UTC history start")
+        if len(baselines) > 1:
+            raise ValueError("R15 comparison cannot mix snapshot versions or CPU baselines")
+        start_ms = int(history_start_utc.timestamp() * 1000)
+        for entry in case_evidence:
+            request = entry.sona_request
+            trace = entry.baseline_response.request
+            cpu = trace.pipeline.version
+            if (
+                (cpu, entry.baseline_snapshot.policy_version) not in R15_BASELINES
+                or trace.pipeline != baseline_pipeline_definition(cpu)
+                or (
+                    cpu in _R15_OWNER_HISTORY_CPUS
+                    and entry.baseline_snapshot.owner_organic_play_count is None
+                )
+                or entry.shadow_evidence.shadow_pipeline_key != SONA_SHADOW_PIPELINE_KEY
+                or entry.shadow_evidence.shadow_pipeline_version != sona_shadow_version(cpu)
+                or trace.created_at.tzinfo is None
+                or trace.created_at < history_start_utc
+                or request.cutoff_at_ms < start_ms
+                or request.interaction_watermark != trace.snapshot.interaction_watermark
+                or request.seed != trace.query.seed
+                or any(
+                    event.effective_at_ms < start_ms or event.semantic_id == UNKNOWN_SEMANTIC_ID
+                    for event in request.history
+                )
+                or any(item.semantic_id == UNKNOWN_SEMANTIC_ID for item in request.candidates)
+            ):
+                raise ValueError("R15 comparison falls outside the approved history or baseline")
+            # Source planning floors the served request timestamp to milliseconds.
+            # Bind the split and label window to that same instant without float rounding.
+            served_at = trace.created_at.astimezone(UTC)
+            served_ms = (served_at - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(milliseconds=1)
+            if request.cutoff_at_ms != served_ms or entry.shadow_evidence.created_at != served_at:
+                raise ValueError("R15 comparison does not match the served request time")
 
     cases = _build_paired_ranking_cases(case_evidence)
     validate_evaluation_catalog(
@@ -1551,6 +1648,18 @@ def evaluate_paired_rankings(
         dataset_approval=dataset_approval,
         at_ms=at_ms,
     )
+    if history_start_utc is not None and dataset_approval.train_cutoff_start_ms < int(
+        history_start_utc.timestamp() * 1000
+    ):
+        raise ValueError("R15 dataset starts before the pinned history")
+    if any(
+        not dataset_approval.test_cutoff_start_ms
+        <= case.cutoff_at_ms
+        <= dataset_approval.test_cutoff_end_ms
+        or case.cutoff_at_ms + SONA_LABEL_ATTRIBUTION_WINDOW_MS >= at_ms
+        for case in cases
+    ):
+        raise ValueError("Sona comparison requires a closed window in the approved test split")
     _verify_paired_execution_evidence_document(
         execution_evidence_document_rfc8785,
         case_evidence=case_evidence,

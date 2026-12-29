@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
@@ -24,7 +25,7 @@ from autplay.domain.jobs import (
     RetryPolicy,
     TerminalJobError,
 )
-from autplay.ports.transactions import JobUnitOfWorkFactory
+from autplay.ports.transactions import JobUnitOfWork, JobUnitOfWorkFactory
 
 
 class JobHandler(Protocol):
@@ -61,6 +62,27 @@ class WorkerOutcome(StrEnum):
     CANCELLED = "CANCELLED"
     LEASE_LOST = "LEASE_LOST"
     RESOURCE_WAIT = "RESOURCE_WAIT"
+
+
+class WorkerStage(StrEnum):
+    ONCE = "once"
+    MAINTENANCE = "maintenance"
+    INGEST_PENDING = "ingest_pending"
+    INGEST_CLEANUP = "ingest_cleanup"
+    RECOVER = "recover_expired"
+    RECOVER_COMMIT = "recover_commit"
+    CLAIM = "claim"
+    CLAIM_COMMIT = "claim_commit"
+    ROLLBACK = "rollback"
+    EXECUTE = "execute"
+    FINALIZE = "finalize"
+
+
+@dataclass(slots=True)
+class WorkerProgress:
+    """Main-thread phase only. Never contains job data or a database exception."""
+
+    stage: WorkerStage = WorkerStage.MAINTENANCE
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,35 +252,60 @@ class JobWorker:
         self._settings = settings or JobWorkerSettings()
         self._busy = threading.Event()
 
-    def run_once(self) -> WorkerTick:
+    @contextmanager
+    def _poll_transaction(
+        self, progress: WorkerProgress, stage: WorkerStage, committing: WorkerStage
+    ) -> Iterator[JobUnitOfWork]:
+        """Only the original poll error may be retried after a clean rollback."""
+        progress.stage = stage
+        original: Exception | None = None
+        try:
+            with self._uow_factory() as unit:
+                try:
+                    yield unit
+                except Exception as error:
+                    original = error
+                    progress.stage = WorkerStage.ROLLBACK
+                    raise
+                # Never retry a transaction whose COMMIT may already have succeeded.
+                progress.stage = committing
+                unit.commit()
+        except Exception as error:
+            if error is original:
+                progress.stage = stage
+            raise
+
+    def run_once(self, *, progress: WorkerProgress | None = None) -> WorkerTick:
         """Recover expired leases, then execute at most one supported job."""
 
         supported = self._registry.supported
         if not supported:
             return WorkerTick(WorkerOutcome.IDLE, 0)
-        with self._uow_factory() as unit:
+        progress = progress or WorkerProgress()
+        with self._poll_transaction(
+            progress, WorkerStage.RECOVER, WorkerStage.RECOVER_COMMIT
+        ) as unit:
             recovered = unit.jobs.recover_expired(
                 supported=supported,
                 limit=self._settings.recovery_batch_size,
                 policy=self._settings.retry_policy,
             )
-            unit.commit()
 
-        with self._uow_factory() as unit:
+        with self._poll_transaction(progress, WorkerStage.CLAIM, WorkerStage.CLAIM_COMMIT) as unit:
             leases = unit.jobs.claim(
                 worker_id=self._worker_id,
                 supported=supported,
                 lease_interval=self._settings.lease_interval,
                 limit=1,
             )
-            unit.commit()
         if not leases:
             return WorkerTick(WorkerOutcome.IDLE, len(recovered))
 
+        progress.stage = WorkerStage.EXECUTE
         lease = leases[0]
         self._busy.set()
         try:
-            outcome = self._execute(lease, self._registry.handler_for(lease.key))
+            outcome = self._execute(lease, self._registry.handler_for(lease.key), progress)
         finally:
             self._busy.clear()
         return WorkerTick(outcome, len(recovered), str(lease.fence.job_id))
@@ -281,7 +328,9 @@ class JobWorker:
             if tick.outcome is WorkerOutcome.IDLE:
                 stop_event.wait(self._settings.idle_poll_interval.total_seconds())
 
-    def _execute(self, lease: JobLease, handler: JobHandler) -> WorkerOutcome:
+    def _execute(
+        self, lease: JobLease, handler: JobHandler, progress: WorkerProgress
+    ) -> WorkerOutcome:
         context = JobExecutionContext(
             uow_factory=self._uow_factory,
             fence=lease.fence,
@@ -292,10 +341,13 @@ class JobWorker:
             interval=self._settings.heartbeat_interval,
         )
         try:
-            with monitor:
-                context.raise_if_cancelled()
-                handler(context, lease)
-                context.raise_if_cancelled()
+            try:
+                with monitor:
+                    context.raise_if_cancelled()
+                    handler(context, lease)
+                    context.raise_if_cancelled()
+            finally:
+                progress.stage = WorkerStage.FINALIZE
             if monitor.failure is not None:
                 return WorkerOutcome.LEASE_LOST
         except JobResourceWait as result:
@@ -419,5 +471,7 @@ __all__ = (
     "JobWorker",
     "JobWorkerSettings",
     "WorkerOutcome",
+    "WorkerProgress",
+    "WorkerStage",
     "WorkerTick",
 )

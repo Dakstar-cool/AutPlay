@@ -12,9 +12,11 @@ import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from time import monotonic
 from uuid import UUID
 
+from sqlalchemy import event
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -64,6 +66,8 @@ from autplay.application.job_worker import (
     JobHandlerRegistry,
     JobWorker,
     JobWorkerSettings,
+    WorkerProgress,
+    WorkerStage,
 )
 from autplay.application.manual_discovery import ManualDiscoveryService
 from autplay.application.profile_pairing import (
@@ -88,6 +92,7 @@ from autplay.runtime.discovery_io import DiscoveryIoExecutor
 from autplay.runtime.logging import configure_json_logging
 from autplay.runtime.settings import SettingsLoadError, load_worker_settings
 from autplay.runtime.worker_health import CgroupWorkerSampler, WorkerHealthReporter
+from autplay.runtime.worker_recovery import capture_backend_pid, database_fields, retry_poll
 
 SERVICE_NAME = "autplay-worker-cpu"
 _LOGGER = logging.getLogger("autplay.worker_cpu")
@@ -194,6 +199,7 @@ def run_cpu_worker(
     native_capture_cleanup: Callable[[], int] | None = None,
     cleanup_interval: timedelta = timedelta(minutes=5),
     discovery_dispatch_interval: timedelta = timedelta(minutes=5),
+    poll_progress: WorkerProgress | None = None,
 ) -> None:
     """Run until SIGINT/SIGTERM or a supplied cooperative stop event."""
 
@@ -216,6 +222,8 @@ def run_cpu_worker(
     next_discovery_dispatch_at = 0.0
     try:
         while not process_stop.is_set():
+            if poll_progress is not None:
+                poll_progress.stage = WorkerStage.MAINTENANCE
             current = monotonic()
             if current >= next_cleanup_at:
                 if account_purge is not None:
@@ -256,9 +264,18 @@ def run_cpu_worker(
                     except SQLAlchemyError:
                         _LOGGER.exception("discovery_dispatch_failed")
                 next_discovery_dispatch_at = current + discovery_dispatch_interval.total_seconds()
-            if ingest_cleanup is not None:
-                ingest_cleanup()
-            tick = worker.run_once()
+            if poll_progress is not None:
+                if ingest_cleanup is not None:
+                    retry_poll(ingest_cleanup, poll_progress, process_stop)
+                tick = retry_poll(
+                    partial(worker.run_once, progress=poll_progress), poll_progress, process_stop
+                )
+                if tick is None:
+                    break
+            else:
+                if ingest_cleanup is not None:
+                    ingest_cleanup()
+                tick = worker.run_once()
             if tick.outcome.value == "IDLE":
                 process_stop.wait(worker.idle_poll_interval.total_seconds())
     finally:
@@ -307,6 +324,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     pending: tuple[UUID, ...] = ()
     stop_scope = ExitStack()
     health_reporter: WorkerHealthReporter | None = None
+    progress = WorkerProgress()
     try:
         from autplay.entrypoints.privacy_deletion import (
             build_privacy_deletion_service,
@@ -479,6 +497,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 ),
             ),
         )
+        event.listen(engine, "handle_error", capture_backend_pid)
+        if ingest_runtime is not None:
+            event.listen(ingest_runtime.engine, "handle_error", capture_backend_pid)
         health_engine = create_resource_control_engine(runtime_settings)
         health_reporter = WorkerHealthReporter(
             PostgreSqlWorkerHealth(sessionmaker(health_engine, expire_on_commit=False)),
@@ -551,11 +572,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 discovery_cleanup()
                 discovery_dispatch()
                 if ingest_runtime is not None:
-                    ingest_runtime.drain_cleanup()
+                    ingest_runtime.drain_cleanup(progress=progress)
                 if not process_stop.is_set():
+                    progress.stage = WorkerStage.ONCE
                     worker.run_once()
                 if not process_stop.is_set() and ingest_runtime is not None:
-                    ingest_runtime.drain_cleanup()
+                    ingest_runtime.drain_cleanup(progress=progress)
+                progress.stage = WorkerStage.MAINTENANCE
                 if (
                     not process_stop.is_set()
                     and privacy_deletion is not None
@@ -566,6 +589,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 run_cpu_worker(
                     worker,
                     process_stop,
+                    poll_progress=progress,
                     profile_receipt_cleanup=cleanup,
                     web_admin_cleanup=web_cleanup,
                     sync_bootstrap_cleanup=lambda: cleanup_expired_bootstrap_snapshots(sessions),
@@ -573,7 +597,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     discovery_cleanup=discovery_cleanup,
                     discovery_dispatch=discovery_dispatch,
                     ingest_cleanup=(
-                        ingest_runtime.drain_cleanup if ingest_runtime is not None else None
+                        partial(ingest_runtime.drain_cleanup, progress=progress)
+                        if ingest_runtime is not None
+                        else None
                     ),
                     account_purge=privacy_deletion.run_due
                     if privacy_deletion is not None and runtime_settings.account_purge_enabled
@@ -585,8 +611,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
         except SQLAlchemyError as error:
             _LOGGER.error(
                 "worker_database_failure",
-                exc_info=(type(error), error, error.__traceback__),
-                extra={"error_code": "database_unavailable"},
+                extra={
+                    "error_code": "database_unavailable",
+                    **database_fields(error, progress.stage),
+                },
             )
             result = 3
         except Exception as error:

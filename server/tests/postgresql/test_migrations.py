@@ -252,6 +252,7 @@ def test_every_revision_has_one_linear_predecessor(database_harness: DatabaseHar
         "0098_moments",
         "0098_artist_exclusions",
         "0099_portable_kinds",
+        "0100_diagnostic_history",
     ]
     assert all(not isinstance(revision.down_revision, tuple) for revision in revisions)
 

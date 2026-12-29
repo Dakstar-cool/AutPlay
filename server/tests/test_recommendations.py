@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from autplay.application.recommendation_affinity import freeze_related_likes
+from autplay.application.recommendation_selection import balanced_library
 from autplay.application.recommendations import (
     ArtistReleaseMetadataCandidateGenerator,
     BaselineUserRepresentationProvider,
@@ -23,6 +26,7 @@ from autplay.application.recommendations import (
     baseline_pipeline_definition,
     recommendation_input_snapshot_document,
     recommendation_policy_snapshot_document,
+    recommendation_snapshot_track_document,
 )
 from autplay.domain.recommendations import (
     RecommendationInputSnapshot,
@@ -53,6 +57,9 @@ class _MemoryRuntime:
         include_short_term_interest: bool = False,
         offline_pack: bool = False,
         excluded_recording_ids: tuple[UUID, ...] = (),
+        unfamiliar_only: bool = False,
+        seed: int = 0,
+        page_size: int = 25,
     ) -> RecommendationInputSnapshot:
         assert user_id == self.snapshot.tracks[0].recording_id or self.snapshot.tracks == ()
         del retained_until
@@ -144,6 +151,47 @@ def _track(
     )
 
 
+def test_v7_rotates_recent_favorites_within_the_like_budget_and_limits_large_imports() -> None:
+    favorites = [
+        replace(
+            _track(UUID(int=i), artist=f"artist{i}", preference="LIKED"), favorites_play_age_ms=i
+        )
+        for i in range(1, 21)
+    ]
+    albums = [_track(UUID(int=i), artist="bulk", added=i) for i in range(40, 100)]
+    singles = [_track(UUID(int=i), artist=str(i), added=0) for i in range(20, 40)]
+    tracks = favorites + albums + singles
+    heard: set[UUID] = set()
+    for seed in range(20):
+        chosen = balanced_library(tracks, seed=seed, page_size=8, limit=12)
+        assert chosen == balanced_library(tracks[::-1], seed=seed, page_size=8, limit=12)
+        assert len({t.artist_key for t in chosen}) == len(chosen) == 12
+        likes = {t.recording_id for t in chosen if t.preference == "LIKED"}
+        assert len(likes) == 2
+        heard.update(likes)
+    assert len(heard) > 10
+    long_page = balanced_library(tracks, seed=19, page_size=50, limit=50)
+    # This pool cannot fill a 50-song page under artist caps. Check the
+    # ordinary large-library budget with enough different alternatives.
+    many = [_track(UUID(int=i), artist=str(i)) for i in range(100, 200)]
+    buffered = balanced_library(favorites + many, seed=19, page_size=50, limit=50)
+    assert sum(t.preference == "LIKED" for t in buffered) == 5
+    assert sum(t.preference == "LIKED" for t in long_page) > 5
+
+
+def test_v7_refills_for_artist_and_album_caps_and_keeps_context_in_spare_slots() -> None:
+    likes = [_track(UUID(int=i), artist=str(i), preference="LIKED") for i in range(1, 11)]
+    album = [_track(UUID(int=i), artist=str(i), release="same") for i in range(11, 40)]
+    bulk = [_track(UUID(int=i), artist="bulk") for i in range(40, 100)]
+    waiting = frozenset(t.recording_id for t in likes[:2])
+    chosen = balanced_library(likes + album + bulk, seed=5, page_size=10, limit=10, queued=waiting)
+    assert sum(t.artist_key == "bulk" for t in chosen) == 2
+    assert sum(t.release_key == "same" for t in chosen) == 1
+    assert sum(t.preference == "LIKED" for t in chosen) == 7
+    assert waiting.isdisjoint(t.recording_id for t in chosen)
+    assert len(balanced_library(likes, seed=5, page_size=10, limit=10, queued=waiting)) == 10
+
+
 def _snapshot(tracks: tuple[SnapshotTrack, ...]) -> RecommendationInputSnapshot:
     return RecommendationInputSnapshot(
         RecommendationSnapshotRef(uuid4(), HASH_A, 7, 11, HASH_B, HASH_A),
@@ -194,6 +242,379 @@ def _query(user_id: UUID, *, limit: int = 10, seed: int = 42) -> RecommendationQ
         limit=limit,
         seed=seed,
     )
+
+
+@pytest.mark.parametrize(
+    ("count", "factor"), [(0, 1.0), (20, 0.4), (80, 0.04), (100, 0.0), (127, 0.0)]
+)
+def test_cpu6_starter_decay_uses_the_frozen_account_history(count: int, factor: float) -> None:
+    runner = RecommendationPipelineRunner()
+    query = _query(uuid4())
+    starter = replace(_track(uuid4(), artist="seed"), starter_artist_weight=4)
+    other = _track(uuid4(), artist="other", plays=5, organic=5)
+    pipeline = baseline_pipeline_definition("6")
+
+    def score(value: RecommendationInputSnapshot, request: RecommendationQuery) -> float:
+        return next(
+            item.score
+            for item in runner.run(request, value, pipeline)
+            if item.recording_id == starter.recording_id
+        )
+
+    for tracks in ((starter,), (starter, other)):
+        frozen = replace(_snapshot(tracks), policy_version="7", owner_organic_play_count=count)
+        neutral = replace(frozen, tracks=(replace(starter, starter_artist_weight=0), *tracks[1:]))
+        for request in (query, replace(query, excluded_recording_ids=(other.recording_id,))):
+            assert score(frozen, request) - score(neutral, request) == pytest.approx(
+                0.8 * 4 * 0.16 * factor
+            )
+
+
+def test_cpu6_neutral_songs_compete_again_without_removing_likes_or_breaking_replay() -> None:
+    runner = RecommendationPipelineRunner()
+    query = replace(_query(uuid4(), limit=20), exploration=0.2)
+    tracks = tuple(
+        replace(
+            _track(UUID(int=i), artist=str(i), preference="LIKED" if i <= 5 else "NEUTRAL"),
+            starter_artist_weight=4 if 6 <= i <= 35 else 0,
+        )
+        for i in range(1, 101)
+    )
+    old = replace(_snapshot(tracks), policy_version="7")
+    mature = replace(old, owner_organic_play_count=127)
+    current = baseline_pipeline_definition("6")
+    legacy = baseline_pipeline_definition("5")
+    assert current.manifest_sha256 != legacy.manifest_sha256
+    with pytest.raises(ReplayInputUnavailable):
+        runner.run(query, old, current)
+    seen: set[int] = set()
+    for seed in range(10):
+        request = replace(query, seed=seed)
+        previous = runner.run(request, old, legacy)
+        assert runner.run(request, mature, legacy) == previous
+        assert all(i.recording_id.int <= 35 for i in previous)
+        items = runner.run(request, mature, current)
+        assert {i.recording_id.int for i in items[:5]} == set(range(1, 6))
+        seen.update(i.recording_id.int for i in items if i.recording_id.int > 35)
+        assert len({i.artist_key for i in items}) == 20
+    assert len(seen) > 30
+
+
+def test_related_likes_ignore_self_and_separate_namesakes_and_compilations() -> None:
+    liked = _track(uuid4(), artist="credit", release="edition", preference="LIKED")
+    sibling = _track(uuid4(), artist="other-credit")
+    compilation = _track(uuid4(), artist="namesake", release="edition")
+    unknown = _track(uuid4(), artist="unmatched")
+    likes = {
+        liked.recording_id: ("credit", "edition"),
+        uuid4(): ("credit", None),
+        uuid4(): ("unmatched", None),
+    }
+    keys = {"credit": "act", "other-credit": "act", "namesake": "distinct"}
+    frozen = freeze_related_likes((liked, sibling, compilation, unknown), likes, keys)
+    assert [(t.other_artist_likes, t.other_release_likes) for t in frozen] == [
+        (1, 0),
+        (2, 0),
+        (0, 1),
+        (1, 0),
+    ]
+    assert recommendation_snapshot_track_document(liked) == recommendation_snapshot_track_document(
+        frozen[0]
+    )
+    assert (
+        recommendation_snapshot_track_document(frozen[0], related=True)["other_artist_likes"] == 1
+    )
+    with pytest.raises(ValueError):
+        replace(unknown, other_release_likes=1)
+    for bad in (-1, 2**31, True):
+        with pytest.raises(ValueError):
+            replace(liked, other_artist_likes=bad)
+
+
+@pytest.mark.parametrize(
+    ("artist", "release", "expected"),
+    [(1, 0, 0.05), (0, 1, 0.12), (1, 1, 0.17), (3, 2, 0.26), (100, 100, 0.36)],
+)
+def test_cpu8_saturates_related_evidence_only_for_neutral_tracks(
+    artist: int, release: int, expected: float
+) -> None:
+    runner = RecommendationPipelineRunner()
+    query = replace(_query(uuid4()), exploration=0)
+    original = _track(uuid4(), release="album")
+    current = baseline_pipeline_definition("8")
+    candidate = replace(original, other_artist_likes=artist, other_release_likes=release)
+    page = replace(_snapshot((candidate,)), policy_version="9", owner_organic_play_count=0)
+    (item,) = runner.run(query, page, current)
+    (control,) = runner.run(query, replace(page, tracks=(original,)), current)
+    assert item.score - control.score == pytest.approx(expected)
+    assert "RELATED_ARTIST_RELEASE_METADATA" in item.reason_codes
+    liked = replace(candidate, preference="LIKED")
+    (favorite,) = runner.run(query, replace(page, tracks=(liked,)), current)
+    assert all(c.source_key != "related_likes" for c in favorite.contributions)
+
+
+def test_cpu8_does_not_double_count_structured_likes() -> None:
+    liked = replace(_track(uuid4(), preference="LIKED"), artist_acts=("one",))
+    sibling = replace(
+        _track(uuid4(), artist="alternate", release="album"),
+        artist_acts=("one",),
+        other_artist_likes=1,
+        other_release_likes=1,
+    )
+    page = replace(_snapshot((liked, sibling)), policy_version="9", owner_organic_play_count=0)
+    items = RecommendationPipelineRunner().run(
+        _query(uuid4()), page, baseline_pipeline_definition("8")
+    )
+    item = next(i for i in items if i.recording_id == sibling.recording_id)
+    raw = {c.source_key: c.raw_score for c in item.contributions}
+    assert raw["related_likes"] == pytest.approx(0.12)
+    assert raw["artist_release_metadata"] > 0
+
+
+@pytest.mark.parametrize("preference", ["LIKED", "NEUTRAL"])
+def test_cpu9_affinity_audio_and_exploration_are_independently_bounded(preference: str) -> None:
+    runner = RecommendationPipelineRunner()
+    query = replace(_query(uuid4(), seed=32), exploration=0)
+    track = _track(uuid4(), preference=preference, release="album")
+    base = replace(_snapshot((track,)), policy_version="11", owner_organic_play_count=120)
+    current = baseline_pipeline_definition("9")
+    previous = baseline_pipeline_definition("8")
+    assert (
+        previous.manifest_sha256
+        == "05c75a6b633fca36da9cd4d0aaffdb829d66a00a7117a2c2256cbf36254d5248"
+    )
+    legacy = replace(base, policy_version="10")
+    with pytest.raises(ReplayInputUnavailable):
+        runner.run(query, base, previous)
+    with pytest.raises(ReplayInputUnavailable):
+        runner.run(query, legacy, current)
+
+    (original,) = runner.run(query, base, current)
+    assert all(c.source_key != "related_likes" for c in original.contributions)
+    sibling = replace(track, other_artist_likes=100, other_release_likes=100)
+    (related,) = runner.run(query, replace(base, tracks=(sibling,)), current)
+    assert related.score - original.score == pytest.approx(0.045 if preference == "LIKED" else 0.36)
+    for ppm in (-1_000_000, 0, 250_000, 1_000_000):
+        scored = replace(track, audio_profile=HASH_A, audio_similarity_ppm=ppm)
+        (item,) = runner.run(query, replace(base, tracks=(scored,)), current)
+        assert item.score - original.score == pytest.approx(max(0, ppm) * 0.2 / 1_000_000)
+        assert ("AUDIO_SIMILARITY" in item.reason_codes) == (ppm > 0)
+
+    varied = replace(query, exploration=0.2)
+    (new,) = runner.run(varied, base, current)
+    (old,) = runner.run(varied, legacy, previous)
+    if preference == "LIKED":
+        draw = next(c.raw_score for c in new.contributions if c.source_key == "exploration")
+        assert new.score - original.score == pytest.approx(draw * 0.025, abs=1e-8)
+        assert old.score - original.score == pytest.approx(draw * 0.07, abs=1e-8)
+    else:
+        assert new.score == old.score
+
+
+def test_cpu10_rotates_competing_likes_without_changing_the_frozen_pool() -> None:
+    runner = RecommendationPipelineRunner()
+    old = baseline_pipeline_definition("9")
+    current = baseline_pipeline_definition("10")
+    assert old.manifest_sha256 == "bc2cafb578cbfef3fce410edf9c33c673ed6b2db145953dbf5b78b83b71d5c8a"
+    assert old.generator_budgets == current.generator_budgets
+    assert [c for c in old.components if c.kind != "ranker"] == [
+        c for c in current.components if c.kind != "ranker"
+    ]
+    tracks = tuple(
+        replace(
+            _track(
+                UUID(int=i),
+                artist=str(i),
+                release=str(i),
+                preference="LIKED" if i <= 64 else "NEUTRAL",
+            ),
+            audio_profile=HASH_A,
+            audio_similarity_ppm=400_000 if i <= 12 else 280_000,
+            other_artist_likes=4 if i <= 12 else 1,
+            other_release_likes=1 if i <= 12 else 0,
+        )
+        for i in range(1, 145)
+    )
+    page = replace(_snapshot(tracks), policy_version="11", owner_organic_play_count=120)
+    request = replace(_query(uuid4(), limit=50), exploration=0)
+    assert runner.run(request, page, old) == runner.run(request, page, current)
+    with pytest.raises(ReplayInputUnavailable):
+        runner.run(request, replace(page, policy_version="10"), current)
+    heard: dict[str, set[UUID]] = {"9": set(), "10": set()}
+    for seed in range(48):
+        varied = replace(request, exploration=0.2, seed=seed)
+        for pipeline in (old, current):
+            result = runner.run(varied, page, pipeline)
+            likes = [t.recording_id for t in result[:20] if t.recording_id.int <= 64]
+            assert len(likes) == 5
+            assert sum(t.recording_id.int <= 64 for t in result[20:]) == 8
+            heard[pipeline.version].update(likes)
+            if seed == 0:
+                assert runner.run(varied, page, pipeline) == result
+                assert runner.run(replace(varied, limit=20), page, pipeline) == result[:20]
+    assert len(heard["9"]) <= 12
+    assert len(heard["10"]) > len(heard["9"])
+
+
+@pytest.mark.parametrize("exploration", [0.0, 0.1, 0.2, 1.0])
+@pytest.mark.parametrize("preference", ["LIKED", "NEUTRAL"])
+def test_cpu10_preserves_audio_and_tapers_only_the_liked_recency_premium(
+    exploration: float, preference: str
+) -> None:
+    runner = RecommendationPipelineRunner()
+    query = replace(_query(uuid4(), seed=32), exploration=exploration)
+    new = replace(
+        _track(UUID(int=100), preference=preference, release="r"),
+        audio_similarity_ppm=800_000,
+        audio_profile=HASH_A,
+        other_release_likes=1,
+    )
+    old = replace(new, recording_id=UUID(int=101), release_date_ordinal=735_000)
+    page = replace(_snapshot((new, old)), policy_version="11", owner_organic_play_count=120)
+    for version in ("9", "10"):
+        pipe = baseline_pipeline_definition(version)
+        zero = runner.candidate_pool(replace(query, exploration=0), page, pipe)
+        baseline = {x.candidate.recording_id: x.score for x in zero}
+        assert baseline[new.recording_id] - baseline[old.recording_id] == pytest.approx(0.30)
+        for item in runner.candidate_pool(query, page, pipe):
+            t = item.candidate.track
+            raw = {c.source_key: c.raw_score for c in item.candidate.contributions}
+            assert raw["audio_similarity"] == 0.8
+            draw = raw.get("exploration", 0.0)
+            if preference == "LIKED":
+                delta = exploration * draw * (0.4 if version == "10" else 0.125)
+                if version == "10" and t.recording_id == new.recording_id:
+                    delta -= 0.30 * min(1.0, exploration / 0.20)
+            else:
+                delta = (
+                    exploration
+                    * (0.60 if version == "10" else 0.50)
+                    * min(8.0, -math.log(max(1 - draw, 1e-12)))
+                )
+            assert item.score - baseline[t.recording_id] == pytest.approx(delta, abs=1e-8)
+
+
+def test_audio_snapshot_requires_one_profile_and_valid_quantized_scores() -> None:
+    track = _track(uuid4())
+    for ppm in (-1_000_001, 1_000_001, True, None):
+        with pytest.raises(ValueError):
+            replace(track, audio_similarity_ppm=ppm, audio_profile=HASH_A)
+    for profile in (HASH_A[:-1], HASH_A.upper(), None):
+        with pytest.raises(ValueError):
+            replace(track, audio_similarity_ppm=0, audio_profile=profile)
+    first = replace(track, audio_similarity_ppm=0, audio_profile=HASH_A)
+    second = replace(first, recording_id=uuid4(), audio_profile=HASH_B)
+    with pytest.raises(ValueError, match="mixed audio"):
+        replace(_snapshot((first, second)), policy_version="11")
+    assert "audio_profile" not in recommendation_snapshot_track_document(first, related=True)
+    assert (
+        recommendation_snapshot_track_document(first, related=True, audio=True)[
+            "audio_similarity_ppm"
+        ]
+        == 0
+    )
+
+
+def test_cpu8_exploration_varies_neutral_scores_and_preserves_liked_competition() -> None:
+    runner = RecommendationPipelineRunner()
+    tracks = tuple(
+        _track(UUID(int=i), artist=str(i), preference="LIKED" if i <= 64 else "NEUTRAL")
+        for i in range(1, 120)
+    )
+    page = replace(_snapshot(tracks), policy_version="9", owner_organic_play_count=120)
+    legacy = replace(page, policy_version="8")
+    for seed in range(10):
+        query = replace(_query(uuid4(), limit=20, seed=seed), exploration=0.2)
+        old = runner.candidate_pool(query, legacy, baseline_pipeline_definition("7"))
+        new = runner.candidate_pool(query, page, baseline_pipeline_definition("8"))
+        assert [x for x in new if x.candidate.track.preference == "LIKED"] == [
+            x for x in old if x.candidate.track.preference == "LIKED"
+        ]
+        assert max(x.score for x in new if x.candidate.track.preference == "NEUTRAL") > max(
+            x.score for x in old if x.candidate.track.preference == "NEUTRAL"
+        )
+
+
+def test_cpu8_replay_and_zero_exploration_keep_the_original_score_order() -> None:
+    runner = RecommendationPipelineRunner()
+    current = baseline_pipeline_definition("8")
+    previous = baseline_pipeline_definition("7")
+    assert (
+        previous.manifest_sha256
+        == "c2ab9093928b878303f7b2b41991170662986304ad9a69cb654464668cdf78b1"
+    )
+    tracks = tuple(
+        _track(UUID(int=i), artist=str(i), preference="LIKED" if i <= 5 else "NEUTRAL")
+        for i in range(1, 70)
+    )
+    query = replace(_query(uuid4(), limit=50), exploration=0)
+    page = replace(_snapshot(tracks), policy_version="9", owner_organic_play_count=120)
+    legacy = replace(page, policy_version="8")
+    assert runner.run(query, page, current) == runner.run(query, legacy, previous)
+    for bad in (legacy, replace(page, owner_organic_play_count=None)):
+        with pytest.raises(ReplayInputUnavailable):
+            runner.run(query, bad, current)
+    active = replace(query, exploration=0.2)
+    ranked = runner.run(active, page, current)
+    assert ranked == runner.run(active, replace(page, tracks=tracks[::-1]), current)
+    assert [i.source_rank for i in ranked] == list(range(1, 51))
+    assert 1 <= sum(i.recording_id.int <= 5 for i in ranked[:7]) <= 2
+    assert sum(i.recording_id.int <= 5 for i in ranked[:20]) == 5
+
+
+def test_cpu7_expands_like_pool_without_rewriting_archived_ranking() -> None:
+    runner = RecommendationPipelineRunner()
+    query = _query(uuid4(), limit=50)
+    tracks = tuple(
+        _track(UUID(int=i), artist=str(i), preference="LIKED" if i <= 64 else "NEUTRAL")
+        for i in range(1, 151)
+    )
+    old = replace(_snapshot(tracks), policy_version="7", owner_organic_play_count=150)
+    new = replace(old, policy_version="8")
+    current = baseline_pipeline_definition("7")
+    registry = StaticRecommendationVersionRegistry(current)
+    previous = registry.resolve("cpu-baseline", "6")
+    assert previous.manifest_sha256 == (
+        "2ae152d6e44ac318bae0a1e260e94cecdd17d9e52d60247a026d8c77843d16ce"
+    )
+    assert all(item.recording_id.int <= 64 for item in runner.run(query, old, previous))
+    for bad in (old, replace(new, owner_organic_play_count=None)):
+        with pytest.raises(ReplayInputUnavailable):
+            runner.run(query, bad, current)
+    scored = runner.candidate_pool(query, new, current)
+    assert sum(item.candidate.track.preference == "LIKED" for item in scored) == 64
+    page = runner.rank(query, scored, current)
+    assert len(page) == 50
+    assert sum(item.recording_id.int <= 64 for item in page) == 5
+    queued = tuple(item.recording_id for item in page)
+    more = runner.run(replace(query, excluded_recording_ids=queued), new, current)
+    assert len(more) == 50 and not set(queued).intersection(item.recording_id for item in more)
+
+
+def test_owner_history_count_is_bound_to_v7_and_distinguishes_zero_from_missing() -> None:
+    owner = uuid4()
+    old = recommendation_input_snapshot_document(
+        owner, interaction_watermark=0, tracks=(), policy_version="7"
+    )
+    assert "owner_organic_play_count" not in old
+    for count in (0, 1, 100):
+        doc = recommendation_input_snapshot_document(
+            owner,
+            interaction_watermark=0,
+            tracks=(),
+            policy_version="7",
+            owner_organic_play_count=count,
+        )
+        assert doc == {**old, "owner_organic_play_count": count}
+    for policy, value in (("6", 1), ("7", -1), ("7", True)):
+        with pytest.raises(ValueError, match="history"):
+            recommendation_input_snapshot_document(
+                owner,
+                interaction_watermark=0,
+                tracks=(),
+                policy_version=policy,
+                owner_organic_play_count=value,
+            )
 
 
 @pytest.mark.parametrize(
@@ -572,6 +993,65 @@ def test_exact_and_algorithmic_replay_match_and_missing_retained_input_fails() -
     runtime.snapshot = _snapshot(snapshot.tracks)
     with pytest.raises(ReplayInputUnavailable):
         service.algorithmic_replay(user_id, served.request.recommendation_request_id)
+
+
+def test_unfamiliar_wave_requires_positive_audio_match_and_replays_its_filtered_pool() -> None:
+    def match(artist: str, ppm: int = 550_000) -> SnapshotTrack:
+        return replace(
+            _track(uuid4(), artist=artist), audio_profile=HASH_A, audio_similarity_ppm=ppm
+        )
+
+    liked = replace(match("artist"), preference="LIKED")
+    new = match("artist")
+    queued = match("queued")
+    tracks = (
+        liked,
+        new,
+        queued,
+        replace(match("heard"), play_count=1, recommended_play_count=1),
+        replace(match("veto"), excluded=True),
+        replace(match("disliked"), preference="DISLIKED"),
+        match("orthogonal", 0),
+        match("negative", -500_000),
+        _track(uuid4(), artist="unscored"),
+    )
+    snapshot = replace(_snapshot(tracks), policy_version="11", owner_organic_play_count=0)
+    runtime = _MemoryRuntime(snapshot)
+    pipeline = baseline_pipeline_definition("10")
+    service = RecommendationService(
+        snapshots=runtime,
+        traces=runtime,
+        registry=StaticRecommendationVersionRegistry(pipeline),
+        ids=uuid4,
+        clock=lambda: NOW,
+    )
+    ordinary = _query(liked.recording_id)
+    query = replace(ordinary, unfamiliar_only=True, excluded_recording_ids=(queued.recording_id,))
+    result = service.recommend(query)
+    assert result.request.canonical_request["unfamiliar_only"] is True
+    assert [item.recording_id for item in result.items] == [new.recording_id]
+    assert "AUDIO_SIMILARITY" in result.items[0].reason_codes
+    assert (
+        service.algorithmic_replay(query.user_id, result.request.recommendation_request_id)
+        == result
+    )
+    normal = service.recommend(ordinary)
+    assert "unfamiliar_only" not in normal.request.canonical_request
+    assert liked.recording_id in {item.recording_id for item in normal.items}
+
+    runner = RecommendationPipelineRunner()
+    assert runner.filter_snapshot_tracks(query, snapshot) == (new,)
+    ranked = runner.rank_external_scores(
+        query,
+        snapshot,
+        [(t.recording_id, 0.1) for t in tracks],
+        pipeline,
+        source_key="external",
+        source_version="1",
+    )
+    assert [item.recording_id for item in ranked] == [new.recording_id]
+    exhausted = replace(query, excluded_recording_ids=(queued.recording_id, new.recording_id))
+    assert service.recommend(exhausted).items == ()
 
 
 def test_continuation_excludes_recordings_before_diversity_without_losing_taste() -> None:

@@ -27,7 +27,14 @@ public data class OnlinePlaybackCheckpoint(
     val genre: String? = null,
     val albumTitle: String? = null,
     val albumArtist: String? = null,
+    val unfamiliarOnly: Boolean = false,
 ) {
+    init {
+        // Old readers ignore the flag and play a finite queue instead of refilling it with ordinary songs.
+        require(!unfamiliarOnly || (waveMode == null && genre == null && albumTitle == null &&
+            albumArtist == null && items.none { it.albumTrack }))
+    }
+
     public fun toJson(): JsonObject = buildJsonObject {
         put("items", JsonArray(items.map { entry ->
             buildJsonObject {
@@ -43,6 +50,7 @@ public data class OnlinePlaybackCheckpoint(
         put("position_ms", positionMs)
         put("repeat_mode", repeatMode)
         put("wave_mode", waveMode)
+        if (unfamiliarOnly) put("unfamiliar_only", true)
         put("genre", genre)
         put("album_title", albumTitle?.take(256))
         put("album_artist", albumArtist?.take(256))
@@ -66,6 +74,7 @@ public data class OnlinePlaybackCheckpoint(
             return OnlinePlaybackCheckpoint(
                 entries, current, position, value.text("repeat_mode") ?: "OFF",
                 value.text("wave_mode"), value.text("genre"), value.text("album_title"), value.text("album_artist"),
+                unfamiliarOnly = value["unfamiliar_only"] == JsonPrimitive(true),
             )
         }
 

@@ -235,6 +235,38 @@ def test_one_exact_pass_per_route(tmp_path: Path, source: str, route: str) -> No
         )
 
 
+def test_shared_recording_uses_only_declared_active_sources_and_keeps_original_scope(
+    tmp_path: Path,
+) -> None:
+    actor, agent = fixture(tmp_path)
+    providers = ["jamendo", "bandcamp", "yandex"]
+    heartbeat(tmp_path, sources=providers, authorized_sources=[])
+    item = AgentRecording(artist="Artist", title="Song", duration_ms=180000, recording_mbid=uuid4())
+    context = Mock(fence=LeaseFence(uuid4(), "fixture", 1))
+    context.defer_for_agent.side_effect = JobResourceWait()
+    assert not agent.available(actor)
+    with pytest.raises(TerminalJobError, match="agent_source_not_authorized"):
+        agent.acquire(actor, context, item, waits=0)
+    assert not list((tmp_path / "requests").glob("*.json"))
+    heartbeat(tmp_path, sources=providers, authorized_sources=["bandcamp"])
+    assert agent.available(actor)
+    with pytest.raises(JobResourceWait):
+        agent.acquire(actor, context, item, waits=0)
+    (status,) = (tmp_path / "status").glob("*.json")
+    assert json.loads(status.read_bytes())["shared_sources"] == ["bandcamp"]
+    heartbeat(tmp_path, sources=providers, authorized_sources=["bandcamp", "yandex"])
+    with pytest.raises(JobResourceWait):
+        agent.acquire(actor, context, item, waits=1)
+    assert json.loads(status.read_bytes())["shared_sources"] == ["bandcamp"]
+    heartbeat(tmp_path, sources=providers, authorized_sources=["yandex"])
+    with (
+        patch.object(agent, "cancel") as cancel,
+        pytest.raises(TerminalJobError, match="agent_source_not_authorized"),
+    ):
+        agent.acquire(actor, context, item, waits=2)
+    cancel.assert_called_once()
+
+
 def test_scope_and_strict_matching(tmp_path: Path) -> None:
     actor, agent = fixture(tmp_path)
     item = AgentRecording(artist="Artist", title="Song", duration_ms=180000)

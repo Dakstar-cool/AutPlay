@@ -7,11 +7,13 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
 import pytest
 import rfc8785
+from autplay.adapters.postgresql.sona_native_dataset import _r15_inventory
 from autplay.application.adaptive_recommendations import canonical_sha256
 from autplay.application.recommendations import (
     RecommendationPipelineRunner,
@@ -47,6 +49,7 @@ from autplay.domain.sona_training import (
     SonaTeacherSnapshot,
     SonaTeacherTarget,
 )
+from autplay.entrypoints import sona_native_dataset as native_cli
 
 OWNER, DEVICE, RECORDING, REQUEST, IMPRESSION, LISTEN = (UUID(int=i) for i in range(1, 7))
 START = datetime(2026, 11, 1, tzinfo=UTC)
@@ -64,23 +67,37 @@ def capture(
     identity_status: str = "ACTIVE",
     policy_version: str = "1",
     pipeline_version: str | None = None,
+    owner_organic_play_count: int | None = None,
+    other_artist_likes: int = 0,
+    other_release_likes: int = 0,
+    audio_similarity_ppm: int | None = None,
+    starter_artist_weight: int = 0,
     seed: int = 0,
+    exploration: float = 0.2,
+    liked: UUID | None = None,
     collection_v2: bool = False,
 ) -> NativeCaptureRow:
     created = START + timedelta(days=days)
+    schema = int(policy_version)
     tracks = tuple(
         SnapshotTrack(
             recording_id=recording,
             user_track_ref_id=UUID(int=110) if policy_version == "2" else None,
             artist_key="artist",
-            artist_acts=("lead", "guest") if policy_version in {"3", "4", "5", "6"} else (),
-            diversity_artist_key="lead" if policy_version in {"5", "6"} else None,
-            release_key=None,
+            artist_acts=("lead", "guest") if schema >= 3 else (),
+            diversity_artist_key="lead" if schema >= 5 else None,
+            release_key="edition" if schema >= 9 and recording == RECORDING else None,
+            other_artist_likes=other_artist_likes,
+            other_release_likes=other_release_likes if recording == RECORDING else 0,
+            audio_similarity_ppm=audio_similarity_ppm if recording == RECORDING else None,
+            audio_profile="a" * 64
+            if recording == RECORDING and audio_similarity_ppm is not None
+            else None,
             metadata_tokens=("rock",),
             availability="LOCAL",
             authorized=True,
             identity_status=identity_status,
-            preference="NEUTRAL",
+            preference="LIKED" if recording == liked else "NEUTRAL",
             excluded=False,
             play_count=0,
             organic_play_count=0,
@@ -88,17 +105,20 @@ def capture(
             last_played_at_ms=None,
             added_at_ms=1,
             release_date_ordinal=None,
+            starter_artist_weight=starter_artist_weight,
             owner_identity_decision_id=UUID(int=111) if policy_version == "2" else None,
             verified_audio_variant_id=UUID(int=112) if policy_version == "2" else None,
-            favorites_play_age_ms=86_400_000
-            if policy_version in {"4", "5", "6"} and recording == RECORDING
-            else None,
+            favorites_play_age_ms=86_400_000 if schema >= 4 and recording == RECORDING else None,
         )
         for recording in (RECORDING, UUID(int=99))
     )
     watermark = max((f.get("server_sequence", 0) for f in facts), default=0)
     snapshot = recommendation_input_snapshot_document(
-        OWNER, interaction_watermark=watermark, tracks=tracks, policy_version=policy_version
+        OWNER,
+        interaction_watermark=watermark,
+        tracks=tracks,
+        policy_version=policy_version,
+        owner_organic_play_count=owner_organic_play_count,
     )
     reference = RecommendationSnapshotRef(
         snapshot_id=UUID(int=number + 100),
@@ -111,9 +131,11 @@ def capture(
         policy_snapshot_sha256=canonical_sha256(recommendation_policy_snapshot_document(tracks)),
     )
     baseline = RecommendationInputSnapshot(
-        reference, tracks, created + timedelta(days=180), policy_version
+        reference, tracks, created + timedelta(days=180), policy_version, owner_organic_play_count
     )
-    query = RecommendationQuery(OWNER, RecommendationSurface.RECOMMENDATIONS, limit=2, seed=seed)
+    query = RecommendationQuery(
+        OWNER, RecommendationSurface.RECOMMENDATIONS, limit=2, seed=seed, exploration=exploration
+    )
     pipeline = baseline_pipeline_definition(
         policy_version if pipeline_version is None else pipeline_version
     )
@@ -211,6 +233,94 @@ def test_scoped_v2_history_is_not_used_to_label_an_older_v1_request() -> None:
         replay()
 
 
+def test_r15_cli_never_falls_back_to_unbounded_history(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        native_cli, "load_api_settings", lambda: SimpleNamespace(native_history_start_utc=None)
+    )
+    monkeypatch.setattr(native_cli, "create_engine", lambda *a, **k: pytest.fail("database read"))
+    assert (
+        native_cli.main(
+            [
+                "--r15",
+                "--train-end",
+                "2026-11-11T00:00:00Z",
+                "--validation-end",
+                "2026-11-21T00:00:00Z",
+            ]
+        )
+        == 2
+    )
+    output = capsys.readouterr()
+    assert not output.out
+    assert json.loads(output.err) == {"status": "blocked", "code": "HISTORY_START_REQUIRED"}
+
+
+@pytest.mark.parametrize(
+    ("cpu", "policy_version", "plays"),
+    [
+        ("5", "6", None),
+        ("5", "7", None),
+        ("6", "7", 0),
+        ("7", "8", 0),
+        ("8", "9", 0),
+        ("8", "10", 0),
+        ("9", "11", 0),
+        ("10", "11", 0),
+    ],
+)
+def test_r15_requires_the_same_scope_before_replaying_rankings(
+    cpu: str, policy_version: str, plays: int | None
+) -> None:
+    def scoped(row: NativeCaptureRow, start: datetime = START) -> NativeCapture:
+        return decode_native_capture(row, current_revision=1, now=NOW, history_start=start)
+
+    for v2 in (False, True):
+        row = capture(
+            [],
+            collection_v2=v2,
+            policy_version=policy_version,
+            pipeline_version=cpu,
+            owner_organic_play_count=plays,
+        )
+        # The general reader remains backwards compatible, even for an unscoped V2.
+        assert not decode(row).blockers
+        with pytest.raises(CaptureRejected, match="HISTORY_SCOPE_MISMATCH"):
+            scoped(row)
+    with pytest.raises(CaptureRejected, match="BEFORE_HISTORY_START"):
+        scoped(replace(row, payload=b"not inspected"), START + timedelta(seconds=1))
+    for start in (
+        START.replace(tzinfo=None),
+        START.replace(microsecond=1),
+        NOW + timedelta(days=1),
+    ):
+        with pytest.raises(CaptureRejected, match="INVALID_HISTORY_START"):
+            scoped(row, start)
+
+    doc = json.loads(row.payload)
+    doc["admission_blocker"] = "SCOPED_HISTORY_REVIEW_REQUIRED"
+    doc["history_scope"] = {
+        "start_utc": START.isoformat().replace("+00:00", "Z"),
+        "prior_sync": 3,
+        "prior_portable": 1,
+        "policy": "SERVER_ACCEPTANCE_UTC_V1",
+    }
+    payload = rfc8785.dumps(doc)
+    row = replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest())
+    with pytest.raises(CaptureRejected, match="HISTORY_SCOPE_MISMATCH"):
+        scoped(row, START - timedelta(seconds=1))
+    with pytest.raises(CaptureRejected, match="CONSENT_REVISION_MISMATCH"):
+        scoped(replace(row, consent_revision=2))
+    cases, report = build_native_training_cases(
+        [scoped(row)], train_end_ms=TRAIN_END, validation_end_ms=VALIDATION_END
+    )
+    assert not cases
+    assert report["rejection_counts"] == {"SCOPED_HISTORY_REVIEW_REQUIRED": 1}
+    assert not report["quality_eligible"] and not report["training_started"]
+    assert str(OWNER) not in json.dumps(report)
+
+
 def test_v2_native_capture_replays_owner_verified_provisional_universe() -> None:
     row = capture([], identity_status="PROVISIONAL", policy_version="2")
     parsed = decode(row)
@@ -243,16 +353,20 @@ def test_v5_native_capture_replays_the_frozen_artist_group() -> None:
     assert parsed.baseline.tracks[0].diversity_artist_key == "lead"
 
 
-def test_v6_native_capture_replays_with_the_frozen_v5_pipeline() -> None:
+@pytest.mark.parametrize(
+    ("policy_version", "selection"),
+    [("6", "artist_reserve_then_recent_added_v6"), ("7", "balanced_library_v7")],
+)
+def test_native_capture_replays_with_the_frozen_v5_pipeline(
+    policy_version: str, selection: str
+) -> None:
     previous = decode(capture([], policy_version="5"))
-    parsed = decode(capture([], policy_version="6", pipeline_version="5"))
+    parsed = decode(capture([], policy_version=policy_version, pipeline_version="5"))
     doc = parsed.document
-    assert parsed.baseline.policy_version == "6"
+    assert parsed.baseline.policy_version == policy_version
     assert parsed.baseline.tracks == previous.baseline.tracks
     assert doc["candidate_policy_cap"] == doc["input_snapshot"]["max_tracks"] == 1024
-    assert doc["input_snapshot"]["selection_policy"] == (
-        "recent_favorites_then_artist_reserve_then_recent_added_v6"
-    )
+    assert doc["input_snapshot"]["selection_policy"] == "recent_favorites_then_" + selection
     assert doc["input_snapshot_sha256"] != previous.document["input_snapshot_sha256"]
     assert doc["request_sha256"] != previous.document["request_sha256"]
     assert doc["request"]["pipeline"] == previous.document["request"]["pipeline"]
@@ -260,6 +374,435 @@ def test_v6_native_capture_replays_with_the_frozen_v5_pipeline() -> None:
     assert doc["request"]["pipeline"]["version"] == "5"
     assert doc["ranking"]["items"]
     assert doc["ranking"] == previous.document["ranking"]
+
+
+def test_snapshot_seven_replays_the_frozen_owner_count_only_for_cpu_six() -> None:
+    def replay(cpu: str, plays: int | None) -> NativeCapture:
+        return decode(
+            capture(
+                [],
+                policy_version="7",
+                pipeline_version=cpu,
+                owner_organic_play_count=plays,
+                starter_artist_weight=5,
+                collection_v2=True,
+            )
+        )
+
+    legacy = replay("5", None)
+    counted = replay("5", 500)
+    assert "owner_organic_play_count" not in legacy.document["input_snapshot"]
+    assert counted.baseline.owner_organic_play_count == 500
+    assert legacy.document["input_snapshot_sha256"] != counted.document["input_snapshot_sha256"]
+    assert legacy.document["ranking"] == counted.document["ranking"]
+    cold = replay("6", 0)
+    mature = replay("6", 500)
+    assert cold.baseline.owner_organic_play_count == 0
+    assert cold.document["input_snapshot"]["owner_organic_play_count"] == 0
+    assert cold.document["input_snapshot"]["selection_policy"] == (
+        "recent_favorites_then_starter_artist_then_balanced_library_v7"
+    )
+    assert mature.baseline.owner_organic_play_count == 500
+    assert cold.document["candidate_scores"] != mature.document["candidate_scores"]
+    assert mature.document["input_snapshot_sha256"] == counted.document["input_snapshot_sha256"]
+    assert mature.document["request_sha256"] != counted.document["request_sha256"]
+    # A valid request and snapshot from a mature account cannot replay a cold-start ranking.
+    payload = rfc8785.dumps({**mature.document, "ranking": cold.document["ranking"]})
+    with pytest.raises(CaptureRejected, match="RANKING_REPLAY_MISMATCH"):
+        decode(replace(mature.row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+
+
+def test_cpu7_replays_only_the_frozen_snapshot_eight_selection() -> None:
+    row = capture(
+        [],
+        policy_version="8",
+        pipeline_version="7",
+        owner_organic_play_count=500,
+        starter_artist_weight=5,
+        collection_v2=True,
+    )
+    parsed = decode(row)
+    assert parsed.baseline.owner_organic_play_count == 500
+    assert parsed.document["input_snapshot"]["selection_policy"] == (
+        "recent_favorites_then_seeded_release_rotation_v8"
+    )
+    assert parsed.document["request"]["pipeline"]["version"] == "7"
+    doc = json.loads(row.payload)
+    doc["input_snapshot"]["schema_version"] = 7
+    payload = rfc8785.dumps(doc)
+    with pytest.raises(CaptureRejected, match="CANDIDATE_POLICY_MISMATCH"):
+        decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+
+
+def test_cpu8_snapshot_selection_changes_identity_but_not_replay_for_identical_tracks() -> None:
+    def replay(policy: str) -> NativeCapture:
+        return decode(
+            capture(
+                [],
+                policy_version=policy,
+                pipeline_version="8",
+                owner_organic_play_count=50,
+                other_artist_likes=4,
+                other_release_likes=2,
+                collection_v2=True,
+            )
+        )
+
+    old, new = replay("9"), replay("10")
+    assert old.baseline.tracks == new.baseline.tracks
+    assert new.document["input_snapshot"]["selection_policy"] == (
+        "recent_favorites_then_balanced_liked_rotation_v10"
+    )
+    assert old.document["request"]["pipeline"] == new.document["request"]["pipeline"]
+    assert old.document["input_snapshot_sha256"] != new.document["input_snapshot_sha256"]
+    assert old.document["request_sha256"] != new.document["request_sha256"]
+    assert old.document["candidate_scores"] == new.document["candidate_scores"]
+    assert old.document["ranking"] == new.document["ranking"]
+    doc = json.loads(new.row.payload)
+    doc["input_snapshot"]["selection_policy"] = old.document["input_snapshot"]["selection_policy"]
+    payload = rfc8785.dumps(doc)
+    with pytest.raises(CaptureRejected, match="SNAPSHOT_HASH_MISMATCH"):
+        decode(replace(new.row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+
+
+def test_cpu8_replays_frozen_likes_from_outside_the_snapshot() -> None:
+    def replay(artist: int, release: int) -> NativeCapture:
+        return decode(
+            capture(
+                [],
+                policy_version="9",
+                pipeline_version="8",
+                owner_organic_play_count=0,
+                other_artist_likes=artist,
+                other_release_likes=release,
+                collection_v2=True,
+            )
+        )
+
+    empty = replay(0, 0)
+    related = replay(4, 2)
+    track, other = related.baseline.tracks
+    assert related.document["input_snapshot"]["selection_policy"] == (
+        "recent_favorites_then_related_likes_v9"
+    )
+    assert (track.other_artist_likes, track.other_release_likes) == (4, 2)
+    assert (other.other_artist_likes, other.other_release_likes) == (4, 0)
+    assert all(
+        t["other_artist_likes"] == t["other_release_likes"] == 0
+        for t in empty.document["input_snapshot"]["tracks"]
+    )
+    assert related.document["candidate_scores"] != empty.document["candidate_scores"]
+    assert any(
+        c["source_key"] == "related_likes"
+        for item in related.document["ranking"]["items"]
+        for c in item["contributions"]
+    )
+    assert (
+        replay(2_147_483_647, 2_147_483_647).baseline.tracks[0].other_release_likes == 2_147_483_647
+    )
+    payload = rfc8785.dumps(
+        {**related.document, "candidate_scores": empty.document["candidate_scores"]}
+    )
+    with pytest.raises(CaptureRejected, match="CANDIDATE_SCORES_MISMATCH"):
+        decode(replace(related.row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+
+
+@pytest.mark.parametrize("exploration", [0.0, 0.2])
+def test_cpu10_reuses_snapshot_eleven_and_binds_scores_to_the_ranker(
+    exploration: float,
+) -> None:
+    def replay(cpu: str) -> NativeCapture:
+        return decode(
+            capture(
+                [],
+                policy_version="11",
+                pipeline_version=cpu,
+                owner_organic_play_count=50,
+                other_artist_likes=4,
+                other_release_likes=2,
+                audio_similarity_ppm=900_000,
+                liked=UUID(int=99),
+                exploration=exploration,
+                seed=17,
+                collection_v2=True,
+            )
+        )
+
+    older, newer = replay("9"), replay("10")
+    assert older.baseline == newer.baseline
+    assert older.document["input_snapshot"] == newer.document["input_snapshot"]
+    assert older.document["input_snapshot_sha256"] == newer.document["input_snapshot_sha256"]
+    assert older.document["request_sha256"] != newer.document["request_sha256"]
+    if exploration == 0:
+        assert older.document["candidate_scores"] == newer.document["candidate_scores"]
+        assert older.document["ranking"] == newer.document["ranking"]
+    else:
+        assert older.document["candidate_scores"] != newer.document["candidate_scores"]
+        payload = rfc8785.dumps(
+            {**newer.document, "candidate_scores": older.document["candidate_scores"]}
+        )
+        with pytest.raises(CaptureRejected, match="CANDIDATE_SCORES_MISMATCH"):
+            decode(replace(newer.row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+
+
+def _audio_capture(similarity: int | None, *, cpu: str = "9") -> NativeCaptureRow:
+    return capture(
+        [],
+        policy_version="11",
+        pipeline_version=cpu,
+        owner_organic_play_count=50,
+        other_artist_likes=4,
+        other_release_likes=2,
+        audio_similarity_ppm=similarity,
+        collection_v2=True,
+    )
+
+
+@pytest.mark.parametrize("cpu", ["9", "10"])
+@pytest.mark.parametrize("similarity", [None, -1_000_000, -1, 0, 900_000, 1_000_000])
+def test_replay_round_trips_the_frozen_similarity_without_an_index(
+    cpu: str, similarity: int | None
+) -> None:
+    replay = decode(_audio_capture(similarity, cpu=cpu))
+    frozen = replay.document["input_snapshot"]
+    assert frozen["selection_policy"] == "recent_favorites_then_audio_similarity_v11"
+    first, other = frozen["tracks"]
+    profile = None if similarity is None else "a" * 64
+    assert (first["audio_similarity_ppm"], first["audio_profile"]) == (similarity, profile)
+    assert other["audio_similarity_ppm"] is other["audio_profile"] is None
+    track, missing = replay.baseline.tracks
+    assert (track.audio_similarity_ppm, track.audio_profile) == (similarity, profile)
+    assert missing.audio_similarity_ppm is None and missing.audio_profile is None
+    assert (track.other_artist_likes, track.other_release_likes) == (4, 2)
+    contributors = [
+        item["recording_id"]
+        for item in replay.document["ranking"]["items"]
+        if any(c["source_key"] == "audio_similarity" for c in item["contributions"])
+    ]
+    assert contributors == ([str(RECORDING)] if similarity is not None and similarity > 0 else [])
+
+
+@pytest.mark.parametrize("cpu", ["9", "10"])
+def test_replay_uses_the_captured_audio_signal_to_verify_scores_and_ranking(cpu: str) -> None:
+    empty = decode(_audio_capture(None, cpu=cpu))
+    similar = decode(_audio_capture(900_000, cpu=cpu))
+    assert similar.document["candidate_scores"] != empty.document["candidate_scores"]
+    for field, code in (
+        ("ranking", "RANKING_REPLAY_MISMATCH"),
+        ("candidate_scores", "CANDIDATE_SCORES_MISMATCH"),
+    ):
+        payload = rfc8785.dumps({**similar.document, field: empty.document[field]})
+        with pytest.raises(CaptureRejected, match=code):
+            decode(
+                replace(similar.row, payload=payload, payload_sha256=sha256(payload).hexdigest())
+            )
+
+
+@pytest.mark.parametrize(
+    ("score", "profile"),
+    [
+        ("omit", None),
+        (None, "omit"),
+        (None, "a" * 64),
+        (0, None),
+        (True, "a" * 64),
+        (False, "a" * 64),
+        (0.25, "a" * 64),
+        ("1", "a" * 64),
+        (-1_000_001, "a" * 64),
+        (1_000_001, "a" * 64),
+        (0, "A" * 64),
+        (0, "g" * 64),
+        (0, "a" * 63),
+        (0, "a" * 65),
+        (0, False),
+        (0, "b" * 64),
+    ],
+)
+def test_cpu9_rejects_missing_invalid_or_mixed_audio_evidence(
+    score: object, profile: object
+) -> None:
+    row = _audio_capture(0)
+    doc = json.loads(row.payload)
+    other = doc["input_snapshot"]["tracks"][1]
+    for field, value in (("audio_similarity_ppm", score), ("audio_profile", profile)):
+        if value == "omit":
+            del other[field]
+        else:
+            other[field] = value
+    payload = rfc8785.dumps(doc)
+    with pytest.raises(CaptureRejected, match="INVALID_CAPTURE_DOCUMENT") as caught:
+        decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+    assert caught.value.diagnostic.startswith("v11/snapshot/tracks")
+
+
+@pytest.mark.parametrize("field", ["audio_similarity_ppm", "audio_profile"])
+def test_snapshot_ten_does_not_accept_even_null_audio_evidence(field: str) -> None:
+    row = capture([], policy_version="10", pipeline_version="8", owner_organic_play_count=0)
+    doc = json.loads(row.payload)
+    track = doc["input_snapshot"]["tracks"][0]
+    assert field not in track
+    track[field] = None
+    payload = rfc8785.dumps(doc)
+    with pytest.raises(CaptureRejected) as caught:
+        decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+    assert caught.value.diagnostic == f"v10/snapshot/tracks.{field}/INVALID_CAPTURE_DOCUMENT"
+
+
+@pytest.mark.parametrize(("cpu", "policy"), [("8", "9"), ("8", "10"), ("9", "11"), ("10", "11")])
+@pytest.mark.parametrize("field", ["other_artist_likes", "other_release_likes"])
+@pytest.mark.parametrize("value", ["omit", None, True, False, -1, 0.25, "0", 2_147_483_648, 1])
+def test_replay_requires_bounded_integer_like_counts_bound_to_the_snapshot(
+    cpu: str, policy: str, field: str, value: object
+) -> None:
+    row = capture([], policy_version=policy, pipeline_version=cpu, owner_organic_play_count=0)
+    doc = json.loads(row.payload)
+    track = doc["input_snapshot"]["tracks"][0]
+    if value == "omit":
+        del track[field]
+    else:
+        track[field] = value
+    payload = rfc8785.dumps(doc)
+    with pytest.raises(CaptureRejected) as caught:
+        decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+    if type(value) is int and value == 1:
+        assert (
+            caught.value.diagnostic
+            == f"v{policy}/snapshot/input_snapshot_sha256/SNAPSHOT_HASH_MISMATCH"
+        )
+    else:
+        assert (
+            caught.value.diagnostic == f"v{policy}/snapshot/tracks.{field}/INVALID_CAPTURE_DOCUMENT"
+        )
+
+
+@pytest.mark.parametrize(
+    ("previous", "policy", "cpu"), [("7", "8", "8"), ("8", "10", "9"), ("8", "10", "10")]
+)
+def test_cpu_refuses_a_snapshot_without_the_new_policy(
+    previous: str, policy: str, cpu: str
+) -> None:
+    row = capture([], policy_version=policy, pipeline_version=previous, owner_organic_play_count=0)
+    doc = json.loads(row.payload)
+    doc["request"]["pipeline"]["version"] = cpu
+    payload = rfc8785.dumps(doc)
+    with pytest.raises(CaptureRejected, match="CANDIDATE_POLICY_MISMATCH"):
+        decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+
+
+@pytest.mark.parametrize("field", ["other_artist_likes", "other_release_likes"])
+def test_snapshot_eight_rejects_even_zero_like_counts(field: str) -> None:
+    row = capture([], policy_version="8", pipeline_version="7", owner_organic_play_count=0)
+    doc = json.loads(row.payload)
+    track = doc["input_snapshot"]["tracks"][0]
+    assert field not in track
+    track[field] = 0
+    payload = rfc8785.dumps(doc)
+    with pytest.raises(CaptureRejected) as caught:
+        decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+    assert caught.value.diagnostic == f"v8/snapshot/tracks.{field}/INVALID_CAPTURE_DOCUMENT"
+
+
+@pytest.mark.parametrize(
+    ("cpu", "policy"), [("6", "7"), ("7", "8"), ("8", "9"), ("8", "10"), ("9", "11"), ("10", "11")]
+)
+@pytest.mark.parametrize(
+    ("value", "reason"),
+    [
+        ("omit", "MISSING_OWNER_ORGANIC_PLAY_COUNT"),
+        (None, "INVALID_INTEGER"),
+        (False, "INVALID_INTEGER"),
+        (-1, "INVALID_INTEGER"),
+        (0.25, "INVALID_INTEGER"),
+        ("0", "INVALID_INTEGER"),
+        (1, "SNAPSHOT_HASH_MISMATCH"),
+    ],
+)
+def test_replay_rejects_missing_invalid_or_changed_owner_count(
+    cpu: str, policy: str, value: object, reason: str
+) -> None:
+    row = capture([], policy_version=policy, pipeline_version=cpu, owner_organic_play_count=0)
+    doc = json.loads(row.payload)
+    if value == "omit":
+        del doc["input_snapshot"]["owner_organic_play_count"]
+    else:
+        doc["input_snapshot"]["owner_organic_play_count"] = value
+    payload = rfc8785.dumps(doc)
+    with pytest.raises(CaptureRejected, match=reason):
+        decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+
+
+def test_snapshot_six_never_accepts_an_owner_count() -> None:
+    row = capture([], policy_version="6", pipeline_version="5")
+    doc = json.loads(row.payload)
+    doc["input_snapshot"]["owner_organic_play_count"] = 0
+    payload = rfc8785.dumps(doc)
+    with pytest.raises(CaptureRejected, match="CANDIDATE_POLICY_MISMATCH"):
+        decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+
+
+def test_r15_inventory_separates_snapshot_versions_and_closed_windows() -> None:
+    versions = [("6", 20), ("6", 19), ("7", 20), ("7", 21), ("7", 23), ("5", 20)]
+    captures = [
+        decode(capture([], number=i, days=days, policy_version=version, pipeline_version="5"))
+        for i, (version, days) in enumerate(versions, 1)
+    ]
+    captures.extend(
+        decode(
+            capture(
+                [],
+                number=i,
+                days=days,
+                policy_version=policy,
+                pipeline_version=cpu,
+                owner_organic_play_count=0,
+            )
+        )
+        # A legacy graph run explicitly on a new snapshot remains replayable
+        # but must not be added to either approved cohort.
+        for i, (cpu, policy, days) in enumerate(
+            [
+                ("6", "7", 20),
+                ("6", "7", 23),
+                ("7", "8", 21),
+                ("6", "8", 20),
+                ("8", "9", 20),
+                ("8", "9", 22),
+                ("8", "9", 23),
+                ("8", "10", 22),
+                ("8", "10", 23),
+                ("9", "11", 20),
+                ("9", "11", 21),
+                ("9", "11", 22),
+                ("9", "11", 23),
+                ("10", "11", 20),
+                ("10", "11", 23),
+            ],
+            7,
+        )
+    )
+    # Day 20 starts the holdout. Day 23 is exactly seven days before inspection.
+    assert _r15_inventory(
+        captures, validation_end_ms=VALIDATION_END, inspected_ms=int(NOW.timestamp() * 1000)
+    ) == {
+        "cpu5_snapshot6_count": 2,
+        "cpu5_snapshot7_count": 3,
+        "cpu6_snapshot7_count": 2,
+        "cpu7_snapshot8_count": 1,
+        "cpu8_snapshot9_count": 3,
+        "cpu8_snapshot10_count": 2,
+        "cpu9_snapshot11_count": 4,
+        "cpu10_snapshot11_count": 2,
+        "closed_test_windows": 1,
+        "cpu5_snapshot6_closed_test_windows": 1,
+        "cpu5_snapshot7_closed_test_windows": 2,
+        "cpu6_snapshot7_closed_test_windows": 1,
+        "cpu7_snapshot8_closed_test_windows": 1,
+        "cpu8_snapshot9_closed_test_windows": 2,
+        "cpu8_snapshot10_closed_test_windows": 1,
+        "cpu9_snapshot11_closed_test_windows": 3,
+        "cpu10_snapshot11_closed_test_windows": 1,
+    }
 
 
 @pytest.mark.parametrize(
@@ -1063,6 +1606,7 @@ def test_private_listen_is_neither_a_label_nor_a_later_history_token() -> None:
     ("path", "invalid", "location"),
     [
         ("request.seed", True, "request/seed/INVALID_SEED"),
+        ("request.unfamiliar_only", 1, "request/unfamiliar_only/INVALID_CAPTURE_DOCUMENT"),
         ("request.user_id", {"private": "do not log"}, "request/user_id/INVALID_CAPTURE_DOCUMENT"),
         ("request.snapshot.snapshot_id", None, "reference/snapshot_id/INVALID_CAPTURE_DOCUMENT"),
         ("request.pipeline.version", "do not log", "pipeline/version/INVALID_CAPTURE_DOCUMENT"),
@@ -1082,8 +1626,24 @@ def test_private_listen_is_neither_a_label_nor_a_later_history_token() -> None:
         ("ranking.schema_version", True, "replay/ranking/RANKING_REPLAY_MISMATCH"),
     ],
 )
-def test_safe_capture_diagnostic(path: str, invalid: object, location: str) -> None:
-    row = capture([], policy_version="6", pipeline_version="5")
+@pytest.mark.parametrize(
+    ("cpu", "policy_version", "plays"),
+    [
+        ("5", "6", None),
+        ("5", "7", None),
+        ("7", "8", 0),
+        ("8", "9", 0),
+        ("8", "10", 0),
+        ("9", "11", 0),
+        ("10", "11", 0),
+    ],
+)
+def test_safe_capture_diagnostic(
+    path: str, invalid: object, location: str, cpu: str, policy_version: str, plays: int | None
+) -> None:
+    row = capture(
+        [], policy_version=policy_version, pipeline_version=cpu, owner_organic_play_count=plays
+    )
     doc = json.loads(row.payload)
     current = doc
     *parents, field = path.split(".")
@@ -1093,7 +1653,7 @@ def test_safe_capture_diagnostic(path: str, invalid: object, location: str) -> N
     payload = rfc8785.dumps(doc)
     with pytest.raises(CaptureRejected) as caught:
         decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
-    assert caught.value.diagnostic == "v6/" + location
+    assert caught.value.diagnostic == f"v{policy_version}/" + location
 
 
 def test_repeated_listening_facts_count_distinct_events_not_captures() -> None:

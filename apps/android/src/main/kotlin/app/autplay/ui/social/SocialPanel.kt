@@ -95,7 +95,6 @@ fun SocialPanel(state: SocialRuntimeState, actions: SocialActions, modifier: Mod
             Text(socialErrorText(it), color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         }
         WaveInvitations(state, actions)
-        SocialPublicIdPanel(state, actions)
         PublicIdSearch(state, actions)
         val groups = state.snapshot.friends.groupBy { it.status }
         FriendsGroup(

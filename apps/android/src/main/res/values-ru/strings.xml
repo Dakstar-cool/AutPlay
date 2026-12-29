@@ -69,8 +69,9 @@
     <string name="library_empty_body">Выберите папку с музыкой или добавьте локальный трек.</string>
     <string name="library_unknown_artist">Неизвестный исполнитель</string>
     <string name="library_untitled_track">Название недоступно</string>
-    <string name="library_on_device">С устройства</string>
-    <string name="library_on_device_empty">Пока нет аудиофайлов с этого устройства</string>
+    <string name="library_shortcut_empty">Пока пусто</string>
+    <string name="library_on_device">На устройстве</string>
+    <string name="library_on_device_empty">Пока нет скачанных треков и местных аудиофайлов</string>
     <string name="library_favorites_shortcut">Избранное</string>
     <string name="library_liked_title">Мне нравится</string>
     <string name="library_collection_wave">Моя волна по коллекции</string>
@@ -399,10 +400,8 @@
 
     <string name="profile_local_body">Для музыки на этом телефоне учётная запись не нужна.</string>
     <string name="profile_open_sync">Синхронизация</string>
-    <string name="profile_logout">Выйти на этом устройстве</string>
-    <string name="profile_logout_all">Выйти на всех устройствах</string>
-    <string name="profile_revoke_device">Удалить это устройство</string>
-    <string name="profile_disconnect">Отключить сервер от телефона</string>
+    <string name="profile_logout_all">Завершить все сеансы</string>
+    <string name="profile_revoke_device">Отвязать этот телефон</string>
     <string name="profile_personal_server">Личный сервер</string>
     <string name="admission_request_intro">Отправьте заявку, затем подтвердите устройство и задайте ему имя в админке сервера.</string>
     <string name="admission_request_approval">Запросить подключение</string>
@@ -413,7 +412,7 @@
     <string name="profile_server_origin">Адрес сервера</string>
     <string name="profile_server_origin_hint">Используйте приватный адрес, полученный от администратора сервера.</string>
     <string name="profile_check_server">Подключиться к серверу</string>
-    <string name="profile_scan_server_qr">Сканировать QR сервера</string>
+    <string name="profile_scan_server_qr">Сканировать QR-код сервера</string>
     <string name="profile_connection_checking">Проверяем сервер</string>
     <string name="profile_connection_trust">Подтвердите доверие к серверу</string>
     <string name="profile_trust_explanation">Адрес помогает найти сервер, но не доказывает его личность. Подтверждайте только ожидаемый сервер.</string>
@@ -440,10 +439,9 @@
         <item quantity="many">Ожидают синхронизации %1$d локальных изменений</item>
         <item quantity="other">Ожидают синхронизации %1$d локального изменения</item>
     </plurals>
-    <string name="profile_connected_devices">Подключённые устройства</string>
-    <string name="profile_connected_sessions">Входы на устройствах Android из списка</string>
-    <string name="profile_authorizations_explained">Здесь учтены действующие входы для установок из списка. Вход сохраняется, даже когда приложение закрыто. Время регистрации или синхронизации не показывает, когда играла музыка.</string>
-    <string name="device_last_seen">Последняя отметка на сервере — %1$s</string>
+    <string name="profile_connected_devices">Мои устройства</string>
+    <string name="profile_authorizations_explained">Каждый сеанс — отдельный вход в аккаунт. Он может оставаться активным, даже когда AutPlay закрыт.</string>
+    <string name="device_last_seen">Последняя связь · %1$s</string>
     <string name="profile_account_named">Аккаунт: %1$s</string>
     <string name="profile_device_named">Это устройство: %1$s</string>
     <string name="profile_local_data_choice_title">Выберите, что сделать с локальными изменениями</string>
@@ -463,16 +461,16 @@
         <item quantity="other">Применить %1$d выбранного локального изменения к этому подключению? Это действие нельзя отменить на этом экране.</item>
     </plurals>
     <string name="profile_apply">Применить</string>
-    <string name="profile_invitation_management_title">Пригласить другое устройство</string>
-    <string name="profile_invitation_management_body">Создайте короткоживущее приглашение для устройства, которому доверяете.</string>
+    <string name="profile_invitation_management_title">Одноразовое приглашение</string>
+    <string name="profile_invitation_management_body">Используйте код только на своём устройстве. Срок действует для приглашения. После входа устройство останется подключённым.</string>
     <string name="profile_invitation_expiry_minutes">Срок действия в минутах</string>
     <string name="profile_invitation_expiry_bounds">Допустимый диапазон минут: %1$d–%2$d.</string>
     <string name="profile_create_invitation">Создать приглашение</string>
     <string name="profile_invitation_created_title">Приглашение создано</string>
-    <string name="profile_invitation_qr_scan_hint">Сканируйте этот QR на другом телефоне. Делать фото не нужно.</string>
+    <string name="profile_invitation_qr_scan_hint">На другом устройстве откройте «Личный сервер», подтвердите сервер и отсканируйте приглашение.</string>
     <string name="profile_show_manual_invitation">Показать код для ручного ввода</string>
     <string name="profile_hide_manual_invitation">Скрыть код</string>
-    <string name="profile_scan_invitation_qr">Сканировать QR приглашения устройства</string>
+    <string name="profile_scan_invitation_qr">Сканировать приглашение</string>
     <string name="qr_scan_hint">Наведите камеру на QR-код AutPlay. Сканирование произойдёт автоматически.</string>
     <string name="qr_scan_cancel">Отмена</string>
     <string name="qr_scan_camera_permission_required">Для сканирования QR-кода нужен доступ к камере.</string>
@@ -485,15 +483,12 @@
     <string name="profile_incompatible">Версия этого сервера несовместима с приложением.</string>
     <string name="profile_identity_changed">Личность сервера изменилась. Удалите подключение и заново подтвердите доверие и подключите устройство.</string>
     <string name="profile_flow_replaced">Эта попытка подключения была заменена. При необходимости начните снова.</string>
-    <string name="profile_confirm">Подтвердить</string>
-    <string name="profile_confirm_logout_title">Выйти на этом устройстве?</string>
-    <string name="profile_confirm_logout_body">Это завершит текущий сеанс сервера на этом устройстве.</string>
-    <string name="profile_confirm_logout_all_title">Выйти на всех устройствах?</string>
-    <string name="profile_confirm_logout_all_body">Это завершит все активные сеансы этого аккаунта, включая сеанс на этом устройстве.</string>
-    <string name="profile_confirm_revoke_title">Удалить это устройство?</string>
-    <string name="profile_confirm_revoke_body">Это отзовёт доступ этого устройства к аккаунту.</string>
-    <string name="profile_confirm_disconnect_title">Отключить этот телефон?</string>
-    <string name="profile_confirm_disconnect_body">Это удалит только локальное подключение и не означает, что удалённый сеанс завершён.</string>
+    <string name="profile_confirm_logout_title">Выйти из аккаунта?</string>
+    <string name="profile_confirm_logout_body">Текущий сеанс на сервере завершится. Телефон останется в списке устройств, остальные сеансы продолжат действовать.</string>
+    <string name="profile_confirm_logout_all_title">Завершить все сеансы?</string>
+    <string name="profile_confirm_logout_all_body">Для доступа к серверу придётся войти заново на всех устройствах, включая этот телефон. Список устройств сохранится.</string>
+    <string name="profile_confirm_revoke_title">Отвязать этот телефон?</string>
+    <string name="profile_confirm_revoke_body">Все сеансы этой копии AutPlay завершатся. Она исчезнет из списка устройств и освободит место для нового подключения.</string>
 
     <string name="settings_language">Язык приложения</string>
     <string name="settings_language_russian">Русский</string>
@@ -507,10 +502,10 @@
     <string name="settings_folder_privacy">Папка используется для обновления медиатеки. Поиск музыки на телефоне запрашивает отдельный доступ к аудиофайлам. Разрешения можно отозвать в настройках Android.</string>
     <string name="settings_metered_downloads">Скачивать треки через мобильный интернет</string>
     <string name="settings_stream_quality">Качество по сети</string>
-    <string name="settings_stream_original">Максимальное качество</string>
-    <string name="settings_stream_original_hint">Слушайте оригинал. Если сеть подведёт, до конца трека включится экономия трафика.</string>
+    <string name="settings_stream_original">Оригинал</string>
+    <string name="settings_stream_original_hint">При слабом сигнале до конца трека включится экономия трафика.</string>
     <string name="settings_stream_economy">Экономия трафика</string>
-    <string name="settings_stream_economy_hint">Поток Opus 128 кбит/с. Скачанные треки и файлы на телефоне сохраняют исходное качество.</string>
+    <string name="settings_stream_economy_hint">Opus 128 кбит/с. Файлы на телефоне звучат в исходном качестве.</string>
     <string name="settings_smooth_track_transitions">Предзагрузка следующего трека</string>
     <string name="settings_transfer">Перенос настроек</string>
     <string name="settings_export">Сохранить настройки в файл</string>
@@ -603,7 +598,6 @@
     <string name="statistics_unavailable">Статистика недоступна</string>
     <string name="statistics_close">Закрыть статистику</string>
     <string name="statistics_view">Посмотреть статистику</string>
-    <string name="settings_statistics_privacy">Приватность статистики</string>
     <string name="settings_statistics_share">Показывать статистику прослушивания друзьям</string>
     <string name="settings_statistics_share_explanation">По умолчанию выключено. Подтверждённые друзья на этом личном сервере увидят только ограниченную сводку прослушиваний за завершённые дни.</string>
     <string name="settings_statistics_loading">Проверяем настройку на сервере…</string>
@@ -687,10 +681,8 @@
     <string name="personal_library_search">Поиск в моей музыке</string>
     <string name="personal_search_clear">Очистить</string>
     <string name="device_this_phone">%1$s · этот телефон</string>
-    <string name="device_disconnect">Отключить устройство</string>
-    <string name="device_disconnect_explanation">Отозвать доступ у выбранной установки приложения?</string>
-    <string name="device_other_installations">Другие установки (%1$d)</string>
-    <string name="device_session_count">%1$s (%2$d)</string>
+    <string name="device_disconnect">Отозвать доступ</string>
+    <string name="device_disconnect_explanation">Все сеансы выбранной копии AutPlay завершатся. Остальные подключения сохранятся.</string>
     <string name="sync_playlist_conflicts">Конфликты порядка в плейлистах</string>
     <string name="sync_playlist_conflict_item">%1$s · %2$s</string>
     <string name="sync_playlist_conflict_title">Выберите порядок треков</string>

@@ -4,21 +4,26 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import app.autplay.application.profilepairing.PairingState
 import app.autplay.application.social.FriendshipStatus
+import app.autplay.application.social.PublicIdRegistrationState
 import app.autplay.application.social.RoomInvitationStatus
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayTokens
 import app.autplay.ui.PreferenceSection
+import app.autplay.ui.PreferenceSurface
+import app.autplay.ui.settings.SettingsNavigationRow
 import app.autplay.ui.profilepairing.publicRegistrationBlocksOrdinaryFirstBind
 import app.autplay.ui.profilepairing.ProfilePairingUiState
 import app.autplay.application.publicaccess.PublicAccountRegistrationState
 import app.autplay.ui.social.SocialPanel
-import app.autplay.ui.social.SocialPublicIdPanel
+import app.autplay.ui.social.ProfileIdentityCard
 import app.autplay.ui.UiDestination
 
 @androidx.annotation.StringRes
@@ -29,7 +34,9 @@ internal fun settingsAccountSummary(profile: ProfilePairingUiState, linked: Bool
 }
 
 internal fun profileRequiresConnectionAttention(profile: ProfilePairingUiState): Boolean {
-    return profile.pairing is PairingState.AwaitingTrust || profile.pairing is PairingState.AwaitingConfirmation ||
+    val account = profile.portableAccount?.status
+    return account?.pendingEnrollment == true || account?.recoveryUnsaved == true ||
+        profile.pairing is PairingState.AwaitingTrust || profile.pairing is PairingState.AwaitingConfirmation ||
         profile.pairing is PairingState.Blocked ||
         publicRegistrationBlocksOrdinaryFirstBind(profile.publicAccountRegistration) ||
         profile.publicAccountRegistration is PublicAccountRegistrationState.Blocked ||
@@ -44,29 +51,51 @@ internal fun profileRequiresConnectionAttention(profile: ProfilePairingUiState):
         profile.invitationManagement?.createdSecret != null || profile.ownerProvisioning?.shownInvitation != null
 }
 
+internal fun LegacySecondaryRouteState.profileDisplayName(): String? {
+    val publicId = social.publicIdRegistration
+    val account = profilePairing.accountLabel?.takeIf { isProfileBound && !settings.accountSignedOut && it.isNotBlank() }
+    return when (publicId) {
+        is PublicIdRegistrationState.Confirmed -> account ?: publicId.publicId
+        is PublicIdRegistrationState.Pending -> publicId.publicId
+        is PublicIdRegistrationState.Conflict -> account
+        PublicIdRegistrationState.Missing -> account ?: settings.pendingPublicId
+    } ?: profilePairing.portableAccount?.status?.publicId
+}
+
 @Composable
 internal fun UserProfileScreen(state: LegacySecondaryRouteState, actions: LegacySecondaryRouteActions) {
     val profile = state.profilePairing
     val connected = profile.pairing is PairingState.Connected
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AutPlayTokens.dimensions.sectionSpacing)) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        ProfileIdentityCard(state.settings, state.social, actions.social, state.socialAvailable, state.profileDisplayName())
         val snapshot = state.social.snapshot
         val incoming = snapshot.friends.count { it.status == FriendshipStatus.PENDING_INBOUND } +
             snapshot.receivedInvitations.count { it.status == RoomInvitationStatus.PENDING }
         val summary = if (state.socialAvailable && incoming > 0) {
             stringResource(R.string.profile_friends_incoming, incoming)
-        } else stringResource(R.string.profile_friends_summary)
+        } else null
         PreferenceSection(stringResource(R.string.profile_friends), AutPlayIcon.Wave, summary) {
             if (state.socialAvailable) {
                 SocialPanel(state.social, actions.social)
             } else {
-                Text(stringResource(R.string.profile_friends_local), color = AutPlayTokens.colors.mutedText)
-                SocialPublicIdPanel(state.social, actions.social, serverAvailable = false)
+                Text(
+                    stringResource(if (state.isProfileBound && !state.settings.accountSignedOut)
+                        R.string.profile_friends_unavailable else R.string.profile_friends_local),
+                    color = AutPlayTokens.colors.mutedText,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                OutlinedButton(
+                    onClick = { actions.navigate(UiDestination.SettingsAccount) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(stringResource(R.string.settings_account_devices)) }
             }
         }
-        OutlinedButton(
-            onClick = { actions.navigate(UiDestination.Statistics) },
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text(stringResource(R.string.statistics_title)) }
+        PreferenceSurface {
+            Column {
+                SettingsNavigationRow(UiDestination.Statistics, actions.navigate)
+                SettingsNavigationRow(UiDestination.PrivacyAndData, actions.navigate)
+            }
+        }
         if (connected && app.autplay.ui.LocalDeveloperMode.current) {
             SonaCollectionStatistics(state.settings, state.trainingConsent)
         }

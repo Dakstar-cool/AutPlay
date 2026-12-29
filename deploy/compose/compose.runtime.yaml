@@ -276,8 +276,8 @@ services:
       timeout: 8s
       retries: 4
       start_period: 10s
-    # The opt-in GPU process gets bounded process-level recovery without affecting CPU services.
-    restart: "on-failure:3"
+    # A stale optional model image needs an operator to check the schema before retrying.
+    restart: "no"
     mem_limit: 4g
     cpus: 2.0
 

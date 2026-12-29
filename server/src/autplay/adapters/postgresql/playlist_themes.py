@@ -19,7 +19,11 @@ from autplay.domain.playlist_themes import (
 )
 
 BATCH = 64
-_NAME = "encode(sha256(convert_to(p.name, 'UTF8')), 'hex')"
+_PROOF = "encode(sha256(convert_to(p.name, 'UTF8')), 'hex')"
+# A title proof belongs to this owner and this list. Legacy title-only enrollments
+# must be confirmed again by the naming device before they can be used.
+_NAME = """encode(sha256(convert_to(
+    p.owner_user_id::text || ':' || p.playlist_id::text || ':' || p.name, 'UTF8')), 'hex')"""
 _ELIGIBLE = """
     p.deleted_at IS NULL AND p.playlist_type='MANUAL'
     AND u.status='ACTIVE' AND u.deleted_at IS NULL
@@ -29,43 +33,64 @@ _ENROLL = text(f"""
     SELECT p.playlist_id, {_NAME}
     FROM playlist.playlist p JOIN account.user_account u ON u.user_id=p.owner_user_id
     JOIN jsonb_each_text(CAST(:proof AS jsonb)) requested ON p.playlist_id=requested.key::uuid
-    WHERE p.owner_user_id=:owner AND requested.value={_NAME} AND {_ELIGIBLE}
+    WHERE p.owner_user_id=:owner AND requested.value={_PROOF} AND {_ELIGIBLE}
     ORDER BY p.playlist_id
     ON CONFLICT (playlist_id) DO UPDATE SET
         name_digest=excluded.name_digest, signature=NULL, input_digest=NULL, topics='{{}}'::jsonb
     WHERE wave_analysis.name_digest<>excluded.name_digest
 """)
 _READ = text(f"""
-    SELECT a.playlist_id, a.signature, a.topics, a.checked_night
+    SELECT a.playlist_id, p.name, a.signature, a.input_digest, a.topics, a.checked_night
     FROM playlist.wave_analysis a JOIN playlist.playlist p USING(playlist_id)
     JOIN account.user_account u ON u.user_id=p.owner_user_id
     JOIN jsonb_each_text(CAST(:proof AS jsonb)) requested ON p.playlist_id=requested.key::uuid
-    WHERE p.owner_user_id=:owner AND requested.value=a.name_digest AND {_ELIGIBLE}
+    WHERE p.owner_user_id=:owner AND requested.value={_PROOF} AND {_ELIGIBLE}
+        AND a.checked_night BETWEEN :oldest AND :today
         AND a.name_digest={_NAME} AND a.signature IS NOT NULL AND a.topics<>'{{}}'::jsonb
 """)
 
 
 def playlist_snapshot(
-    sessions: sessionmaker[Session], owner: UUID, proofs: dict[UUID, str]
+    sessions: sessionmaker[Session],
+    owner: UUID,
+    proofs: dict[UUID, str],
+    *,
+    read_only: bool = False,
+    now: datetime | None = None,
 ) -> dict[str, object]:
-    """Only the owner can confirm a title. Unconfirmed imports get no job or result."""
+    """Synced devices may read an existing confirmation without enrolling imports."""
     if not proofs:
         return {}
+    params = {"owner": owner, "proof": json.dumps({str(k): v for k, v in proofs.items()})}
+    if not read_only:
+        with sessions.begin() as session:
+            session.execute(_ENROLL, params)
+    today = (now or datetime.now(UTC)).astimezone(UTC).date()
     with sessions.begin() as session:
-        params = {"owner": owner, "proof": json.dumps({str(k): v for k, v in proofs.items()})}
-        session.execute(_ENROLL, params)
+        # Membership, exclusions and metadata must come from the same snapshot as
+        # the owner's confirmation. Never run inference on the request path.
+        session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        rows = session.execute(
+            _READ, {**params, "today": today, "oldest": today - timedelta(days=2)}
+        ).all()
+        if not rows:
+            return {}
+        current = _inputs(session, {row.playlist_id: row.name for row in rows})
         return {
-            str(key): {
-                "signature": signature,
-                "topics": topics,
+            str(row.playlist_id): {
+                "owner_user_id": str(owner),
+                "playlist_id": str(row.playlist_id),
+                "signature": row.signature,
+                "topics": row.topics,
                 "expires_ms": int(
                     datetime.combine(
-                        night + timedelta(days=3), datetime.min.time(), tzinfo=UTC
+                        row.checked_night + timedelta(days=3), datetime.min.time(), tzinfo=UTC
                     ).timestamp()
                     * 1000
                 ),
             }
-            for key, signature, topics, night in session.execute(_READ, params)
+            for row in rows
+            if current[row.playlist_id][1:] == (row.signature, row.input_digest)
         }
 
 
@@ -78,8 +103,17 @@ _DUE = text(f"""
     ORDER BY a.checked_night NULLS FIRST, a.playlist_id LIMIT :batch
 """)
 _TRACKS = text("""
+    WITH excluded_recordings AS (
+        SELECT DISTINCT x.user_id, coalesce(x.recording_id, i.source_recording_id) AS recording
+        FROM library.user_track_preference v
+        JOIN library.user_track_ref x USING(user_track_ref_id)
+        LEFT JOIN playlist.imported_track_reference i USING(user_track_ref_id)
+        WHERE (v.excluded_from_taste OR v.preference='DISLIKED') AND x.deleted_at IS NULL
+          AND x.user_id IN (SELECT owner_user_id FROM playlist.playlist WHERE playlist_id=ANY(:ids))
+    )
     SELECT e.playlist_id, t.user_track_ref_id,
-        COALESCE(v.excluded_from_taste OR v.preference='DISLIKED',false) AS blocked,
+        coalesce(t.recording_id, imported.source_recording_id) AS recording,
+        blocked.recording IS NOT NULL OR v.excluded_from_taste OR v.preference='DISLIKED',
         m.document#>'{fields,genres}',m.document#>'{fields,moods}',m.document#>'{fields,activities}'
     FROM (SELECT DISTINCT playlist_id, user_track_ref_id FROM playlist.playlist_entry
           WHERE playlist_id=ANY(:ids) AND removed_at IS NULL) e
@@ -88,6 +122,10 @@ _TRACKS = text("""
         AND t.user_id=p.owner_user_id AND t.deleted_at IS NULL
     LEFT JOIN library.track_metadata m ON m.user_track_ref_id=t.user_track_ref_id
     LEFT JOIN library.user_track_preference v ON v.user_track_ref_id=t.user_track_ref_id
+    LEFT JOIN playlist.imported_track_reference imported
+        ON imported.user_track_ref_id=t.user_track_ref_id
+    LEFT JOIN excluded_recordings blocked ON blocked.user_id=t.user_id
+        AND blocked.recording=coalesce(t.recording_id, imported.source_recording_id)
     ORDER BY e.playlist_id,t.user_track_ref_id
 """)
 
@@ -98,12 +136,25 @@ def _inputs(session: Session, names: dict[UUID, str]) -> dict[UUID, tuple[Eviden
     counts: dict[UUID, Counter[str]] = {key: Counter() for key in names}
     sizes: Counter[UUID] = Counter()
     rows = session.execute(_TRACKS, {"ids": list(names)}, execution_options={"yield_per": 256})
-    for key, ref, blocked, genres, moods, activities in rows:
+    # Keep every reference in the wire signature, but give each known recording
+    # at most one vote per theme. The query groups rows by playlist.
+    previous = None
+    seen: dict[UUID, set[str]] = {}
+    for key, ref, recording, blocked, genres, moods, activities in rows:
+        if key != previous:
+            seen.clear()
+            previous = key
         hashes[key].update(("\n" + str(ref)).encode())
         if blocked:
             continue
-        sizes[key] += 1
-        counts[key].update(track_tags(genres=genres, moods=moods, activities=activities))
+        tags = track_tags(genres=genres, moods=moods, activities=activities)
+        if not recording or recording not in seen:
+            sizes[key] += 1
+        if recording:
+            existing = seen.setdefault(recording, set())
+            tags -= existing
+            existing.update(tags)
+        counts[key].update(tags)
     result = {}
     for key, name in names.items():
         evidence = Evidence(name, sizes[key], dict(counts[key]))

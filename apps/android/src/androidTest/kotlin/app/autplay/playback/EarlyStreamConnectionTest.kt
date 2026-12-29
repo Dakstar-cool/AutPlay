@@ -164,6 +164,43 @@ class EarlyStreamConnectionTest {
         }
     }
 
+    @Test fun rangeProbeResetsOnSeekAndDoesNotPrefetchOrMixOpusAndOriginal() {
+        for (mode in listOf("fixed48", "48to192")) LoopbackStream().use { test ->
+            val upstream = test.factory(test.client(PlaybackMediaSourceFactory.streamClient()), early = false)
+            assertTrue(upstream === streamWindowProbe(upstream, "unknown") { true })
+            var playing = false
+            val probe = streamWindowProbe(upstream, mode) { playing }
+            val source = probe.createDataSource()
+            val first = DataSpec(test.uris.first())
+            val buffer = ByteArray(48 * 1024)
+            try {
+                assertEquals(1_920_044L, source.open(first))
+                var read = 0
+                while (read < buffer.size) {
+                    val count = source.read(buffer, read, buffer.size - read)
+                    check(count > 0)
+                    read += count
+                }
+                assertEquals(1, test.stream.requestCount)
+                playing = true
+                assertEquals(1, source.read(buffer, 0, 1))
+            } finally { source.close() }
+            probe.readOne(first.buildUpon().setPosition(600_000).build())
+            test.awaitRelease()
+            val ranges = listOf("bytes=0-49151", if (mode == "fixed48") "bytes=49152-98303" else "bytes=49152-245759",
+                "bytes=600000-649151")
+            assertEquals(ranges.size, test.stream.requestCount)
+            for (range in ranges) {
+                val request = requireNotNull(test.stream.takeRequest(1, TimeUnit.SECONDS))
+                assertEquals(range, request.getHeader("Range"))
+                assertEquals("Bearer test-1", request.getHeader("Authorization"))
+                assertEquals(null, request.getHeader("AutPlay-Audio"))
+            }
+            assertEquals(1, test.starts.get())
+            assertEquals(1, test.attachments.get())
+        }
+    }
+
     @Test fun coldStartSeedsLegacyRangesAndSwitchesWithoutOpeningAnotherGate() {
         LoopbackStream().use { test ->
             test.status = 404
@@ -358,6 +395,27 @@ class EarlyStreamConnectionTest {
             test.awaitRelease()
             assertEquals(2, calls.get())
             assertEquals(1, test.stream.requestCount)
+            assertEquals(1, test.starts.get())
+            assertEquals(1, test.attachments.get())
+        }
+    }
+
+    @Test fun changedGenerationDuringFallbackConnectionCannotSendTheOldGrant() {
+        LoopbackStream().use { test ->
+            val calls = AtomicInteger()
+            val client = PlaybackMediaSourceFactory.streamClient().newBuilder()
+                .addInterceptor { chain ->
+                    if (calls.incrementAndGet() == 1) throw IOException("pre-connect")
+                    chain.proceed(chain.request())
+                }
+                .eventListener(object : EventListener() {
+                    override fun connectionAcquired(call: Call, connection: Connection) { test.generation++ }
+                }).build()
+            val failure = runCatching { test.open(client) }.exceptionOrNull()
+            assertTrue(failure is VaultAuthorizationUnavailableException)
+            test.awaitRelease()
+            assertEquals(2, calls.get())
+            assertEquals(0, test.stream.requestCount)
             assertEquals(1, test.starts.get())
             assertEquals(1, test.attachments.get())
         }

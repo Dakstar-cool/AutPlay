@@ -601,7 +601,8 @@ class SyncService:
                 attribution is None
                 or attribution[3] is None
                 or not isinstance(recommendation, dict)
-                or not isinstance(recommendation.get("display_position"), int)
+                or type(recommendation.get("display_position")) is not int
+                or not 1 <= recommendation["display_position"] <= 1000
             ):
                 return _rejected(event, "REQUEST_VALIDATION_FAILED", request_id)
             if kind == "RECOMMENDATION_FEEDBACK_RECORDED":
@@ -1957,7 +1958,7 @@ def _validate_attribution(
     request_id = _uuid(value, "recommendation_request_id")
     recording_id = _uuid(value, "recording_id")
     rank = value.get("source_rank")
-    if not isinstance(rank, int) or not 1 <= rank <= 1000:
+    if type(rank) is not int or not 1 <= rank <= 1000:
         raise ValueError("rank")
     if not isinstance(value.get("source"), str) or not _SAFE_KEY.fullmatch(value["source"]):
         raise ValueError("source")
@@ -1973,9 +1974,13 @@ def _validate_attribution(
     ):
         raise _AttributionNotFound
     presentation = _uuid_optional(value, "presentation_id")
-    impression = _uuid_optional_alias(
-        value, "impression_event_server_id", "impression_event_local_id"
-    )
+    # An interaction keeps its original event ID on the server. An ambiguous reference
+    # cannot subsequently be replayed as evidence by the native history reader.
+    server = _uuid_optional(value, "impression_event_server_id")
+    local = _uuid_optional(value, "impression_event_local_id")
+    if server is not None and local is not None and server != local:
+        raise ValueError("impression reference")
+    impression = server or local
     return request_id, recording_id, rank, presentation, impression
 
 

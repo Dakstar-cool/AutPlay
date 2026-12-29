@@ -11,6 +11,7 @@ from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 
+from . import network_budget
 from .orchestrator import PlaylistDownloadError, download_playlist
 from .providers.base import HTTP_SOURCES, SOURCE_ORDERS, AcquisitionProvider, queue_source_order
 from .providers.direct_http import DirectHttpProvider
@@ -107,6 +108,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--provider-failure-threshold", type=_bounded_integer(1, 100), default=2)
     parser.add_argument("--queue-dir", type=Path, help="Use a durable per-track server queue.")
+    parser.add_argument("--require-network-budget-v1", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--source-order", choices=SOURCE_ORDERS, default="ordered")
     parser.add_argument(
         "--auto-durations",
@@ -174,6 +176,17 @@ def main(arguments: Sequence[str] | None = None) -> int:
             ):
                 raise PlaylistDownloadError("hitmo_soundcloud_provider_conflict")
             options.disable_jamendo = options.disable_yt_dlp = options.enable_soundcloud = True
+        if options.require_network_budget_v1 and not network_budget.enabled():
+            raise PlaylistDownloadError("network_budget_unavailable")
+        if network_budget.enabled():
+            if options.queue_dir is None or options.expand_missing_from is not None:
+                raise PlaylistDownloadError("network_budget_requires_standard_queue")
+            if not options.disable_hitmo and options.hitmo_cdp_endpoint is not None:
+                raise PlaylistDownloadError("network_budget_unsupported_transfer")
+            try:
+                resources.enter_context(network_budget.session())
+            except network_budget.BudgetUnavailable as error:
+                raise PlaylistDownloadError("network_budget_unavailable") from error
         if options.queue_dir is None and (
             options.miss_cache_ttl_seconds
             or options.hitmo_concurrency == 2
@@ -415,7 +428,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
     except (PlaylistDownloadError, RuntimeError, ValueError, OSError) as error:
         code = "queue_filesystem_unavailable" if isinstance(error, OSError) else str(error)
         print(json.dumps({"error": code}, sort_keys=True), file=sys.stderr)
-        return 2
+        # EX_CONFIG is distinct from a failed provider pass or an empty catalogue result.
+        return 78 if code.startswith("network_budget_") else 2
     finally:
         try:
             resources.close()

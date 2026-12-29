@@ -6,5 +6,4 @@
     <string name="artist_unsubscribe">Отписаться</string>
     <string name="artist_subscription_retry">Проверить подписку</string>
     <string name="subscription_release">По подписке</string>
-    <string name="subscription_release_info">По подписке · В каталоге только описание, без аудио</string>
 </resources>

@@ -1,48 +1,52 @@
 package app.autplay.application.recommendation
 
-import app.autplay.data.local.dao.ReleaseArtistActivity
+import app.autplay.data.local.dao.ArtistListeningTotal
 import java.time.LocalDate
 import org.junit.Assert.*
 import org.junit.Test
 
 class WeeklyArtistReleasesTest {
-    @Test fun requiresThreeDistinctRecordingsOrDaysWithOrWithoutRecommendations() {
-        val item = HomeRecommendationItem("pack", "request", "1", "1", "Track", "Artist 1",
-            1, 1, 1, "FOR_YOU", "HOME", "offline_pack", "TEST")
-        val likes = (1..3).map { ReleaseArtistActivity("Artist 1", "track-$it", -1) }
-        val listens = (1L..3L).map { ReleaseArtistActivity("ARTIST 1", null, it) }
-        for (rows in listOf(listOf(item), emptyList())) {
-            fun select(signals: List<ReleaseArtistActivity>) = recommendedReleaseArtists(rows, signals)
-            for (signals in listOf(likes, listens)) {
-                assertTrue(select(signals.take(1)).isEmpty())
-                assertTrue(select(signals.take(2)).isEmpty())
-                assertTrue(select(signals.take(2) + List(5) { signals.first() }).isEmpty())
-                assertEquals(setOf("artist 1"), select(signals))
-            }
-            assertTrue(select(likes.take(2) + listens.take(2)).isEmpty())
-            assertTrue(select(likes.take(2) + likes.last().copy(artist = "Artist 2")).isEmpty())
-        }
+    @Test fun thresholdUsesHeardMillisecondsAndCombinesCreditsWithoutDoubleCounting() {
+        val history = listOf(
+            ArtistListeningTotal("One", 3_599_999L),
+            ArtistListeningTotal("Two", 3_600_000L),
+            ArtistListeningTotal("Three", 3_600_001L),
+            ArtistListeningTotal("Four feat. Two", 1_800_000L),
+            ArtistListeningTotal("FOUR", 1_800_000L),
+            ArtistListeningTotal("Guest feat. Guest", 1_800_000L),
+            ArtistListeningTotal("", 4_000_000L),
+        )
+        assertTrue(recommendedReleaseArtists(emptyList()).isEmpty())
+        assertEquals(setOf("two", "three", "four"), recommendedReleaseArtists(history))
+        assertTrue("one" in recommendedReleaseArtists(history + ArtistListeningTotal("ONE", 1)))
     }
 
-    @Test fun selectsTheFirstTenDistinctRecommendedArtistsAndSevenCompleteDates() {
-        val rows = (1..13).reversed().map { i ->
-            HomeRecommendationItem("pack", "request", "$i", "$i", "Track", if (i == 2) "Artist 1" else "Artist $i",
-                i, i, i, "FOR_YOU", "HOME", "offline_pack", "TEST")
-        }
-        val activity = (1..13).flatMap { i -> (1..3).map {
-            ReleaseArtistActivity("Artist $i", "$i-$it", -1)
-        } }
-        assertTrue(recommendedReleaseArtists(rows, emptyList()).isEmpty())
-        val artists = recommendedReleaseArtists(rows, activity)
-        assertEquals((1..11).filter { it != 2 }.map { "artist $it" }, artists.toList())
-        assertEquals(10, recommendedReleaseArtists(emptyList(), activity).size)
+    @Test fun allQualifiedArtistsAreEligibleForSevenDaysAndTheCurrentMonth() {
+        val artists = recommendedReleaseArtists((1..13).map { ArtistListeningTotal("Artist $it", 3_600_000L + it) })
+        assertEquals((13 downTo 1).map { "artist $it" }, artists.toList())
         val today = LocalDate.parse("2026-11-25")
         fun matches(artist: String, date: String?) = isWeeklyArtistRelease(artist, date, artists, today)
         assertTrue(matches("Artist 11", "2026-11-19"))
         assertTrue(matches("Guest feat. ARTIST 1", "2026-11-25"))
-        assertFalse(matches("Artist 12", "2026-11-25"))
-        for (date in listOf("2026-11-18", "2026-11-26", "2026-11", "2026-11-31", null)) {
+        assertTrue(matches("Artist 12", "2026-11-25"))
+        assertFalse(matches("Artist 14", "2026-11-25"))
+        assertTrue(matches("Artist 1", "2026-11"))
+        for (date in listOf("2026-11-18", "2026-11-26", "2026-10", "2026-12", "2026-11-31", null)) {
             assertFalse(matches("Artist 1", date))
+        }
+    }
+
+    @Test fun monthOnlyDoesNotBecomeARealDayAtYearRollover() {
+        val today = LocalDate.parse("2027-01-02")
+        for (days in listOf(6L, 14L)) {
+            assertEquals(ReleasePeriod.Recent, releasePeriod("2027-01", today, days))
+            assertEquals(ReleasePeriod.Earlier, releasePeriod("2026-12", today, days))
+            assertEquals(ReleasePeriod.Recent, releasePeriod("2026-12-31", today, days))
+            assertEquals(ReleasePeriod.Recent, releasePeriod(today.minusDays(days).toString(), today, days))
+            assertEquals(ReleasePeriod.Earlier, releasePeriod(today.minusDays(days + 1).toString(), today, days))
+            for (invalid in listOf("2027-01-03", "2027-02", "2027", "2026-13", "2026-00", "2026-02-29", null)) {
+                assertNull(releasePeriod(invalid, today, days))
+            }
         }
     }
 }

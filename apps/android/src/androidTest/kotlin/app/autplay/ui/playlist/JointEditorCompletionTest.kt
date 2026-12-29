@@ -3,6 +3,7 @@ package app.autplay.ui.playlist
 import android.os.SystemClock
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.media3.common.Player
@@ -43,17 +44,24 @@ class JointEditorCompletionTest {
         val label = text(id)
         waitFor(label)
         val node = compose.onAllNodesWithText(label)[0]
-        if (id in setOf(R.string.moments_preview, R.string.moments_choose,
-                R.string.moments_sets, R.string.moments_done)) node.performScrollTo()
+        if (id == R.string.moments_sets) node.performScrollTo()
         node.assertIsEnabled().performClick()
+    }
+
+    private fun waitForDescription(label: String) = compose.waitUntil(15_000) {
+        compose.onAllNodesWithContentDescription(label).fetchSemanticsNodes().isNotEmpty()
     }
 
     private fun range(start: String, end: String, duration: String) =
         text(R.string.moments_range, start, end, duration)
 
+    private fun bounds(start: String, end: String) = text(R.string.moments_bounds, start, end)
+
+    private fun menu(id: String) = compose.onNodeWithTag("moment-menu-$id").performClick()
+
     private fun plusSecond(label: Int, value: String) {
         val control = text(label, value)
-        waitFor(control)
+        waitForDescription(control)
         val description = text(R.string.moments_fine, control, "+1")
         compose.onNodeWithContentDescription(description).performScrollTo().assertIsEnabled().performClick()
     }
@@ -101,7 +109,7 @@ class JointEditorCompletionTest {
             }
             compose.setContent { AutPlayTheme { Column { MomentButton(selection.value); MomentButton() } } }
             editAt(4_000)
-            waitFor(range("00:00", "00:04", "00:04"))
+            waitForDescription(range("00:00", "00:04", "00:04"))
             compose.onNodeWithContentDescription(text(R.string.moments_cut)).assertExists()
             compose.waitUntil(30_000) {
                 compose.onAllNodesWithText(text(R.string.moments_analyzing)).fetchSemanticsNodes().isEmpty()
@@ -111,21 +119,24 @@ class JointEditorCompletionTest {
             val activeBefore = queue.activeSnapshotOnce()?.activeSessionObservedPlayedMs
             val historyBefore = history()
             val preview = SystemClock.elapsedRealtime()
-            click(R.string.moments_preview)
-            waitFor(text(R.string.moments_stop))
+            compose.onNodeWithTag("moment-preview").performScrollTo().performClick()
+            waitForDescription(text(R.string.moments_stop))
+            compose.waitUntil(12_000) {
+                compose.onAllNodesWithTag("moment-preview-position").fetchSemanticsNodes().isNotEmpty()
+            }
             compose.waitUntil(15_000) { MomentStatus.preview.value == null }
             assertTrue(SystemClock.elapsedRealtime() - preview >= 3_500)
             assertNull(MomentStatus.failed.value)
             assertEquals(historyBefore, history())
             assertEquals(activeBefore, queue.activeSnapshotOnce()?.activeSessionObservedPlayedMs)
 
-            click(R.string.moments_choose)
+            click(R.string.moments_choose_action)
             click(R.string.moments_new_list)
             compose.onNode(hasSetTextAction()).performTextInput(name)
             click(R.string.moments_sets)
-            click(R.string.moments_done)
+            compose.onNodeWithText(text(R.string.moments_done)).performScrollTo().performClick()
             waitFor(text(R.string.moments_saved))
-            waitFor(range("00:00", "00:04", "00:04"))
+            waitFor(bounds("00:00", "00:04"))
             val list = dao.lists(profile).first().single { it.name == name }
             assertEquals(MomentMode.SETS.name, list.mode)
             suspend fun rows() = dao.snapshot(profile, list.id).map { it.entry }
@@ -136,43 +147,55 @@ class JointEditorCompletionTest {
             awaitClosed()
 
             editAt(34_000)
-            waitFor(range("00:04", "00:34", "00:30"))
+            waitForDescription(range("00:04", "00:34", "00:30"))
             for (s in 34..37) plusSecond(R.string.moments_end, "00:$s")
-            waitFor(range("00:04", "00:38", "00:34"))
-            click(R.string.moments_choose)
+            waitForDescription(range("00:04", "00:38", "00:34"))
+            click(R.string.moments_choose_action)
             waitFor(name)
             compose.onNodeWithText(name).performClick()
             waitFor(text(R.string.moments_saved))
             fixture.await("two saved clips") { rows().size == 2 }
             val two = rows().last()
             assertEquals(before.version, two.version)
+            menu(one.id)
             click(R.string.moments_edit)
             plusSecond(R.string.moments_start, "00:00")
             click(R.string.moments_done)
-            val shortLabel = range("00:01", "00:04", "00:03")
+            val shortLabel = bounds("00:01", "00:04")
             waitFor(shortLabel)
             assertEquals(one.id, rows().first().id)
             assertEquals(1_000L, rows().first().startMs)
             assertEquals(two, rows().last())
-            click(R.string.moments_move_down)
+            compose.onNodeWithTag("moment-actions").performClick()
+            click(R.string.moments_reorder)
+            val grip = compose.onNodeWithTag("moment-drag-${one.id}")
+            val nextGrip = compose.onNodeWithTag("moment-drag-${two.id}")
+            val dy = nextGrip.fetchSemanticsNode().boundsInRoot.center.y - grip.fetchSemanticsNode().boundsInRoot.center.y
+            grip.performTouchInput {
+                down(center)
+                moveBy(Offset(0f, dy + 12f))
+                up()
+            }
             compose.waitUntil(12_000) {
-                val moved = compose.onAllNodesWithText(range("00:04", "00:38", "00:34"))
+                val moved = compose.onAllNodesWithText(bounds("00:04", "00:38"))
                     .fetchSemanticsNodes().firstOrNull()
                 val other = compose.onAllNodesWithText(shortLabel).fetchSemanticsNodes().firstOrNull()
                 moved != null && (other == null || moved.boundsInRoot.top < other.boundsInRoot.top)
             }
             assertEquals(listOf(two.id, one.id), rows().map { it.id })
+            compose.onNodeWithTag("moment-toggle-order").assertIsEnabled().performClick()
             val unchanged = rows().last()
+            menu(two.id)
             click(R.string.moments_edit)
             plusSecond(R.string.moments_end, "00:38")
             click(R.string.moments_done)
-            val longLabel = range("00:04", "00:39", "00:35")
+            val longLabel = bounds("00:04", "00:39")
             waitFor(longLabel)
             assertEquals(unchanged, rows().last())
             assertEquals(two.id, rows().first().id)
             assertEquals(39_000L, rows().first().endMs)
 
-            click(R.string.moments_play)
+            compose.onNodeWithTag("moment-play-${two.id}").assertIsEnabled().performClick()
             // Advance Compose until the coroutine has both committed Room and dispatched StartQueue.
             awaitClosed()
             val active = checkNotNull(queue.activeSnapshotOnce())
@@ -219,6 +242,7 @@ class JointEditorCompletionTest {
             compose.onNodeWithText(name).performClick()
             waitFor(longLabel)
             repeat(2) { index ->
+                menu(if (index == 0) two.id else one.id)
                 click(R.string.moments_delete)
                 waitFor(text(R.string.moments_remove, title))
                 click(R.string.moments_delete)

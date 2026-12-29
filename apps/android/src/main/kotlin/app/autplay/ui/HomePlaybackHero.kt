@@ -10,12 +10,15 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -44,16 +47,17 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -84,7 +88,11 @@ public data class HomePlaybackHeroUiState(
     public val isPersonalWave: Boolean = false,
     public val waveGenre: String? = null,
     public val albumWave: app.autplay.application.recommendation.AlbumWave? = null,
-)
+    public val unfamiliarOnly: Boolean = false,
+) {
+    public val offersWaveReturn: Boolean
+        get() = waveGenre != null || albumWave != null || queueArtist != null
+}
 
 public fun buildHomePlaybackHeroUiState(
     homeState: HomeScreenUiState,
@@ -108,6 +116,7 @@ public fun buildHomePlaybackHeroUiState(
             isPersonalWave = PersonalWaveSession.isPersonalQueue(source),
             waveGenre = PersonalWaveSession.genreOf(source),
             albumWave = PersonalWaveSession.albumOf(source),
+            unfamiliarOnly = PersonalWaveSession.isUnfamiliar(source),
         )
     }
     val fallback = homeState.continueListening?.let {
@@ -171,7 +180,8 @@ public fun HomePlaybackHero(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (waveTitle != null) {
-            WaveSourceHeader(waveTitle, onReturnToMyWave, returnToMyWaveEnabled)
+            Text(waveTitle, color = colors.onSurface, style = MaterialTheme.typography.titleMedium,
+                textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         val artistAction = if (onOpenArtist == null) Modifier else Modifier.clickable(
             onClickLabel = stringResource(R.string.detail_open_artist), onClick = onOpenArtist,
@@ -226,6 +236,7 @@ public fun HomePlaybackHero(
                 onClick = { state.trackId?.let(onLike) },
             )
         }
+        if (onReturnToMyWave != null) ReturnToMyWaveButton(returnToMyWaveEnabled, onReturnToMyWave)
     }
 }
 
@@ -241,6 +252,7 @@ internal fun HomeWaveStartHero(
     onLike: (String) -> Unit,
     modifier: Modifier = Modifier,
     onReturnToMyWave: (() -> Unit)? = null,
+    returnToMyWaveEnabled: Boolean = waveAllowed,
     onOpenArtist: (() -> Unit)? = null,
     firstWaveHint: String? = null,
 ) {
@@ -260,8 +272,7 @@ internal fun HomeWaveStartHero(
             ))
             Column(Modifier.padding(vertical = 70.dp), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(24.dp)) {
-                if (onReturnToMyWave == null) WaveHeadline(waveTitle)
-                else WaveSourceHeader(waveTitle, onReturnToMyWave, waveAllowed, headline = true)
+                WaveHeadline(waveTitle)
                 Surface(
                     onClick = onPlay, enabled = enabled, shape = CircleShape,
                     color = colors.onSurface.copy(alpha = if (enabled) .20f else .09f),
@@ -310,6 +321,7 @@ internal fun HomeWaveStartHero(
                 )
             }
         }
+        if (onReturnToMyWave != null) ReturnToMyWaveButton(returnToMyWaveEnabled, onReturnToMyWave)
         if (firstWaveHint != null) Text(firstWaveHint,
             textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
         if (!waveAllowed && !emptyLibrary && firstWaveHint == null) Text(stringResource(R.string.home_my_wave_locked),
@@ -318,30 +330,41 @@ internal fun HomeWaveStartHero(
 }
 
 @Composable
-private fun WaveSourceHeader(
-    title: String,
-    onReturn: (() -> Unit)?,
-    enabled: Boolean,
-    headline: Boolean = false,
-) {
-    Row(
-        modifier = Modifier.zIndex(1f),
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically,
+internal fun UnfamiliarWaveChip(active: Boolean, pending: Boolean, enabled: Boolean, onToggle: () -> Unit) {
+    val action = stringResource(if (active) R.string.home_return_my_wave else R.string.home_unfamiliar_wave_start)
+    FilterChip(
+        selected = active,
+        enabled = enabled && !pending,
+        onClick = { if (enabled && !pending) onToggle() },
+        shape = CircleShape,
+        modifier = Modifier.heightIn(min = 48.dp).testTag("home-unfamiliar-wave").semantics {
+            selected = active
+            liveRegion = LiveRegionMode.Polite
+            if (enabled && !pending) onClick(label = action, action = null)
+        },
+        leadingIcon = if (active) {
+            { AutPlayPlatformIcon(AutPlayIcon.Check, null, Modifier.size(18.dp)) }
+        } else null,
+        label = {
+            Text(stringResource(if (pending) R.string.home_unfamiliar_wave_loading else R.string.home_unfamiliar_wave))
+        },
+    )
+}
+
+@Composable
+private fun ReturnToMyWaveButton(enabled: Boolean, onReturn: () -> Unit) {
+    val label = stringResource(R.string.home_return_my_wave)
+    FilledTonalButton(
+        onClick = { if (enabled) onReturn() },
+        enabled = enabled,
+        modifier = Modifier.heightIn(min = 48.dp).testTag("home-return-my-wave")
+            .semantics { contentDescription = label },
+        shape = CircleShape,
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
     ) {
-        val titleModifier = Modifier.weight(1f, fill = false)
-        if (headline) WaveHeadline(title, titleModifier)
-        else Text(title, modifier = titleModifier, color = MaterialTheme.colorScheme.onSurface,
-            style = MaterialTheme.typography.titleMedium,
-            textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        if (onReturn != null) {
-            val label = stringResource(R.string.home_return_my_wave)
-            IconButton(onClick = onReturn, enabled = enabled,
-                modifier = Modifier.testTag("home-close-wave").semantics { contentDescription = label }) {
-                Text("\u00D7", style = MaterialTheme.typography.headlineSmall,
-                    modifier = Modifier.semantics { hideFromAccessibility() })
-            }
-        }
+        AutPlayPlatformIcon(AutPlayIcon.Back, null, Modifier.size(20.dp))
+        Text(stringResource(R.string.home_my_wave), modifier = Modifier.padding(start = 8.dp),
+            style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.Center)
     }
 }
 

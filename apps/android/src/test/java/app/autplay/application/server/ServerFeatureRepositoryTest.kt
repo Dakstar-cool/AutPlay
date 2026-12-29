@@ -1,6 +1,7 @@
 package app.autplay.application.server
 
 import app.autplay.application.library.ExternalCollection
+import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.SessionCredentialEnvelope
 import app.autplay.data.security.SessionCredentialEnvelopeCodec
@@ -27,6 +28,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ServerFeatureRepositoryTest {
+    @Test
+    fun vaultAutoUsesOneExistingAllFieldsPageAndAcceptsOlderReplies() = runBlocking {
+        MockWebServer().use { server ->
+            val row = """"library_entry_id":"$DECISION","user_track_ref_id":"$DISCOVERY_ARTIST",
+                "source":"UPLOAD","availability_status":"VAULT","row_version":1,
+                "artist":"nebo7","title":"Signal""""
+            server.enqueue(MockResponse().setBody("""{"items":[{$row,"album":"Night"}],"next_cursor":"page2"}"""))
+            server.enqueue(MockResponse().setBody("""{"items":[{$row}]}"""))
+            server.start()
+            val api = repository(server, MutableStore("access".toByteArray()))
+            val all = app.autplay.application.search.LibrarySearchKind.All
+            val page = api.searchLibraryPage("nebo7 Signal", 100, all, includeCatalog = true)
+            assertEquals("Night", page.items.single().album)
+            assertEquals(1, server.requestCount)
+            val url = checkNotNull(server.takeRequest().requestUrl)
+            assertEquals("/api/v1/library/search", url.encodedPath)
+            assertEquals("nebo7 Signal", url.queryParameter("q"))
+            assertEquals("all", url.queryParameter("kind"))
+            assertEquals("true", url.queryParameter("include_catalog"))
+            assertEquals("true", url.queryParameter("paged"))
+            val old = api.searchLibraryPage("nebo7 Signal", 100, all, includeCatalog = true, cursor = page.nextCursor)
+            assertNull(old.items.single().album)
+            assertEquals("page2", server.takeRequest().requestUrl?.queryParameter("cursor"))
+            assertEquals(2, server.requestCount)
+        }
+    }
+
     @Test
     fun artistSubscriptionHasAnIndependentAuthenticatedIdentity() = runBlocking {
         MockWebServer().use { server ->
@@ -374,6 +402,35 @@ class ServerFeatureRepositoryTest {
             val next = posted()
             assertEquals(first, next - "exclude_recording_ids")
             assertEquals(Json.parseToJsonElement("""["${excluded.single()}"]"""), next["exclude_recording_ids"])
+        }
+    }
+
+    @Test
+    fun unfamiliarWaveRestoresFilterAndNeverAcceptsAnUnfilteredPage() = runBlocking {
+        val wave = PersonalWaveSession.start("GENERAL", unfamiliarOnly = true)
+        val context = wave.queueContext(null)
+        val restored = requireNotNull(PersonalWaveSession.restore(context, null))
+        assertEquals(wave, restored)
+        assertTrue(PersonalWaveSession.isUnfamiliar(context))
+        assertNull(PersonalWaveSession.genreOf(context))
+        assertNull(PersonalWaveSession.restore(PersonalWaveSession.finished(context), null))
+        assertEquals(wave, PersonalWaveSession.forListening(PersonalWaveSession.finished(context), null))
+        assertTrue(runCatching { wave.copy(genre = "rock") }.isFailure)
+        assertTrue(runCatching { wave.copy(mode = "SLEEP") }.isFailure)
+        MockWebServer().use { server ->
+            val confirmed = recommendationJson().replaceFirst("{", """{"unfamiliar_only":true,""")
+            repeat(2) { server.enqueue(MockResponse().setBody(confirmed)) }
+            server.enqueue(MockResponse().setBody(recommendationJson()))
+            server.start()
+            val repo = repository(server, MutableStore("access".toByteArray()))
+            repo.startWave(wave)
+            repo.continueWave(restored, listOf(RECORDING))
+            val first = Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+            val next = Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+            assertEquals(kotlinx.serialization.json.JsonPrimitive(true), first["unfamiliar_only"])
+            assertEquals(first, next - "exclude_recording_ids")
+            assertTrue(runCatching { repo.startWave(wave) }.exceptionOrNull() is IllegalArgumentException)
+            assertEquals(3, server.requestCount)
         }
     }
 

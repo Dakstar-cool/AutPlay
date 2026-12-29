@@ -41,6 +41,11 @@ import app.autplay.ui.history.HistoryUiActions
 import app.autplay.ui.history.HistoryUiState
 import app.autplay.ui.downloads.DownloadsScreen
 import app.autplay.ui.downloads.DownloadsUiActions
+import app.autplay.ui.downloads.LocalLibraryDownloadStatus
+import app.autplay.ui.downloads.currentDownloadsByTrack
+import app.autplay.ui.downloads.libraryDownloadStatus
+import app.autplay.ui.downloads.rememberAudioSearches
+import app.autplay.ui.downloads.rememberBatchDownloads
 
 internal data class MainAdaptiveShellState(
     val destination: UiDestination,
@@ -75,7 +80,6 @@ internal data class MainAdaptiveShellState(
     val openArtistDownload: (app.autplay.ui.downloads.ActiveArtistDownload) -> Unit = {},
     val legacyState: LegacySecondaryRouteState,
     val legacyActions: LegacySecondaryRouteActions,
-    val nowPlayingDownload: app.autplay.application.download.DownloadIntentPresentation? = null,
     val preparingDownloads: Set<String> = emptySet(),
     val playerConnection: PlayerServerConnection = PlayerServerConnection.Offline,
 )
@@ -126,9 +130,20 @@ internal fun MainAdaptiveShell(
     } else null
     val backdropTint = if (!useMist && state.destination != UiDestination.NowPlaying) rememberArtworkRouteTint(artwork) else null
     val trackDownloads = androidx.compose.runtime.remember(state.legacyState.downloads) {
-        state.legacyState.downloads.asReversed().associateBy { it.localUserTrackRefId }
+        state.legacyState.downloads.currentDownloadsByTrack()
     }
+    val nowPlayingDownload = trackDownloads[state.playerState.localTrackRefId]
+    val batches = if (state.destination == UiDestination.Library || state.destination == UiDestination.Downloads)
+        rememberBatchDownloads(state.nowPlayingActions.recoveryBinding) else emptyList()
+    val downloadStatus = if (state.destination == UiDestination.Library) {
+        val searches = rememberAudioSearches(state.nowPlayingActions.recoveryBinding)
+        remember(trackDownloads, state.preparingDownloads, batches, state.activeArtistDownloads, searches) {
+            libraryDownloadStatus(trackDownloads.values, state.preparingDownloads, batches,
+                state.activeArtistDownloads, searches.map { it.work.state })
+        }
+    } else null
     androidx.compose.runtime.CompositionLocalProvider(app.autplay.ui.LocalDeveloperMode provides state.legacyState.settings.developerMode,
+        LocalLibraryDownloadStatus provides downloadStatus,
         app.autplay.ui.downloads.LocalPreparingDownloads provides state.preparingDownloads,
         app.autplay.ui.downloads.LocalTrackDownloads provides trackDownloads) {
     AutPlayAdaptiveShell(
@@ -148,7 +163,7 @@ internal fun MainAdaptiveShell(
                 else -> app.autplay.ui.librarySectionLabel(state.libraryState.section)
             }
         } else null,
-        activeArtistDownloadCount = state.activeArtistDownloads.size,
+        activeArtistDownloadCount = state.activeArtistDownloads.count { !it.failed },
         playerReturnDestination = state.previousDestination ?: UiDestination.Home,
         onDestinationSelected = actions.navigate,
         unreadSyncConflicts = state.unreadSyncConflicts,
@@ -212,6 +227,7 @@ internal fun MainAdaptiveShell(
                     onOpenReview = actions.openReview,
                     onOpenDetail = actions.openDetail,
                     onArtistCollapsed = { artistCollapsed = it },
+                    onPlaylistBack = actions.closeCoreDetail,
                 )
             } else {
                 QueueEditorPanel(state.queueState, state.nowPlayingActions.queue)
@@ -240,11 +256,12 @@ internal fun MainAdaptiveShell(
                 onNextTrack = { actions.skipHomeTrack(true) },
                 homeSwipeTargets = state.homeSwipeTargets,
                 onArtistCollapsed = { artistCollapsed = it },
+                onPlaylistBack = actions.closeCoreDetail,
             )
             UiDestination.NowPlaying -> NowPlayingRouteRenderer(
                 serverConnection = state.playerConnection,
-                downloadState = if (state.playerState.localTrackRefId in state.preparingDownloads) "REQUESTED" else state.nowPlayingDownload?.state,
-                transferId = state.nowPlayingDownload?.transferId,
+                downloadState = if (state.playerState.localTrackRefId in state.preparingDownloads) "REQUESTED" else nowPlayingDownload?.state,
+                transferId = nowPlayingDownload?.transferId,
                 state = state.playerState,
                 swipeTargets = state.homeSwipeTargets,
                 onPrevious = {
@@ -275,8 +292,10 @@ internal fun MainAdaptiveShell(
                 pendingIntentId = state.downloadsPendingIntentId,
                 canDownloadSelected = state.canDownloadSelected,
                 actions = state.downloadsActions,
+                downloadOnMeteredNetwork = state.legacyState.settings.downloadOnMeteredNetwork,
                 contentPadding = contentPadding,
                 activeArtistDownloads = state.activeArtistDownloads,
+                batches = batches,
                 openArtistDownload = state.openArtistDownload,
                 recoveryBinding = state.nowPlayingActions.recoveryBinding,
             )

@@ -111,15 +111,21 @@ async def open_opus(
         output = process.stdout
         if output is None:
             raise OpusUnavailableError()
-        blocks = _blocks(output, process)
-        # Ensure the encoder starts before committing response headers.
-        first = await anext(blocks, b"")
+        # A pipe read may split the Ogg capture pattern. Keep a single startup
+        # deadline and preserve all bytes read before committing HTTP headers.
+        first = b""
+        async with asyncio.timeout(15):
+            while len(first) < 4:
+                fragment = await output.read(16 * 1024)
+                if not fragment:
+                    raise OpusUnavailableError()
+                first += fragment
         if not first.startswith(b"OggS"):
             raise OpusUnavailableError()
 
         async def body() -> AsyncIterator[bytes]:
             yield first
-            async for chunk in blocks:
+            async for chunk in _blocks(output, process):
                 yield chunk
 
         yield body()

@@ -1,5 +1,19 @@
 """Shared eligibility for implicit global taste. Explicit feedback bypasses this predicate."""
 
+# Decide this *before* selecting the most recent signal. Old portable copies
+# contain COMPLETE (+1000) and SKIP (-500) generated from playback, including
+# auto-queued songs. Neither is an instruction to change the owner's rating.
+EXPLICIT_TASTE = """(
+    signal.interaction='EXCLUDE'
+    OR (signal.interaction='LIKE' AND signal.weight>0)
+    OR (signal.interaction='DISLIKE' AND signal.weight<0)
+)"""
+
+# Only a deliberate, substantial play can boost other recordings by the artist.
+# Completed short titles need not run for 30 seconds.
+ORGANIC_LISTEN = """(event_origin NOT IN ('RECOMMENDED','WAVE')
+    AND (played_ms>=30000 OR coalesce(completion_ratio,0)>=0.9))"""
+
 # e is the outer library.listening_event. Either sync path can arrive first.
 # The portable alias lookup uses portable_record_listening_aliases, including adopted IDs.
 GENERAL_LISTEN = """

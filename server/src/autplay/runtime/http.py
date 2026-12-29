@@ -16,6 +16,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from autplay.domain.privacy_deletion import DeletionEvidenceError
 
+from .database_failures import transient_database_failure
+from .diagnostic_history import VERSION_HEADER
 from .metrics import RuntimeMetrics
 from .request_context import (
     bind_request_id,
@@ -31,6 +33,8 @@ MAX_REQUEST_BODY_BYTES: Final = 8_388_608
 MAX_REQUEST_BODY_FRAMES: Final = 1_024
 _UPLOAD_CHUNK_BYTES: Final = 1_048_576
 _RESOURCE_REQUEST_BYTES: Final = 4_096
+DEFERRED_LOGOUT_REQUEST_BYTES: Final = 2_048
+WAVE_ANSWER_REQUEST_BYTES: Final = 8_192
 _REQUEST_ID_HEADER_BYTES: Final = b"x-request-id"
 _CONTENT_LENGTH_HEADER_BYTES: Final = b"content-length"
 _HTTP_METHODS: Final = frozenset(
@@ -41,6 +45,32 @@ _LOGGER = logging.getLogger("autplay.http")
 
 class _RequestBodyTooLarge(Exception):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class _BodyPolicy:
+    maximum: int
+    error_code: str
+    status_code: int
+    stream: bool = False
+
+
+_DEFAULT_BODY = _BodyPolicy(MAX_REQUEST_BODY_BYTES, "request_body_too_large", 413)
+_UPLOAD_BODY = _BodyPolicy(_UPLOAD_CHUNK_BYTES, "upload_limit_exceeded", 422, stream=True)
+_RESOURCE_BODY = _BodyPolicy(_RESOURCE_REQUEST_BYTES, "resource_request_invalid", 400)
+_DEFERRED_LOGOUT_BODY = _BodyPolicy(DEFERRED_LOGOUT_REQUEST_BYTES, "invalid_request", 413)
+_WAVE_ANSWER_BODY = _BodyPolicy(WAVE_ANSWER_REQUEST_BYTES, "wave_answer_too_large", 413)
+_DIAGNOSTIC_BODY = _BodyPolicy(8192, "diagnostic_report_too_large", 413)
+_VERSION_HEADER = VERSION_HEADER.encode("ascii")
+
+
+def _android_version(scope: Scope) -> str:
+    versions: list[bytes] = [
+        value for name, value in scope.get("headers", []) if name.lower() == _VERSION_HEADER
+    ]
+    if len(versions) != 1 or len(versions[0]) > 11:
+        return "unknown"
+    return versions[0].decode("ascii", "replace")
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +115,38 @@ def error_response(
     )
 
 
+def _record_database_failure(
+    scope: Scope, request_id: str, failure: tuple[str, str | None]
+) -> None:
+    reason, state = failure
+    _LOGGER.warning(
+        "request_database_unavailable",
+        extra={"request_id": request_id, "reason_code": reason, "sqlstate": state},
+    )
+    scope["state"]["api_error_code"] = (
+        "database_timeout"
+        if reason.endswith("_timeout") or reason in {"lock_wait", "query_canceled"}
+        else "server_unavailable"
+    )
+
+
+def _database_unavailable(scope: Scope, request_id: str) -> JSONResponse:
+    # A previous unit of work may have committed even if the request later failed.
+    # Never replay a mutation or tell a generic client to replay it.
+    safe = _method_label(scope) in {"GET", "HEAD", "OPTIONS"}
+    headers = {"Cache-Control": "private, no-store, max-age=0", "Vary": "Authorization"}
+    if safe:
+        headers["Retry-After"] = "5"
+    return error_response(
+        request_id=request_id,
+        code="server_unavailable",
+        message="The server is temporarily unavailable.",
+        status_code=503,
+        retryable=safe,
+        headers=headers,
+    )
+
+
 class RequestRuntimeMiddleware:
     """Pure ASGI middleware safe for future streaming response bodies."""
 
@@ -103,9 +165,19 @@ class RequestRuntimeMiddleware:
         started = perf_counter()
         status_code = 500
         response_started = False
+        response_finished = False
+        disconnected = False
+        failed = False
+
+        async def receive_observed() -> Message:
+            nonlocal disconnected
+            message = await receive()
+            if message["type"] == "http.disconnect" and not response_finished:
+                disconnected = True
+            return message
 
         async def send_with_request_id(message: Message) -> None:
-            nonlocal response_started, status_code
+            nonlocal response_started, response_finished, status_code, disconnected
             if message["type"] == "http.response.start":
                 response_started = True
                 status_code = int(message["status"])
@@ -116,22 +188,21 @@ class RequestRuntimeMiddleware:
                 ]
                 headers.append((_REQUEST_ID_HEADER_BYTES, request_id.encode("ascii")))
                 message["headers"] = headers
-            await send(message)
+            elif message["type"] == "http.response.body" and not message.get("more_body"):
+                response_finished = True
+            try:
+                await send(message)
+            except OSError:
+                disconnected = True
+                raise
 
         try:
             try:
-                upload_body, resource_body = _special_body_routes(scope)
-                maximum = (
-                    _UPLOAD_CHUNK_BYTES
-                    if upload_body
-                    else _RESOURCE_REQUEST_BYTES
-                    if resource_body
-                    else MAX_REQUEST_BODY_BYTES
-                )
-                if _declared_body_too_large(scope, maximum):
+                policy = _request_body_policy(scope)
+                if _declared_body_too_large(scope, policy.maximum):
                     raise _RequestBodyTooLarge
-                bounded_receive = _BoundedReceive(receive, maximum)
-                if upload_body:
+                bounded_receive = _BoundedReceive(receive_observed, policy.maximum)
+                if policy.stream:
                     # The route must authenticate and acquire its permit before its
                     # first receive. Buffering here would already consume the bytes.
                     await self._app(scope, bounded_receive, send_with_request_id)
@@ -153,20 +224,26 @@ class RequestRuntimeMiddleware:
                     raise
                 response = error_response(
                     request_id=request_id,
-                    code=(
-                        "upload_limit_exceeded"
-                        if upload_body
-                        else "resource_request_invalid"
-                        if resource_body
-                        else "request_body_too_large"
-                    ),
+                    code=policy.error_code,
                     message="The request body exceeds a limit.",
-                    status_code=422 if upload_body else 400 if resource_body else 413,
+                    status_code=policy.status_code,
                     retryable=False,
                     headers={"Cache-Control": "no-store"},
                 )
                 await response(scope, receive, send_with_request_id)
             except Exception as error:
+                failure = transient_database_failure(error)
+                if failure is not None and scope["path"].startswith("/api/v1/"):
+                    _record_database_failure(scope, request_id, failure)
+                    if response_started:
+                        # The peer already has a status. Let the server close the
+                        # interrupted transfer without writing a second response.
+                        failed = True
+                        raise
+                    response = _database_unavailable(scope, request_id)
+                    await response(scope, receive, send_with_request_id)
+                    return
+                failed = True
                 if isinstance(error, IoStopped) and resource_io_disconnected(scope):
                     # The outer I/O boundary owns teardown. Never attempt a fallback response.
                     _LOGGER.info("resource_io_disconnected", extra={"request_id": request_id})
@@ -196,6 +273,11 @@ class RequestRuntimeMiddleware:
                 status_code=status_code,
                 duration_seconds=duration_seconds,
                 api_request=route != "unmatched" and scope["path"].startswith("/api/v1/"),
+                kind=scope.get("path_params", {}).get("kind"),
+                code=scope["state"].get("api_error_code"),
+                disconnected=disconnected or resource_io_disconnected(scope),
+                failed=failed,
+                version=_android_version(scope),
             )
             _LOGGER.info(
                 "request_completed",
@@ -236,6 +318,7 @@ def install_error_handlers(
 
     @app.exception_handler(ApiError)
     async def handle_api_error(request: Request, error: ApiError) -> JSONResponse:
+        request.state.api_error_code = error.code
         # Deletion routers preserve their existing domain mapping. Their stable
         # evidence error must invalidate the same runtime snapshot too.
         if error.code == "deletion_evidence_unavailable" and deletion_evidence_failed is not None:
@@ -291,22 +374,32 @@ def _incoming_request_id(scope: Scope) -> str | None:
         return None
 
 
-def _special_body_routes(scope: Scope) -> tuple[bool, bool]:
+def _request_body_policy(scope: Scope) -> _BodyPolicy:
     path = str(scope.get("path", ""))
     root = str(scope.get("root_path", ""))
     if root and path.startswith(root + "/"):
         path = path[len(root) :]
     # Include the slash redirect without weakening the cap on the actual route.
     path = path.rstrip("/")
+    if path == "/api/v1/diagnostics/network":
+        return _DIAGNOSTIC_BODY
+    if path == "/api/v1/account/sessions/deferred-logout":
+        return _DEFERRED_LOGOUT_BODY
     upload_prefix = "/api/v1/vault/uploads/"
-    upload_body = (
+    if (
         scope.get("method") == "PATCH"
         and path.startswith(upload_prefix)
         and "/" not in path[len(upload_prefix) :]
         and bool(path[len(upload_prefix) :])
-    )
+    ):
+        return _UPLOAD_BODY
     resource_prefix = "/api/v1/account/resource-admissions"
-    return upload_body, path == resource_prefix or path.startswith(resource_prefix + "/")
+    if path == resource_prefix or path.startswith(resource_prefix + "/"):
+        return _RESOURCE_BODY
+    answers_prefix = "/api/v1/wave-answers/v1"
+    if path == answers_prefix or path.startswith(answers_prefix + "/"):
+        return _WAVE_ANSWER_BODY
+    return _DEFAULT_BODY
 
 
 def _declared_body_too_large(scope: Scope, maximum: int) -> bool:
@@ -410,9 +503,11 @@ def _safe_http_headers(headers: Mapping[str, str] | None) -> dict[str, str] | No
 
 
 __all__ = (
+    "DEFERRED_LOGOUT_REQUEST_BYTES",
     "MAX_REQUEST_BODY_BYTES",
     "MAX_REQUEST_BODY_FRAMES",
     "REQUEST_ID_HEADER",
+    "WAVE_ANSWER_REQUEST_BYTES",
     "ApiError",
     "RequestRuntimeMiddleware",
     "error_response",

@@ -14,6 +14,8 @@ import app.autplay.application.library.CoreLibraryEntrySummary
 import app.autplay.application.library.LibraryCollectionWave
 import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.playback.ArtistPlayback
+import app.autplay.application.playback.ActiveQueueContext
+import app.autplay.application.playback.OrdinaryQueueReplacementGuard
 import app.autplay.application.playback.FAVORITES_PLAYBACK_SOURCE
 import app.autplay.application.playback.NewPlaybackQueueEntry
 import app.autplay.application.playback.PlaybackPersistenceRepository
@@ -30,6 +32,7 @@ import app.autplay.application.search.LibrarySearchKind
 import app.autplay.application.search.searchOwnerContextKey
 import app.autplay.application.search.LocalTrackSearchResult
 import app.autplay.application.search.VaultSearchProjector
+import app.autplay.application.search.vaultQueue
 import app.autplay.application.search.VaultSearchResult
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.domain.LocalId
@@ -37,6 +40,7 @@ import app.autplay.download.CollectionDownloadStore
 import app.autplay.playback.PlaybackCommand
 import app.autplay.playback.PlaybackSessionOwner
 import app.autplay.playback.PlaybackUnavailableReason
+import app.autplay.playback.queueAutoplay
 import app.autplay.ui.core.CoreProductUiState
 import app.autplay.ui.core.DetailKind
 import app.autplay.ui.core.DetailTarget
@@ -52,16 +56,24 @@ import androidx.work.await
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+
+internal sealed class HomeWaveRequest(val mix: HomeWheelMix? = null) {
+    data object Personal : HomeWaveRequest()
+    data object Unfamiliar : HomeWaveRequest()
+    class Wheel(mix: HomeWheelMix) : HomeWaveRequest(mix)
+}
 
 internal data class CoreCommandActions(
     val recordRecommendationVisibility: (String) -> Unit,
     val recordHomeFeedback: (String, String) -> Unit,
     val startRecommendation: (String) -> Unit,
     val startTrack: (String, String, String, String?) -> Unit,
-    val startMyWave: (HomeWheelMix?) -> Unit,
+    val startMyWave: (HomeWaveRequest) -> Unit,
     val startLibraryWave: () -> Unit,
     val startSearchTrack: (String) -> Unit,
     val startVaultSearchTrack: (String, Set<String>) -> Unit,
@@ -73,7 +85,7 @@ internal data class CoreCommandActions(
     val startPlaylistEntry: (String) -> Unit,
     val startShuffledPlaylist: (String) -> Unit,
     val updateLibraryMembership: (String, Boolean) -> Unit,
-    val likeTrack: (String) -> Unit,
+    val likeTrack: (trackRefId: String, fromLibrary: Boolean) -> Unit,
     val downloadTrack: (String, Boolean) -> Unit,
 )
 
@@ -86,6 +98,14 @@ internal fun beginWaveSelection(selection: AtomicLong, allowed: () -> Boolean): 
     val request = selection.incrementAndGet()
     return { selection.get() == request && allowed() }
 }
+
+/** A second tap can reach us after dispatch, before the screen observes the committed queue. */
+internal fun OrdinaryQueueReplacementGuard.matchesWaveSource(displayed: ActiveQueueContext): Boolean =
+    when (displayed) {
+        ActiveQueueContext.Absent -> snapshotId == null
+        is ActiveQueueContext.Loaded -> snapshotId == displayed.snapshotId && queueType == displayed.queueType
+        else -> false
+    }
 
 @Composable
 internal fun rememberLibraryWaveCommand(context: Context): LibraryWaveCommand = remember(context) {
@@ -125,6 +145,8 @@ internal fun buildCoreCommandActions(
     setLoadedDetailContextKey: (String) -> Unit,
     myWaveVaultAvailable: () -> Boolean,
     myWaveAllowed: () -> Boolean,
+    displayedQueue: ActiveQueueContext,
+    setMyWaveStarting: (HomeWaveRequest?) -> Unit,
     myWaveCurrentBinding: () -> ClientEventBinding?,
     myWaveScope: CoroutineScope,
     personalWaveQueue: PersonalWaveQueue,
@@ -148,6 +170,7 @@ internal fun buildCoreCommandActions(
         sourceContextId: String?,
         owner: ClientEventBinding?,
         request: Long,
+        autoplay: Long,
         startsFromFavorites: Boolean = false,
         snapshot: LocalId = LocalId.random(),
     ) {
@@ -164,18 +187,20 @@ internal fun buildCoreCommandActions(
             }
             else -> Unit
         }
-        playbackRepository.activateQueue(
-            snapshotId = snapshot,
-            entries = entries,
-            queueType = queueType,
-            sourceContextId = sourceContextId,
-            serverProfileId = owner?.serverProfileId?.value,
-            listeningContext = "GENERAL",
-            nowMs = System.currentTimeMillis(),
-            startEntryId = selected.queueEntryId,
-            startsFromFavorites = startsFromFavorites,
-        )
-        playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshot))
+        val stillSelected = { playbackSelection.get() == request && binding() == owner }
+        queueAutoplay.activateSelected(playbackRepository.selectedQueues, snapshot, autoplay, stillSelected) {
+            playbackRepository.activateQueue(
+                snapshotId = snapshot,
+                entries = entries,
+                queueType = queueType,
+                sourceContextId = sourceContextId,
+                serverProfileId = owner?.serverProfileId?.value,
+                listeningContext = "GENERAL",
+                nowMs = System.currentTimeMillis(),
+                startEntryId = selected.queueEntryId,
+                startsFromFavorites = startsFromFavorites,
+            )
+        }?.let { playbackOwner.dispatch(it) }
     }
 
     fun playCollection(queueType: String, collectionId: String, entryId: String?, album: Boolean = false,
@@ -184,6 +209,7 @@ internal fun buildCoreCommandActions(
         if (!actionGate.begin(actionKey)) return
         val owner = binding()
         val request = playbackSelection.incrementAndGet()
+        val autoplay = queueAutoplay.issue()
         scope.launch {
             try {
                 runCatching {
@@ -194,7 +220,7 @@ internal fun buildCoreCommandActions(
                     val entries = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                         app.autplay.application.playback.collectionEntries(rows, queueType, snapshot, album)
                     }
-                    startSelectedQueue(entries, entries[selected], queueType, collectionId, owner, request, snapshot = snapshot)
+                    startSelectedQueue(entries, entries[selected], queueType, collectionId, owner, request, autoplay, snapshot = snapshot)
                 }.onFailure {
                     if (it is CancellationException) throw it
                     if (playbackSelection.get() == request && binding() == owner) reportError("PLAYBACK_UNAVAILABLE")
@@ -281,6 +307,7 @@ internal fun buildCoreCommandActions(
             val actionKey = "play:recommendation:$key"
             if (!actionGate.begin(actionKey)) return@play
             playbackSelection.incrementAndGet()
+            val startCommand = queueAutoplay.pendingSelection()
             myWaveScope.launch {
                 try {
                     val snapshotId = recommendationRepository.activatePresentedPlayback(
@@ -289,7 +316,7 @@ internal fun buildCoreCommandActions(
                         isBindingActive = { myWaveCurrentBinding() == activeBinding && myWaveAllowed() },
                     )
                     if (myWaveCurrentBinding() == activeBinding && myWaveAllowed()) {
-                        playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshotId))
+                        playbackOwner.dispatch(startCommand(snapshotId))
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -305,6 +332,7 @@ internal fun buildCoreCommandActions(
             if (!actionGate.begin(actionKey)) return@startTrack
             val owner = binding()
             val request = playbackSelection.incrementAndGet()
+            val autoplay = queueAutoplay.issue()
             scope.launch {
                 try {
                     runCatching {
@@ -318,7 +346,7 @@ internal fun buildCoreCommandActions(
                             )
                         }
                         startSelectedQueue(entries, entries.first { it.trackRefId.value == trackRefId },
-                            queueType, sourceContextId, owner, request, startsFromFavorites = sourceOrigin == FAVORITES_PLAYBACK_SOURCE)
+                            queueType, sourceContextId, owner, request, autoplay, startsFromFavorites = sourceOrigin == FAVORITES_PLAYBACK_SOURCE)
                     }.onFailure {
                         if (it is CancellationException) throw it
                         if (playbackSelection.get() == request && binding() == owner) reportError("PLAYBACK_UNAVAILABLE")
@@ -334,6 +362,7 @@ internal fun buildCoreCommandActions(
             if (!actionGate.begin(actionKey)) return@libraryWave
             val owner = binding()
             val stillActive = beginWaveSelection(playbackSelection) { binding() == owner && myWaveAllowed() }
+            val startCommand = queueAutoplay.pendingSelection()
             scope.launch {
                 libraryCollectionWave.starting = true
                 try {
@@ -342,7 +371,7 @@ internal fun buildCoreCommandActions(
                     val snapshot = libraryCollectionWave.queue.start(owner, replacement, myWaveVaultAvailable(), stillActive)
                     if (stillActive()) {
                         if (snapshot == null) reportError("LIBRARY_WAVE_EMPTY")
-                        else playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshot))
+                        else playbackOwner.dispatch(startCommand(snapshot))
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -354,8 +383,10 @@ internal fun buildCoreCommandActions(
                 }
             }
         },
-        startMyWave = myWave@{ mix ->
-            if (!myWaveAllowed()) return@myWave
+        startMyWave = myWave@{ request ->
+            if (!myWaveAllowed() || !myWaveScope.isActive) return@myWave
+            val mix = request.mix
+            val unfamiliar = request == HomeWaveRequest.Unfamiliar
             val actionKey = "play:my-wave"
             if (!actionGate.begin(actionKey)) return@myWave
             val ownerBinding = myWaveCurrentBinding()
@@ -363,21 +394,38 @@ internal fun buildCoreCommandActions(
             val stillActive = beginWaveSelection(playbackSelection) {
                 myWaveCurrentBinding() == ownerBinding && myWaveAllowed()
             }
-            myWaveScope.launch {
+            val startCommand = queueAutoplay.pendingSelection()
+            myWaveScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                setMyWaveStarting(request)
                 try {
                     val replacement = coreProductRepository.ordinaryPlaybackReplacementGuard(profileId) ?: return@launch
+                    if (mix == null && !replacement.matchesWaveSource(displayedQueue)) return@launch
                     val snapshotId = personalWaveQueue.start(
-                        ownerBinding, replacement, myWaveVaultAvailable(), stillActive, mix, fetchWave,
+                        ownerBinding, replacement, myWaveVaultAvailable(), stillActive,
+                        mix = mix, unfamiliarOnly = unfamiliar, fetch = fetchWave,
                     )
                     if (stillActive()) {
-                        if (snapshotId == null) reportError(if (mix == null) "MY_WAVE_EMPTY" else "WHEEL_MIX_EMPTY")
-                        else playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshotId))
+                        if (snapshotId == null) {
+                            reportError(when (request) {
+                                HomeWaveRequest.Unfamiliar -> "UNFAMILIAR_WAVE_EMPTY"
+                                HomeWaveRequest.Personal -> "MY_WAVE_EMPTY"
+                                is HomeWaveRequest.Wheel -> "WHEEL_MIX_EMPTY"
+                            })
+                        } else try {
+                            playbackOwner.dispatch(startCommand(snapshotId))
+                        } catch (failure: Exception) {
+                            if (mix == null && stillActive()) {
+                                playbackRepository.restoreAfterUnsentWave(snapshotId, replacement, stillActive)
+                            }
+                            throw failure
+                        }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    if (stillActive()) reportError("PLAYBACK_UNAVAILABLE")
+                    if (stillActive()) reportError(if (unfamiliar) "UNFAMILIAR_WAVE_UNAVAILABLE" else "PLAYBACK_UNAVAILABLE")
                 } finally {
+                    setMyWaveStarting(null)
                     actionGate.complete(actionKey)
                 }
             }
@@ -390,6 +438,7 @@ internal fun buildCoreCommandActions(
             if (!actionGate.begin(actionKey)) return@searchPlay
             val owner = binding()
             val request = playbackSelection.incrementAndGet()
+            val autoplay = queueAutoplay.issue()
             val entries = orderedResults.map { result ->
                 result.localUserTrackRefId to NewPlaybackQueueEntry(
                     queueEntryId = LocalId.random(),
@@ -402,7 +451,7 @@ internal fun buildCoreCommandActions(
             scope.launch {
                 try {
                     runCatching {
-                        startSelectedQueue(entries.map { it.second }, selected, "SEARCH", sessionId, owner, request)
+                        startSelectedQueue(entries.map { it.second }, selected, "SEARCH", sessionId, owner, request, autoplay)
                     }.onFailure {
                         if (it is CancellationException) throw it
                         if (playbackSelection.get() == request && binding() == owner) reportError("PLAYBACK_UNAVAILABLE")
@@ -414,9 +463,7 @@ internal fun buildCoreCommandActions(
         },
         startVaultSearchTrack = vaultPlay@{ id, offlineIds ->
             val owner = binding() ?: return@vaultPlay
-            val results = vaultSearchResultStore.results
-                .filter { it.playable || it.localUserTrackRefId in offlineIds }
-                .distinctBy { it.remoteUserTrackRefId }
+            val results = vaultSearchResultStore.results.vaultQueue(id, offlineIds)
             val selectedIndex = results.indexOfFirst { it.remoteLibraryEntryId == id }
             if (selectedIndex < 0) return@vaultPlay
             val selected = results[selectedIndex]
@@ -462,6 +509,7 @@ internal fun buildCoreCommandActions(
             if (!myWaveAllowed() || !actionGate.begin("album-wave")) return@startAlbum
             val owner = binding()
             val request = playbackSelection.incrementAndGet()
+            val autoplay = queueAutoplay.issue()
             scope.launch {
                 try {
                     val edition = try { loadEdition() }
@@ -485,7 +533,7 @@ internal fun buildCoreCommandActions(
                         }
                     }
                     if (myWaveAllowed()) {
-                        startSelectedQueue(entries, entries.first(), "USER", wave.queueContext(owner), owner, request, snapshot = wave.id)
+                        startSelectedQueue(entries, entries.first(), "USER", wave.queueContext(owner), owner, request, autoplay, snapshot = wave.id)
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -510,8 +558,14 @@ internal fun buildCoreCommandActions(
                 try {
                     runCatching {
                         val owner = binding()
-                        val entry = coreProductRepository.libraryEntryForTrack(trackRefId, owner?.serverProfileId?.value)
                         val now = System.currentTimeMillis()
+                        if (!fromDetail && !restoreRemoved) {
+                            libraryEntries().firstOrNull { it.localUserTrackRefId == trackRefId && it.sources.isNotEmpty() }?.let {
+                                sliceRepository.removeRecordingSelection(owner, it, likesOnly = false, now = now)
+                                return@runCatching
+                            }
+                        }
+                        val entry = coreProductRepository.libraryEntryForTrack(trackRefId, owner?.serverProfileId?.value)
                         when {
                             restoreRemoved -> if (entry?.removedAtMs != null) sliceRepository.restoreLibrary(
                                 owner, LocalId(entry.localLibraryEntryId), LocalId.random(), now,
@@ -538,12 +592,18 @@ internal fun buildCoreCommandActions(
                 }
             }
         },
-        likeTrack = { trackRefId ->
+        likeTrack = { trackRefId, fromLibrary ->
             val actionKey = "like:$trackRefId"
             if (actionGate.begin(actionKey)) scope.launch {
                 try {
                     val result = runCatching {
                         val activeBinding = binding()
+                        if (fromLibrary) {
+                            libraryEntries().firstOrNull { it.loved && it.sources.isNotEmpty() && it.includes(trackRefId) }?.let {
+                                sliceRepository.removeRecordingSelection(activeBinding, it, likesOnly = true, now = System.currentTimeMillis())
+                                return@runCatching
+                            }
+                        }
                         val detail = checkNotNull(coreProductRepository.trackDetail(trackRefId, activeBinding?.serverProfileId?.value))
                         sliceRepository.setPlaybackPreference(
                             activeBinding,
@@ -719,7 +779,19 @@ internal fun buildSearchCommandActions(
 
     return SearchCommandActions(
         submit = ::submit,
-        changeKind = { kind -> coreState.searchKind = kind; reset() },
+        changeKind = { kind ->
+            // Auto and Tracks share the same Internet request. Keep it composed across
+            // the field change, but invalidate both library stores and their pagination.
+            val owner = binding()
+            val previous = coreState.searchKind
+            val alreadySubmitted = owner != null && previous != kind &&
+                (previous == LibrarySearchKind.All || previous == LibrarySearchKind.Track) &&
+                (kind == LibrarySearchKind.All || kind == LibrarySearchKind.Track) &&
+                resultStore.matchesContext(coreState.query, coreState.scopes, owner.searchOwnerContextKey(), previous)
+            coreState.searchKind = kind
+            reset()
+            if (alreadySubmitted) submit()
+        },
         reset = ::reset,
         changeQuery = { value ->
             coreState.query = value.take(200)
