@@ -7,12 +7,11 @@ import pytest
 from autplay.adapters.postgresql.readiness import EXPECTED_MIGRATION_HEAD, PostgreSQLReadinessProbe
 from autplay.domain.privacy_deletion import DeletionEvidenceError
 from autplay.runtime.settings import WorkerSettings
+from autplay_gpu import entrypoint
+from autplay_gpu.devices import NvidiaSmiInventory
 from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine, text
 from test_devices import _runner
-
-from autplay_gpu import entrypoint
-from autplay_gpu.devices import NvidiaSmiInventory
 
 
 @pytest.mark.parametrize("arguments", [["--once"], ["--serve-sona-shadow"], ["--playlist-themes"]])
