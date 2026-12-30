@@ -46,6 +46,9 @@ executions. It does not open the deletion ledger or exercise OS process isolatio
 Use the internal `/health/ready` probe for the active containment check. If the
 database check fails, the page skips the remaining database views. If the API
 or session database is completely offline, use the private operator channel.
+For host installation, start and restart conditions, operation history and
+the temporary console, see [Service control and emergency recovery](ADMIN_WEB_RECOVERY.md).
+Service control is disabled by default.
 
 The job queue covers the server. Replica and disk counters cover the server's
 Vault, while upload counters describe the signed-in owner's uploads. Worker and

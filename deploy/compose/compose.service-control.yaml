@@ -1,0 +1,25 @@
+# Optional Linux overlay for the split private AdminWeb + mobile-api topology.
+# Apply after compose.admin-local.yaml. Never mount either socket on a public API.
+services:
+  api:
+    environment:
+      AUTPLAY_ADMIN_SERVICE_SOCKET: /run/autplay-control/web/control.sock
+    group_add:
+      - "${AUTPLAY_SERVICE_CONTROL_GID:?dedicated numeric autplay-web-control GID required}"
+    volumes:
+      - type: bind
+        source: /run/autplay-control/web
+        target: /run/autplay-control/web
+        read_only: true
+        bind:
+          create_host_path: false
+  worker-cpu:
+    environment:
+      AUTPLAY_SERVICE_GATE_FILE: /run/autplay-control/worker.lock
+    volumes:
+      - type: bind
+        source: /run/autplay-control/worker.lock
+        target: /run/autplay-control/worker.lock
+        read_only: true
+        bind:
+          create_host_path: false

@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
@@ -23,6 +24,7 @@ from starlette.responses import (
 )
 
 from autplay.adapters.postgresql.readiness import ReadinessResult
+from autplay.adapters.postgresql.service_control import ServiceAuthorizations
 from autplay.application.follow_admin import FollowAdmin
 from autplay.application.follow_policy import FollowPolicy
 from autplay.application.sona_collection import SonaCollectionService
@@ -45,6 +47,7 @@ from autplay.domain.web_admin import (
     WebAdminError,
     WebSessionCredentials,
 )
+from autplay.entrypoints.service_control_http import owner_access, service_router
 from autplay.entrypoints.vault_integrity_http import create_integrity_router
 from autplay.runtime.api_diagnostics import STAGES
 from autplay.runtime.api_metrics_peers import ApiMetricsPeers
@@ -283,6 +286,8 @@ def create_admin_web_router(
     follow_admin: FollowAdmin | None = None,
     name_jobs: VaultNameJobs | None = None,
     integrity_jobs: VaultIntegrityJobs | None = None,
+    service_authorizations: ServiceAuthorizations | None = None,
+    service_socket: Path | None = None,
     device_admission: DeviceAdmissionWebHttp | None = None,
     passkeys_enabled: bool = False,
     users_enabled: bool = False,
@@ -1593,6 +1598,16 @@ def create_admin_web_router(
             return error("trusted_device_unavailable", 403)
         return admission_redirect(request, "/admin/trusted-devices")
 
+    router.include_router(
+        service_router(
+            origin=origin,
+            secret=source_secret,
+            access=owner_access(
+                web, origin, service_authorizations, service_socket, admin_navigation
+            ),
+            render=render,
+        )
+    )
     if integrity_jobs is not None:
         router.include_router(
             create_integrity_router(

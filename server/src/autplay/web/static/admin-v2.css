@@ -513,3 +513,13 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
   .job-kind-line { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
   .job-facts div { flex-wrap: wrap; }
 }
+
+[data-service-preview], [data-service-result], [data-service-error] { overflow-wrap: anywhere; }
+[data-service-result] h2 { margin: 0; }
+[data-service-preview] > p.eyebrow + h2 { margin-top: .5rem; }
+[data-service-preview] form, [data-service-result] .button, [data-service-error] .button { margin-top: 1rem; }
+[data-service-preview] .button { margin-top: .55rem; }
+[data-service] .status-line h3 { overflow-wrap: anywhere; }
+.service-steps { padding-left: 1.4rem; margin-block: 1rem; font-size: .9rem; }
+.service-steps li { padding: .3rem 0 .3rem .35rem; line-height: 1.55; }
+.service-steps li::marker { color: var(--accent); font-weight: 650; }

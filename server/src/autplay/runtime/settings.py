@@ -97,6 +97,7 @@ _API_ENV_FIELDS: Final = {
     "admin_web_source_hmac_secret": "ADMIN_WEB_SOURCE_HMAC_SECRET",
     "admin_web_csrf_hmac_secret": "ADMIN_WEB_CSRF_HMAC_SECRET",
     "admin_backup_targets_json": "ADMIN_BACKUP_TARGETS_JSON",
+    "admin_service_socket": "ADMIN_SERVICE_SOCKET",
     "admin_backup_control_root": "ADMIN_BACKUP_CONTROL_ROOT",
     "admin_acquisition_control_root": "ADMIN_ACQUISITION_CONTROL_ROOT",
     "catalogue_acquisition_control_root": "CATALOGUE_ACQUISITION_CONTROL_ROOT",
@@ -125,6 +126,7 @@ _WORKER_ENV_FIELDS: Final = {
     "metadata_proxy": "METADATA_PROXY",
     "worker_cgroup_root": "WORKER_CGROUP_ROOT",
     "worker_id": "WORKER_ID",
+    "service_gate_file": "SERVICE_GATE_FILE",
     "poll_interval_seconds": "WORKER_POLL_INTERVAL_SECONDS",
     "lease_seconds": "WORKER_LEASE_SECONDS",
     "heartbeat_seconds": "WORKER_HEARTBEAT_SECONDS",
@@ -404,6 +406,15 @@ class ApiSettings(_ExplicitSettings):
         default=None, repr=False, min_length=32, max_length=4_096
     )
     admin_backup_targets_json: str | None = Field(default=None, min_length=2, max_length=32_768)
+    admin_service_socket: Path | None = Field(default=None, repr=False)
+
+    @field_validator("admin_service_socket")
+    @classmethod
+    def _service_socket(cls, value: Path | None) -> Path | None:
+        if value is not None and (not value.is_absolute() or ".." in value.parts):
+            raise ValueError("invalid service socket")
+        return value
+
     admin_backup_control_root: Path | None = None
     admin_acquisition_control_root: Path | None = None
     catalogue_acquisition_control_root: Path | None = None
@@ -527,6 +538,8 @@ class ApiSettings(_ExplicitSettings):
             ):
                 raise ValueError("admin Web source and CSRF HMAC secrets must differ")
             _validate_admin_web_origin(self.admin_web_origin, profile=self.profile)
+        if self.admin_service_socket is not None and not self.admin_web_enabled:
+            raise ValueError("Admin service control requires enabled Admin Web")
         backup_values = (
             self.admin_backup_targets_json is not None,
             self.admin_backup_control_root is not None,
@@ -592,6 +605,15 @@ class WorkerSettings(_ExplicitSettings):
     acoustid_client_key: SecretStr = Field(default=SecretStr(""), repr=False)
     metadata_proxy: SecretStr | None = Field(default=None, repr=False)
     acoustid_user_key: SecretStr = Field(default=SecretStr(""), repr=False)
+    service_gate_file: Path | None = Field(default=None, repr=False)
+
+    @field_validator("service_gate_file")
+    @classmethod
+    def _gate_path(cls, value: Path | None) -> Path | None:
+        if value is not None and (not value.is_absolute() or ".." in value.parts):
+            raise ValueError("invalid service gate")
+        return value
+
     worker_id: str | None = Field(default=None, min_length=1, max_length=300)
     worker_cgroup_root: Path | None = None
     vault_tool_timeout_seconds: float = Field(default=60.0, ge=1.0, le=300.0)

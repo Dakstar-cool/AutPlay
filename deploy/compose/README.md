@@ -180,6 +180,12 @@ AUTPLAY_MOBILE_STREAM_PORT=18788
 docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml -f deploy/compose/compose.admin-local.yaml --profile runtime up --build --wait api stream mobile-api admin-init
 ```
 
+For a Linux pilot with the optional service agent, follow
+[Service control and emergency recovery](../../docs/operations/ADMIN_WEB_RECOVERY.md).
+Add `compose.service-control.yaml` after the private admin overlay only on a
+prepared host. Check the web group, read-only directory and worker lock
+before applying any changes. The service overlay publishes no ports.
+
 The overlay's one-shot `admin-init` process waits for the mobile API and initializes or verifies the
 server-instance identity through the signed pairing-discovery boundary. Reuse the same private-key
 file for the lifetime of the PostgreSQL data. Replacing it while retaining the database fails

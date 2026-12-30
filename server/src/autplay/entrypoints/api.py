@@ -32,6 +32,7 @@ from autplay.adapters.postgresql.readiness import (
 )
 from autplay.adapters.postgresql.resource_policy import SqlAlchemyResourcePolicyUnitOfWorkFactory
 from autplay.adapters.postgresql.runtime_database import create_runtime_engine
+from autplay.adapters.postgresql.service_control import ServiceAuthorizations
 from autplay.adapters.postgresql.sync_binding_v2 import BindingDatabaseRuntime
 from autplay.adapters.postgresql.wave_answers import WaveAnswers
 from autplay.adapters.public_music_search import MusicBrainzDiscoveryProvider
@@ -975,6 +976,8 @@ def create_app(
                 else None,
                 sona_collection=SonaCollectionService(sessionmaker(engine, expire_on_commit=False)),
                 name_jobs=VaultNameJobs(sessionmaker(engine, expire_on_commit=False)),
+                service_authorizations=ServiceAuthorizations(admin_sessions),
+                service_socket=resolved_settings.admin_service_socket,
                 integrity_jobs=VaultIntegrityJobs(
                     admin_sessions,
                     VaultIntegrityService(

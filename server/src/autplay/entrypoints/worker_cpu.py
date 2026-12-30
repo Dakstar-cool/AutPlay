@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from pathlib import Path
 from time import monotonic
 from uuid import UUID
 
@@ -92,6 +93,7 @@ from autplay.ports.ids import IdGenerator
 from autplay.ports.transactions import JobUnitOfWorkFactory
 from autplay.runtime.discovery_io import DiscoveryIoExecutor
 from autplay.runtime.logging import configure_json_logging
+from autplay.runtime.service_gate import GateError, worker_gate
 from autplay.runtime.settings import SettingsLoadError, load_worker_settings
 from autplay.runtime.worker_health import CgroupWorkerSampler, WorkerHealthReporter
 from autplay.runtime.worker_recovery import capture_backend_pid, database_fields, retry_poll
@@ -202,6 +204,7 @@ def run_cpu_worker(
     cleanup_interval: timedelta = timedelta(minutes=5),
     discovery_dispatch_interval: timedelta = timedelta(minutes=5),
     poll_progress: WorkerProgress | None = None,
+    service_gate_file: Path | None = None,
 ) -> None:
     """Run until SIGINT/SIGTERM or a supplied cooperative stop event."""
 
@@ -224,60 +227,67 @@ def run_cpu_worker(
     next_discovery_dispatch_at = 0.0
     try:
         while not process_stop.is_set():
-            if poll_progress is not None:
-                poll_progress.stage = WorkerStage.MAINTENANCE
-            current = monotonic()
-            if current >= next_cleanup_at:
-                if account_purge is not None:
-                    try:
-                        account_purge()
-                    except DeletionEvidenceError, SQLAlchemyError:
-                        _LOGGER.error("account_purge_unavailable")
-                if profile_receipt_cleanup is not None:
-                    try:
-                        profile_receipt_cleanup()
-                    except SQLAlchemyError:
-                        _LOGGER.exception("profile_receipt_cleanup_failed")
-                if web_admin_cleanup is not None:
-                    try:
-                        web_admin_cleanup()
-                    except SQLAlchemyError:
-                        _LOGGER.exception("web_admin_cleanup_failed")
-                if sync_bootstrap_cleanup is not None:
-                    try:
-                        sync_bootstrap_cleanup()
-                    except SQLAlchemyError:
-                        _LOGGER.exception("sync_bootstrap_cleanup_failed")
-                if discovery_cleanup is not None:
-                    try:
-                        discovery_cleanup()
-                    except SQLAlchemyError:
-                        _LOGGER.exception("discovery_cleanup_failed")
-                if native_capture_cleanup is not None:
-                    try:
-                        native_capture_cleanup()
-                    except SQLAlchemyError:
-                        _LOGGER.exception("native_capture_cleanup_failed")
-                next_cleanup_at = current + cleanup_interval.total_seconds()
-            if current >= next_discovery_dispatch_at:
-                if discovery_dispatch is not None:
-                    try:
-                        discovery_dispatch()
-                    except SQLAlchemyError:
-                        _LOGGER.exception("discovery_dispatch_failed")
-                next_discovery_dispatch_at = current + discovery_dispatch_interval.total_seconds()
-            if poll_progress is not None:
-                if ingest_cleanup is not None:
-                    retry_poll(ingest_cleanup, poll_progress, process_stop)
-                tick = retry_poll(
-                    partial(worker.run_once, progress=poll_progress), poll_progress, process_stop
-                )
-                if tick is None:
+            with worker_gate(service_gate_file, process_stop) as acquired:
+                if not acquired:
                     break
-            else:
-                if ingest_cleanup is not None:
-                    ingest_cleanup()
-                tick = worker.run_once()
+                if poll_progress is not None:
+                    poll_progress.stage = WorkerStage.MAINTENANCE
+                current = monotonic()
+                if current >= next_cleanup_at:
+                    if account_purge is not None:
+                        try:
+                            account_purge()
+                        except DeletionEvidenceError, SQLAlchemyError:
+                            _LOGGER.error("account_purge_unavailable")
+                    if profile_receipt_cleanup is not None:
+                        try:
+                            profile_receipt_cleanup()
+                        except SQLAlchemyError:
+                            _LOGGER.exception("profile_receipt_cleanup_failed")
+                    if web_admin_cleanup is not None:
+                        try:
+                            web_admin_cleanup()
+                        except SQLAlchemyError:
+                            _LOGGER.exception("web_admin_cleanup_failed")
+                    if sync_bootstrap_cleanup is not None:
+                        try:
+                            sync_bootstrap_cleanup()
+                        except SQLAlchemyError:
+                            _LOGGER.exception("sync_bootstrap_cleanup_failed")
+                    if discovery_cleanup is not None:
+                        try:
+                            discovery_cleanup()
+                        except SQLAlchemyError:
+                            _LOGGER.exception("discovery_cleanup_failed")
+                    if native_capture_cleanup is not None:
+                        try:
+                            native_capture_cleanup()
+                        except SQLAlchemyError:
+                            _LOGGER.exception("native_capture_cleanup_failed")
+                    next_cleanup_at = current + cleanup_interval.total_seconds()
+                if current >= next_discovery_dispatch_at:
+                    if discovery_dispatch is not None:
+                        try:
+                            discovery_dispatch()
+                        except SQLAlchemyError:
+                            _LOGGER.exception("discovery_dispatch_failed")
+                    next_discovery_dispatch_at = (
+                        current + discovery_dispatch_interval.total_seconds()
+                    )
+                if poll_progress is not None:
+                    if ingest_cleanup is not None:
+                        retry_poll(ingest_cleanup, poll_progress, process_stop)
+                    tick = retry_poll(
+                        partial(worker.run_once, progress=poll_progress),
+                        poll_progress,
+                        process_stop,
+                    )
+                    if tick is None:
+                        break
+                else:
+                    if ingest_cleanup is not None:
+                        ingest_cleanup()
+                    tick = worker.run_once()
             if tick.outcome.value == "IDLE":
                 process_stop.wait(worker.idle_poll_interval.total_seconds())
     finally:
@@ -577,31 +587,34 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     join_timeout=lambda: max(0, deadline - monotonic()),
                 )
             )
-            if namespace.once and not process_stop.is_set():
-                cleanup()
-                web_cleanup()
-                cleanup_expired_bootstrap_snapshots(sessions)
-                capture_cleanup()
-                discovery_cleanup()
-                discovery_dispatch()
-                if ingest_runtime is not None:
-                    ingest_runtime.drain_cleanup(progress=progress)
-                if not process_stop.is_set():
-                    progress.stage = WorkerStage.ONCE
-                    worker.run_once()
-                if not process_stop.is_set() and ingest_runtime is not None:
-                    ingest_runtime.drain_cleanup(progress=progress)
-                progress.stage = WorkerStage.MAINTENANCE
-                if (
-                    not process_stop.is_set()
-                    and privacy_deletion is not None
-                    and runtime_settings.account_purge_enabled
-                ):
-                    privacy_deletion.run_due()
+            if namespace.once:
+                with worker_gate(runtime_settings.service_gate_file, process_stop) as acquired:
+                    if acquired:
+                        cleanup()
+                        web_cleanup()
+                        cleanup_expired_bootstrap_snapshots(sessions)
+                        capture_cleanup()
+                        discovery_cleanup()
+                        discovery_dispatch()
+                        if ingest_runtime is not None:
+                            ingest_runtime.drain_cleanup(progress=progress)
+                        if not process_stop.is_set():
+                            progress.stage = WorkerStage.ONCE
+                            worker.run_once()
+                        if not process_stop.is_set() and ingest_runtime is not None:
+                            ingest_runtime.drain_cleanup(progress=progress)
+                        progress.stage = WorkerStage.MAINTENANCE
+                        if (
+                            not process_stop.is_set()
+                            and privacy_deletion is not None
+                            and runtime_settings.account_purge_enabled
+                        ):
+                            privacy_deletion.run_due()
             else:
                 run_cpu_worker(
                     worker,
                     process_stop,
+                    service_gate_file=runtime_settings.service_gate_file,
                     poll_progress=progress,
                     profile_receipt_cleanup=cleanup,
                     web_admin_cleanup=web_cleanup,
@@ -621,6 +634,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
                         seconds=runtime_settings.profile_receipt_cleanup_interval_seconds
                     ),
                 )
+        except GateError as error:
+            _LOGGER.error("worker_service_gate_unavailable", extra={"error_code": error.code})
+            result = 3
         except SQLAlchemyError as error:
             _LOGGER.error(
                 "worker_database_failure",

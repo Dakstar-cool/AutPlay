@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="auth-card">
+  <p class="eyebrow">{{ t('svc_emergency') }}</p>
+  <h1>{{ t('svc_rescue') }}</h1>
+  {% if closed %}<p role="alert">{{ t("svc_closed") }}</p>
+  {% else %}
+  <p>{{ t("svc_enter") }}</p>
+  {% if invalid %}<p class="notice" role="alert">{{ t("svc_invalid") }}</p>{% endif %}
+  <form method="post" action="/admin/rescue/login?lang={{ locale }}">
+    <label for="session-code">{{ t("svc_code") }}</label>
+    <input id="session-code" type="password" name="code" maxlength="64" required autocomplete="off" spellcheck="false">
+    <button type="submit">{{ t("svc_open") }}</button>
+  </form>
+  {% endif %}
+</section>
+{% endblock %}

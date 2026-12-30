@@ -170,3 +170,30 @@ async function refreshVault() {
   setTimeout(refreshVault, 5000);
 }
 if (vaultPanel) setTimeout(refreshVault, 5000);
+
+// A lost response only enables lookup of the original operation.
+const servicePanel = document.querySelector("[data-service-live]");
+async function refreshService() {
+  if (!servicePanel?.isConnected) return;
+  if (!document.hidden) {
+    try {
+      const url = new URL(servicePanel.dataset.serviceLive, location.href);
+      if (url.origin !== location.origin || url.pathname !== location.pathname) throw new Error();
+      const response = await fetch(url, {
+        credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(12000),
+      });
+      if (!response.ok || !response.headers.get("content-type")?.startsWith("text/html")) throw new Error();
+      const result = new DOMParser().parseFromString(await response.text(), "text/html").querySelector("[data-service-result]");
+      if (!result) throw new Error();
+      if (result.dataset.state !== "running") {
+        location.replace(url.href);
+        return;
+      }
+    } catch {
+      servicePanel.querySelector("[data-service-announcement]").textContent = servicePanel.dataset.lost;
+      return;
+    }
+  }
+  setTimeout(refreshService, 5000);
+}
+if (servicePanel) setTimeout(refreshService, 5000);

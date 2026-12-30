@@ -8,13 +8,14 @@
   </div>
   <a class="button" href="/admin/maintenance?lang={{ locale }}{% if days|default(7) == 30 %}&amp;days=30{% endif %}" data-maintenance-refresh>{{ t('maintenance_refresh') }}</a>
 </header>
-{% if integrity_enabled|default(false) %}
 <nav class="dashboard-tools" aria-label="{{ t('vault_fix_tools') }}">
+  <a data-services-link href="/admin/maintenance/services?lang={{ locale }}">{{ icon('nav_maintenance') }}{{ t('svc_title') }}</a>
+  {% if integrity_enabled|default(false) %}
   <a href="/admin/vault/integrity?lang={{ locale }}">{{ icon('nav_maintenance') }}{{ t('vault_fix_title') }}</a>
   <a href="/admin/jobs?lang={{ locale }}&amp;hide=1">{{ icon('nav_jobs') }}{{ t('vault_fix_tasks') }}</a>
   <a href="/admin/job-queue?lang={{ locale }}">{{ t('component_job_queue') }}</a>
+  {% endif %}
 </nav>
-{% endif %}
 <section aria-labelledby="check-summary">
   <h2 id="check-summary">{{ t('maintenance_summary_' ~ summary) }}</h2>
   <div class="section-grid maintenance-checks">
