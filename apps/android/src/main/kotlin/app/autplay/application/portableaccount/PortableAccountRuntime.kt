@@ -5,6 +5,7 @@ import app.autplay.application.accountrecovery.hasAccountRecoveryPendingRecipien
 import app.autplay.application.selfpairing.hasSelfDevicePairingPendingRecipient
 import app.autplay.application.social.normalizeSocialPublicId
 import app.autplay.data.security.*
+import app.autplay.data.settings.CURRENT_ONBOARDING_REVISION
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.NonSecretSettingsStore
 import app.autplay.data.settings.signedInDeviceKeyScope
@@ -14,6 +15,7 @@ import app.autplay.domain.UserId
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -26,9 +28,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 
+/** Only the destination and operation identity may leave the encrypted enrollment journal. */
+data class PendingAccountConnection(val apiOrigin: String, val publicId: String, val bindingCommitId: String?)
+
 data class PortableAccountStatus(val publicId: String? = null, val recoveryUnsaved: Boolean = false, val serverPublicId: String? = null,
     val serverCopyReady: Boolean = false, val pendingEnrollment: Boolean = false, val busy: Boolean = false, val error: String? = null,
-    val offlineRecoveryAllowed: Boolean = false, val refreshing: Boolean = false)
+    val offlineRecoveryAllowed: Boolean = false, val refreshing: Boolean = false, val pendingConnection: PendingAccountConnection? = null)
 
 /** Passwords exist only for the duration of a command. Exact network replay is Keystore-encrypted. */
 class PortableAccountRuntime(
@@ -51,7 +56,10 @@ class PortableAccountRuntime(
 
     suspend fun refresh() = commands.withLock {
         mutableState.value = mutableState.value.copy(refreshing = true)
-        try { refreshState() }
+        try {
+            refreshState()
+            publishEnrollmentState()
+        }
         finally { mutableState.value = mutableState.value.copy(refreshing = false) }
     }
 
@@ -75,7 +83,7 @@ class PortableAccountRuntime(
         } else mutableState.value = mutableState.value.copy(serverCopyReady = false, serverPublicId = null)
         mutableState.value = mutableState.value.copy(publicId = document?.publicId,
             recoveryUnsaved = store.recoveryExport()?.let { it.fill(0); true } ?: false,
-            pendingEnrollment = credentials.hasPortableAccountPendingEnrollment(), offlineRecoveryAllowed = store.canRotateOffline())
+            offlineRecoveryAllowed = store.canRotateOffline())
     }
 
     suspend fun create(login: String, password: CharArray): Boolean = command {
@@ -110,9 +118,42 @@ class PortableAccountRuntime(
         } finally { gate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT) }
     }
 
-    suspend fun connect(login: String, password: CharArray, register: Boolean): Boolean = command {
+    internal enum class Enrollment { SIGN_IN, CONNECT_LOCAL, REGISTER_NEW }
+
+    /** A form submission never authorizes replay of a previous signed request. */
+    internal suspend fun connectOnboarding(
+        origin: String, login: String, password: CharArray, mode: Enrollment,
+        confirmAlternate: suspend (PairingFlowSnapshot) -> Boolean,
+    ): Boolean {
+        val ready = command {
+            credentials.requireNoPortableEnrollment()
+            if (mode == Enrollment.CONNECT_LOCAL) {
+                val current = settings.settings.first()
+                require(!current.accountSignedOut && current.m5Binding == null && current.onboardingRegistrationOrigin != null) {
+                    "ACCOUNT_CONTEXT_CHANGED"
+                }
+                require(store.verify(login, password)) { "ACCOUNT_SAVED_PASSWORD_INVALID" }
+            }
+        }
+        if (!ready || !pairing.connectToServer(origin, confirmAlternate)) return false
+        return enroll(login, password, mode)
+    }
+
+    suspend fun connect(login: String, password: CharArray, register: Boolean): Boolean =
+        enroll(login, password, if (register) Enrollment.CONNECT_LOCAL else Enrollment.SIGN_IN)
+
+    suspend fun registerNew(login: String, password: CharArray): Boolean =
+        enroll(login, password, Enrollment.REGISTER_NEW)
+
+    private suspend fun enroll(login: String, password: CharArray, mode: Enrollment): Boolean = command {
         require(!credentials.hasPortableAccountPendingEnrollment()) { "ACCOUNT_CONNECTION_OUTCOME_PENDING" }
         val current = settings.settings.first()
+        val publicId = requireNotNull(normalizeSocialPublicId(login)) { "PUBLIC_ID_INVALID" }
+        val creating = mode == Enrollment.REGISTER_NEW
+        if (creating) {
+            require(PortableAccountCrypto.validPassword(password)) { "ACCOUNT_PASSWORD_INVALID" }
+            requireFreshInstallation(current)
+        }
         require(current.activeServerProfileId == null && current.m5Binding == null)
         require(current.m5PendingExchangeCheckpoint == null && current.m5AdmissionCheckpoint == null &&
             !credentials.hasPublicAccessPendingRegistration() && !credentials.hasSelfDevicePairingPendingRecipient() &&
@@ -125,14 +166,25 @@ class PortableAccountRuntime(
         val snapshot = awaiting.snapshot
         val transport = port(snapshot.apiOrigin)
         var purpose = "LOGIN"
+        var newRecovery: String? = null
         var response = try {
-            transport.request("/portable-accounts/login-challenge", buildJsonObject { put("public_id", requireNotNull(normalizeSocialPublicId(login))) })
+            val existing = transport.request("/portable-accounts/login-challenge", buildJsonObject { put("public_id", publicId) })
+            require(!creating) { "PUBLIC_ID_UNAVAILABLE" }
+            existing
         } catch (failure: PortableAccountServerException) {
-            if (!register || failure.code != "account_authentication_failed") throw failure
-            val local = requireNotNull(store.read()) { "ACCOUNT_SETUP_REQUIRED" }
-            require(local.publicId == normalizeSocialPublicId(login)) { "ACCOUNT_AUTHENTICATION_FAILED" }
+            if (mode == Enrollment.SIGN_IN || failure.code != "account_authentication_failed") throw failure
             purpose = "REGISTER"
-            transport.request("/portable-accounts/register-challenge", accountOnly(local))
+            if (creating) PortableAccountCrypto.create(publicId, password).use { created ->
+                val challenge = transport.request("/portable-accounts/register-challenge", accountOnly(created.document))
+                require(challenge["account"] == created.document.fields) { "ACCOUNT_IDENTITY_CONFLICT" }
+                val recovery = PortableRecoveryFile.encode(created.document, created.recoveryCode)
+                try { newRecovery = recovery.toString(Charsets.UTF_8) } finally { recovery.fill(0) }
+                challenge
+            } else {
+                val local = requireNotNull(store.read()) { "ACCOUNT_SETUP_REQUIRED" }
+                require(local.publicId == publicId) { "ACCOUNT_AUTHENTICATION_FAILED" }
+                transport.request("/portable-accounts/register-challenge", accountOnly(local))
+            }
         }
         val remote = PortableAccountDocument.parse(canonicalAccountRequest(response["account"]!!.jsonObject))
         val local = store.read()
@@ -155,11 +207,11 @@ class PortableAccountRuntime(
             response = transport.request("/portable-accounts/login-challenge", buildJsonObject { put("public_id", local.publicId) })
         }
         val document = PortableAccountDocument.parse(canonicalAccountRequest(response["account"]!!.jsonObject))
-        require(document.publicId == normalizeSocialPublicId(login)) { "ACCOUNT_AUTHENTICATION_FAILED" }
+        require(document.publicId == publicId) { "ACCOUNT_AUTHENTICATION_FAILED" }
         verifyChallenge(response, document, snapshot.expectedServerInstanceId, snapshot.expectedIdentityEpoch,
             snapshot.expectedIdentityThumbprintSha256, snapshot.apiOrigin, snapshot.streamOrigin, purpose)
         PortableAccountCrypto.unlock(document, password).use { unlocked ->
-            store.adopt(document, password)
+            if (!creating) store.adopt(document, password)
             val scope = signedInDeviceKeyScope(
                 snapshot.expectedServerInstanceId, snapshot.expectedIdentityThumbprintSha256, UserId(document.accountId),
             )
@@ -184,12 +236,17 @@ class PortableAccountRuntime(
                     put("refresh", refresh.toString(Charsets.US_ASCII)); put("alias", alias)
                     put("profile_id", snapshot.serverProfileId.value); put("generation_id", snapshot.generationId)
                     put("identity_spki", Base64.getEncoder().encodeToString(spki))
+                    // This field lives only in the encrypted journal, outside the signed wire request.
+                    if (creating) put("registration_recovery", requireNotNull(newRecovery))
                 }
-                store.markServerEnrollmentAttempted(document)
+                if (!creating) store.markServerEnrollmentAttempted(document)
                 BindingAuthorityWriteGate.serialized {
-                    require(settings.settings.first().activeServerProfileId == null)
+                    val latest = settings.settings.first()
+                    require(latest.activeServerProfileId == null)
                     require(!credentials.hasPortableAccountPendingEnrollment())
+                    if (creating) requireFreshInstallation(latest)
                     savePending(envelope)
+                    if (creating) store.stageRegistrationLocked(document, envelope.string("registration_recovery"))
                     require(pairing.preparePortableEnrollment(bound, spki, recovering = false))
                 }
                 finish(envelope)
@@ -204,10 +261,20 @@ class PortableAccountRuntime(
         }
     }
 
-    suspend fun resume(): Boolean = command(waitForLock = true) {
-        val pending = readPending() ?: return@command
-        mutableState.value = mutableState.value.copy(pendingEnrollment = true)
-        store.recoverIdentity()
+    private suspend fun requireFreshInstallation(current: NonSecretSettings) {
+        require(!current.accountSignedOut && current.activeUserId == null && current.deviceId == null &&
+            current.m5Binding == null && current.portableAccountId == null && current.pendingPublicId == null &&
+            store.read() == null) { "ACCOUNT_ALREADY_EXISTS" }
+    }
+
+    suspend fun resume(expected: PendingAccountConnection? = null): Boolean = command(waitForLock = true) {
+        val pending = readPending()
+        val target = pending?.connection()
+        if (expected != null) require(target == expected) { "ACCOUNT_CONTEXT_CHANGED" }
+        if (pending == null) return@command
+        mutableState.value = mutableState.value.copy(pendingEnrollment = true, pendingConnection = target)
+        val creating = "registration_recovery" in pending
+        if (!creating) store.recoverIdentity()
         if ((pending["kind"] as? JsonPrimitive)?.content == "rotation") {
             finishRotation(pending)
             refreshState()
@@ -246,7 +313,8 @@ class PortableAccountRuntime(
             refreshState()
             return@command
         }
-        require(current.activeServerProfileId == null && current.portableAccountId == document.accountId) { "ACCOUNT_CONTEXT_CHANGED" }
+        require(current.activeServerProfileId == null && (current.portableAccountId == document.accountId ||
+            creating && current.portableAccountId == null)) { "ACCOUNT_CONTEXT_CHANGED" }
         val discovery = when (val result = pairingPort.discovery(challenge.string("api_origin"))) {
             is PairingNetworkResult.Success -> result.value
             is PairingNetworkResult.Failure -> error("ACCOUNT_SERVER_UNAVAILABLE")
@@ -255,6 +323,10 @@ class PortableAccountRuntime(
         require(MessageDigest.isEqual(spki, discovery.identityPublicKeySpki) && discovery.apiOrigin == challenge.string("api_origin") &&
             discovery.streamOrigin == challenge.string("stream_origin") && discovery.identity.serverInstanceId == challenge.string("server_instance_id") &&
             discovery.identity.identityEpoch == challenge.number("identity_epoch")) { "ACCOUNT_SERVER_IDENTITY_CHANGED" }
+        if (creating) BindingAuthorityWriteGate.serialized {
+            require(readPending() == pending) { "ACCOUNT_CONTEXT_CHANGED" }
+            store.stageRegistrationLocked(document, pending.string("registration_recovery"))
+        }
         require(pairing.preparePortableEnrollment(snapshot(pending, request, document), spki, recovering = true))
         finish(pending)
         refreshState()
@@ -410,6 +482,7 @@ class PortableAccountRuntime(
     }
 
     suspend fun signInLocal(login: String, password: CharArray): Boolean = command {
+        credentials.requireNoPortableEnrollment()
         require(store.verify(login, password)) { "ACCOUNT_AUTHENTICATION_FAILED" }
         settings.mutate { it.copy(accountSignedOut = false) }
         refreshState()
@@ -578,23 +651,52 @@ class PortableAccountRuntime(
         val request = authorization["request"]!!.jsonObject
         val document = PortableAccountDocument.parse(canonicalAccountRequest(request["account"]!!.jsonObject))
         val snapshot = snapshot(pending, request, document)
+        val creating = "registration_recovery" in pending
         val result = try { port(snapshot.apiOrigin).request("/portable-accounts/complete", authorization) }
         catch (failure: PortableAccountServerException) {
-            if (failure.code in setOf("account_challenge_expired", "account_receipt_expired")) {
-                credentials.clear(CredentialJournalSlots.portableEnrollment)
+            val rejected = failure.code in setOf("public_id_unavailable", "account_limit_reached")
+            val terminal = rejected || failure.code in setOf("account_device_limit_reached", "registration_closed",
+                "account_challenge_expired", "account_receipt_expired")
+            if (terminal && failure.status in 400..499 && !failure.status.isUnavailableStatus()) {
+                // Only a definitively rejected fresh registration owns a disposable root.
+                // Expiry can follow a lost success. A later attempt always uses the retained root.
+                val discardFresh = creating && rejected
+                BindingAuthorityWriteGate.serialized {
+                    require(readPending() == pending) { "ACCOUNT_CONTEXT_CHANGED" }
+                    if (discardFresh) {
+                        store.discardRejectedRegistrationLocked(document)
+                    } else if (request.getValue("challenge").jsonObject.string("purpose") == "REGISTER") {
+                        // An existing root can also have started an explicit first-run registration.
+                        val current = settings.settings.first()
+                        if (creating || (!current.accountSignedOut && current.onboardingRevision < CURRENT_ONBOARDING_REVISION &&
+                                current.onboardingRegistrationOrigin == null)) {
+                            store.retainRegistrationLocked(document, snapshot.apiOrigin)
+                        }
+                    }
+                    credentials.clear(CredentialJournalSlots.portableEnrollment)
+                }
                 require(pairing.releaseExpiredPortableEnrollment(snapshot)) { "ACCOUNT_CONTEXT_CHANGED" }
-                mutableState.value = mutableState.value.copy(pendingEnrollment = false)
+                if (discardFresh && pending.string("alias") == "autplay-portable-device-${document.accountId}") {
+                    runCatching { keys.delete(pending.string("alias")) }
+                }
+                refreshState()
             }
             throw failure
         }
         require(result.string("account_id") == document.accountId && result.string("binding_commit_id") == snapshot.bindingCommitId &&
             result.string("session_id") == result.string("session_family_id") && result.number("generation") == 0L)
         val device = DeviceId(result.string("device_id"))
+        if (creating) {
+            require(readPending() == pending) { "ACCOUNT_CONTEXT_CHANGED" }
+            require(store.recoverIdentity()?.fields == document.fields) { "ACCOUNT_CONTEXT_CHANGED" }
+        }
         val spki = Base64.getDecoder().decode(pending.string("identity_spki"))
         val session = EnrollmentSession(device, result.string("session_id"), result.string("session_family_id"), 0,
             result.string("access_token").toByteArray(Charsets.UTF_8), pending.string("refresh").toByteArray(Charsets.US_ASCII))
         require(pairing.completePortableEnrollment(
-            snapshot.copy(expectedDeviceId = device), pending.string("alias"), session, spki, ::finishEnrollmentLocked,
+            snapshot.copy(expectedDeviceId = device), pending.string("alias"), session, spki,
+            verifyEnrollmentLocked = { require(readPending() == pending) { "ACCOUNT_CONTEXT_CHANGED" } },
+            finishEnrollmentLocked = ::finishEnrollmentLocked,
         )) { "ACCOUNT_BINDING_SAVE_FAILED" }
         mutableState.value = mutableState.value.copy(serverCopyReady = true)
     }
@@ -629,13 +731,30 @@ class PortableAccountRuntime(
             mutableState.value = mutableState.value.copy(error = code.takeIf { Regex("[A-Z][A-Z0-9_]{1,80}").matches(it) } ?: "ACCOUNT_OPERATION_FAILED")
             false
         } finally {
-            mutableState.value = mutableState.value.copy(busy = false)
             try {
-                withContext(NonCancellable) {
-                    mutableState.value = mutableState.value.copy(pendingEnrollment = credentials.hasPortableAccountPendingEnrollment())
-                }
-            } finally { commands.unlock() }
+                withContext(NonCancellable) { publishEnrollmentState() }
+            } finally {
+                mutableState.value = mutableState.value.copy(busy = false)
+                commands.unlock()
+            }
         }
+    }
+
+    private fun JsonObject.connection(): PendingAccountConnection {
+        val request = getValue("request").jsonObject.getValue("request").jsonObject
+        val document = PortableAccountDocument.parse(canonicalAccountRequest(request.getValue("account").jsonObject))
+        return PendingAccountConnection(request.getValue("challenge").jsonObject.string("api_origin"),
+            document.publicId, (request["binding_commit_id"] as? JsonPrimitive)?.content)
+    }
+
+    private suspend fun publishEnrollmentState() {
+        // A malformed journal still blocks every new enrollment.
+        val bytes = credentials.read(CredentialJournalSlots.portableEnrollment)
+        val target = bytes?.let {
+            try { decodePending(it).connection() } catch (_: Exception) { null }
+            finally { it.fill(0) }
+        }
+        mutableState.value = mutableState.value.copy(pendingEnrollment = bytes != null, pendingConnection = target)
     }
 
     private suspend fun savePending(pending: JsonObject) {
@@ -645,9 +764,11 @@ class PortableAccountRuntime(
     }
     private suspend fun readPending(): JsonObject? {
         val bytes = credentials.read(CredentialJournalSlots.portableEnrollment) ?: return null
-        return try { Json.parseToJsonElement(requireNotNull(SessionCredentialEnvelopeCodec.decode(bytes).portableAccountPendingCommand)).jsonObject }
+        return try { decodePending(bytes) }
         finally { bytes.fill(0) }
     }
+    private fun decodePending(bytes: ByteArray): JsonObject =
+        Json.parseToJsonElement(requireNotNull(SessionCredentialEnvelopeCodec.decode(bytes).portableAccountPendingCommand)).jsonObject
 }
 
 suspend fun CredentialStore.hasPortableAccountPendingEnrollment(): Boolean {
@@ -674,6 +795,8 @@ internal fun verifyChallenge(response: JsonObject, document: PortableAccountDocu
         challenge.string("server_instance_id") == serverId && challenge.number("identity_epoch") == epoch &&
         challenge.string("identity_thumbprint_sha256") == thumbprint && challenge.string("api_origin") == apiOrigin &&
         challenge.string("stream_origin") == streamOrigin && challenge.string("document_sha256") == hash(document.encode())) { "ACCOUNT_SERVER_IDENTITY_CHANGED" }
-    require(Instant.parse(challenge.string("expires_at")).isAfter(Instant.now()) &&
-        Instant.parse(challenge.string("expires_at")).isBefore(Instant.now().plusSeconds(180))) { "ACCOUNT_CHALLENGE_EXPIRED" }
+    // Sona v1 can return a numeric UTC offset, which Instant.parse rejects on older Android versions.
+    val expiry = OffsetDateTime.parse(challenge.string("expires_at")).toInstant()
+    val now = Instant.now()
+    require(expiry.isAfter(now) && expiry.isBefore(now.plusSeconds(180))) { "ACCOUNT_CHALLENGE_EXPIRED" }
 }

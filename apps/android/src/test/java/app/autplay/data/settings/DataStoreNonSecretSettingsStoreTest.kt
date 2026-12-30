@@ -205,6 +205,35 @@ class DataStoreNonSecretSettingsStoreTest {
         ))
 
     @Test
+    fun registrationOriginSurvivesReopeningUntilSetupCompletesWithoutBindingTheServer() = runBlocking {
+        val file = temporaryFolder.root.resolve("registration-origin.preferences_pb")
+        val origin = "https://original.example.test"
+        val first = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = hostPreferenceStore(first, file)
+            store.update(NonSecretSettings(
+                portableAccountId = "22222222-2222-4222-8222-222222222222",
+                portableAccountKeyThumbprint = "a".repeat(64),
+                pendingPublicId = "local_listener",
+                onboardingRegistrationOrigin = origin,
+            ))
+            store.mutate { it.copy(accentPalette = "BLUE") }
+        } finally { first.coroutineContext[Job]?.cancelAndJoin() }
+        val reopened = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = hostPreferenceStore(reopened, file)
+            val saved = store.settings.first()
+            assertEquals(origin, saved.onboardingRegistrationOrigin)
+            assertNull(saved.serverBaseUrl)
+            assertNull(saved.m5Binding)
+            assertFalse(SettingsTransferCodec.encode(saved).decodeToString().contains(origin))
+            assertTrue(app.autplay.completeOnboarding(store, "local_listener"))
+            assertNull(store.settings.first().onboardingRegistrationOrigin)
+            assertEquals(saved.portableAccountId, store.settings.first().portableAccountId)
+        } finally { reopened.coroutineContext[Job]?.cancelAndJoin() }
+    }
+
+    @Test
     fun pendingPublicIdSurvivesRecreationAndPreservesExistingBinding() = runBlocking {
         val file = temporaryFolder.root.resolve("public-id.preferences_pb")
         val original = NonSecretSettings(

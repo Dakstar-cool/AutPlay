@@ -95,6 +95,8 @@ data class NonSecretSettings(
     val accountRecoverySetup: AccountRecoverySetupCheckpoint? = null,
     /** Keystore aliases from verified bindings, scoped to a server identity and account. */
     val signedInDeviceKeys: Map<String, String> = emptyMap(),
+    /** First-run registration retained without a binding. Only prefill the form, never grant trust. */
+    val onboardingRegistrationOrigin: String? = null,
 )
 
 internal fun signedInDeviceKeyScope(serverInstanceId: String, serverThumbprint: String, accountId: UserId): String =
@@ -232,6 +234,8 @@ class DataStoreNonSecretSettingsStore(
                 ?: preferences.remove(LIBRARY_ROOT_TREE_URI)
         preferences[WAVE_PREFETCH_MODE] = settings.wavePrefetchMode
         preferences[ONBOARDING_REVISION_KEY] = settings.onboardingRevision
+        settings.onboardingRegistrationOrigin?.let { preferences[ONBOARDING_REGISTRATION_ORIGIN] = it }
+            ?: preferences.remove(ONBOARDING_REGISTRATION_ORIGIN)
         settings.pendingPublicId?.let { preferences[PENDING_PUBLIC_ID] = it }
             ?: preferences.remove(PENDING_PUBLIC_ID)
         preferences[ACCOUNT_SIGNED_OUT] = settings.accountSignedOut
@@ -316,6 +320,7 @@ class DataStoreNonSecretSettingsStore(
         libraryRootTreeUri = preferences[LIBRARY_ROOT_TREE_URI],
         wavePrefetchMode = preferences[WAVE_PREFETCH_MODE] ?: "NEXT",
         onboardingRevision = preferences[ONBOARDING_REVISION_KEY] ?: 0,
+        onboardingRegistrationOrigin = preferences[ONBOARDING_REGISTRATION_ORIGIN],
         pendingPublicId = preferences[PENDING_PUBLIC_ID],
         portableAccountId = preferences[PORTABLE_ACCOUNT_ID],
         accountSignedOut = preferences[ACCOUNT_SIGNED_OUT] ?: false,
@@ -416,6 +421,10 @@ class DataStoreNonSecretSettingsStore(
         }
         settings.serverBaseUrl?.let { validateServiceOrigin(it, "API") }
         settings.streamBaseUrl?.let { validateServiceOrigin(it, "stream") }
+        settings.onboardingRegistrationOrigin?.let {
+            require(settings.portableAccountId != null && settings.pendingPublicId != null)
+            validateServiceOrigin(it, "registration")
+        }
     }
 
     private fun validateServiceOrigin(value: String, label: String) {
@@ -425,6 +434,7 @@ class DataStoreNonSecretSettingsStore(
     }
 
     private companion object {
+        val ONBOARDING_REGISTRATION_ORIGIN = stringPreferencesKey("onboarding_registration_origin")
         val PENDING_PUBLIC_ID = stringPreferencesKey("pending_public_id")
         val ACCOUNT_SIGNED_OUT = booleanPreferencesKey("account_signed_out")
         val SIGNED_IN_DEVICE_KEYS = stringSetPreferencesKey("signed_in_device_keys")
