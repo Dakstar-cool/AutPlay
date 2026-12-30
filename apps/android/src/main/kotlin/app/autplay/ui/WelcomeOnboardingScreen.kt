@@ -25,12 +25,15 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -40,6 +43,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -53,10 +57,17 @@ import app.autplay.application.portableaccount.PendingAccountConnection
 import app.autplay.application.portableaccount.PortableAccountCrypto
 import app.autplay.application.profilepairing.OriginNormalizer
 import app.autplay.application.social.normalizeSocialPublicId
+import app.autplay.qrPurposeMismatch
+import app.autplay.ui.profilepairing.QrActionLabel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 private enum class OnboardingStep { ChooseConnection, Local, SignIn, Register }
+
+private fun enteredServerOrigin(input: String, allowUnsafeHttp: Boolean): String? =
+    input.trim().takeIf { it.isNotEmpty() }?.let {
+        signInServerOriginFromQr(if ("://" in it) it else "https://$it", allowUnsafeHttp)
+    }
 
 /** First-run account creation and existing-account sign-in. */
 @Composable
@@ -81,13 +92,25 @@ public fun WelcomeOnboardingScreen(
     savedPublicId: String? = null,
     continueServerAccount: (suspend (String, String, CharArray) -> Boolean)? = null,
     openSavedAccount: (suspend (String, CharArray) -> Boolean)? = null,
+    onRecoverAccount: ((server: String?, publicId: String?) -> Unit)? = null,
+    onConnectPhone: (() -> Unit)? = null,
+    phoneContent: (@Composable (usePassword: () -> Unit) -> Unit)? = null,
     signInFooter: @Composable () -> Unit = {},
 ) {
     // Keep the submitting coroutine alive when the form is replaced by the journal or saved profile.
     val scope = rememberCoroutineScope()
     var saving by remember { mutableStateOf(false) }
-    var server by rememberSaveable { mutableStateOf(initialServer.orEmpty()) }
-    var saveFailed by rememberSaveable { mutableStateOf(pendingEnrollment || checkingConnection && serverSignInError() != null) }
+    // Keep an edited host on rotation, but never save pasted credentials, queries or QR documents.
+    val serverSaver = remember(allowUnsafeServerQr) {
+        Saver<String, String>(
+            save = { value -> value.takeIf { enteredServerOrigin(it, allowUnsafeServerQr) != null }.orEmpty() },
+            restore = { it },
+        )
+    }
+    var server by rememberSaveable(stateSaver = serverSaver) { mutableStateOf(initialServer.orEmpty()) }
+    var saveFailed by rememberSaveable {
+        mutableStateOf(pendingEnrollment || (checkingConnection || savedPublicId != null) && serverSignInError() != null)
+    }
     BackHandler(enabled = saving) { /* Keep the in-flight account transaction on this screen. */ }
     if (pendingEnrollment) {
         SecureAccountWindow(true)
@@ -129,17 +152,6 @@ public fun WelcomeOnboardingScreen(
         }
         return
     }
-    if (savedPublicId != null && continueServerAccount == null && !saving) {
-        app.autplay.ui.profilepairing.AccountSignInScreen(publicId = savedPublicId) { id, material ->
-            openSavedAccount?.invoke(id, material) == true && onComplete(UiDestination.Home, id)
-        }
-        return
-    }
-    val continuing = savedPublicId != null && continueServerAccount != null
-    // A cold start may skip the pending screen entirely if replay already returned expiry.
-    LaunchedEffect(savedPublicId, initialServer) {
-        if (continuing && initialServer != null) server = initialServer
-    }
     var step by rememberSaveable(startWithSignIn) {
         mutableStateOf(when {
             startWithSignIn || (saveFailed && existingAccount != null) -> OnboardingStep.SignIn
@@ -147,31 +159,77 @@ public fun WelcomeOnboardingScreen(
             else -> OnboardingStep.Local
         })
     }
+    if (phoneContent != null) {
+        SecureAccountWindow(true)
+        Column(
+            modifier.fillMaxSize().systemBarsPadding().imePadding().verticalScroll(rememberScrollState())
+                .padding(horizontal = AutPlayTokens.dimensions.screenPadding, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            phoneContent { step = OnboardingStep.SignIn }
+        }
+        return
+    }
+    if (savedPublicId != null && continueServerAccount == null && !saving) {
+        app.autplay.ui.profilepairing.AccountSignInScreen(
+            publicId = savedPublicId,
+            onForgotPassword = onRecoverAccount?.let { recover -> { recover(null, savedPublicId) } },
+        ) { id, material ->
+            openSavedAccount?.invoke(id, material) == true && onComplete(UiDestination.Home, id)
+        }
+        return
+    }
+    val continuing = savedPublicId != null && continueServerAccount != null
+    // A cold start may skip the pending screen entirely if replay already returned expiry.
+    var restoredOrigin by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(savedPublicId, initialServer) {
+        if (continuing && initialServer != null && restoredOrigin != initialServer) {
+            server = initialServer
+            restoredOrigin = initialServer
+        }
+    }
     val choosingConnection = !continuing && !startWithSignIn && step == OnboardingStep.ChooseConnection
     val signingIn = continuing || startWithSignIn || step == OnboardingStep.SignIn
     val usesServer = signingIn || step == OnboardingStep.Register
     val canRegister = !continuing && !startWithSignIn && newServerAccount != null
     val creating = !signingIn && (step == OnboardingStep.Register || step == OnboardingStep.Local && createAccount != null)
-    var invalidServerQr by rememberSaveable { mutableStateOf(false) }
+    var serverQrError by rememberSaveable { mutableStateOf<Int?>(null) }
     var publicIdInput by rememberSaveable { mutableStateOf(initialPublicId.orEmpty()) }
+    val signedOutId = if (startWithSignIn) initialPublicId?.let(::normalizeSocialPublicId) else null
+    val owner = savedPublicId ?: signedOutId
     // Passwords must not enter saved instance state.
-    var password by remember(savedPublicId) { mutableStateOf("") }
-    var passwordConfirmation by remember(savedPublicId) { mutableStateOf("") }
-    val publicId = normalizeSocialPublicId(savedPublicId ?: publicIdInput)
-    val passwordValid = !creating || PortableAccountCrypto.validPassword(password.toCharArray())
+    var password by remember(owner) { mutableStateOf("") }
+    var passwordConfirmation by remember(owner) { mutableStateOf("") }
+    val publicId = normalizeSocialPublicId(owner ?: publicIdInput)
+    val passwordValid = !creating || remember(password) {
+        val material = password.toCharArray()
+        try { PortableAccountCrypto.validPassword(material) } finally { material.fill('\u0000') }
+    }
     val passwordsMatch = !creating || password == passwordConfirmation
-    val ready = publicId != null && (!usesServer || server.isNotBlank()) &&
+    val ready = publicId != null && (!usesServer || server.isNotBlank() && serverQrError == null) &&
+        (usesServer || createAccount != null) &&
         (!signingIn || password.isNotEmpty()) && passwordValid && passwordsMatch
+    fun clearPasswords() {
+        password = ""
+        passwordConfirmation = ""
+    }
+    fun changeServer(value: String) {
+        if (value != server) {
+            clearPasswords()
+            onExitSignIn()
+            server = value
+        }
+        serverQrError = null
+        saveFailed = false
+    }
     val context = LocalContext.current
     val qrScanner = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
+        if (usesServer && !saving && result.resultCode == Activity.RESULT_OK) {
             val payload = result.data?.getStringExtra(EnrollmentQrScannerActivity.EXTRA_PAYLOAD)
+            result.data?.removeExtra(EnrollmentQrScannerActivity.EXTRA_PAYLOAD)
             val origin = signInServerOriginFromQr(payload, allowUnsafeServerQr)
-            invalidServerQr = origin == null
-            if (origin != null) {
-                onExitSignIn()
-                saveFailed = false
-                server = origin
+            if (origin != null) changeServer(origin) else {
+                serverQrError = payload?.let { qrPurposeMismatch(QrScanPurpose.Server, it) } ?: R.string.account_qr_invalid
             }
         }
     }
@@ -179,16 +237,23 @@ public fun WelcomeOnboardingScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     SecureAccountWindow(creating || signingIn)
 
-    fun changeStep(next: OnboardingStep) {
-        if (saving || step == next) return
+    fun leaveForm() {
         if (usesServer) onExitSignIn()
         focus.clearFocus()
         keyboard?.hide()
-        password = ""
-        passwordConfirmation = ""
-        invalidServerQr = false
+        clearPasswords()
         saveFailed = false
+    }
+    fun changeStep(next: OnboardingStep) {
+        if (saving || step == next) return
+        leaveForm()
         step = next
+    }
+    fun recover() {
+        if (saving || onRecoverAccount == null) return
+        val address = if (serverQrError == null) enteredServerOrigin(server, allowUnsafeServerQr) else null
+        leaveForm()
+        onRecoverAccount(address, publicId)
     }
     val canChooseConnection = !continuing && existingAccount != null && !startWithSignIn
     BackHandler(enabled = canChooseConnection && !choosingConnection && !saving) {
@@ -215,14 +280,11 @@ public fun WelcomeOnboardingScreen(
                     val action = if (signingIn) existingAccount else newServerAccount
                     action?.invoke(server.trim(), selectedId, material) == true
                 } else {
-                    val created = createAccount?.invoke(selectedId, material) ?: true
+                    val created = createAccount?.invoke(selectedId, material) == true
                     created && onComplete(UiDestination.Home, selectedId)
                 }
                 saveFailed = !completed
-                if (completed) {
-                    password = ""
-                    passwordConfirmation = ""
-                }
+                if (completed) clearPasswords()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -236,7 +298,7 @@ public fun WelcomeOnboardingScreen(
 
     Column(
         modifier = modifier.fillMaxSize().systemBarsPadding().imePadding()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(key(step) { rememberScrollState() })
             .padding(horizontal = AutPlayTokens.dimensions.screenPadding, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -245,20 +307,39 @@ public fun WelcomeOnboardingScreen(
             startWithSignIn -> R.string.onboarding_sign_in_title
             usesServer -> R.string.onboarding_connect_sona
             else -> R.string.onboarding_local_title
-        }), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        }), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() })
         if (choosingConnection) {
-            Text(stringResource(R.string.onboarding_connection_choice), style = MaterialTheme.typography.bodyLarge)
-            Button(onClick = { changeStep(OnboardingStep.SignIn) }, modifier = Modifier.fillMaxWidth()) {
+            Text(stringResource(R.string.account_start_choice), style = MaterialTheme.typography.bodyLarge)
+            val action = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            Button(onClick = { changeStep(OnboardingStep.SignIn) }, modifier = action) {
                 Text(stringResource(R.string.onboarding_connect_sona))
             }
-            OutlinedButton(onClick = { changeStep(OnboardingStep.Local) }, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = { changeStep(OnboardingStep.Local) }, modifier = action) {
                 Text(stringResource(R.string.onboarding_listen_offline))
+            }
+            if (onConnectPhone != null || onRecoverAccount != null) {
+                Text(stringResource(R.string.account_start_existing), style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.padding(top = 12.dp))
+            }
+            if (onConnectPhone != null) {
+                TextButton(onClick = { leaveForm(); onConnectPhone() }, modifier = action) {
+                    QrActionLabel(R.string.account_start_second_phone)
+                }
+            }
+            if (onRecoverAccount != null) {
+                TextButton(onClick = { recover() }, modifier = action) {
+                    Text(stringResource(R.string.account_start_recover))
+                }
             }
             return@Column
         }
         if (usesServer) {
             if (savedPublicId != null) {
                 Text(stringResource(R.string.onboarding_saved_profile, savedPublicId), style = MaterialTheme.typography.bodyMedium)
+            } else if (signedOutId != null) {
+                Text(stringResource(R.string.account_start_saved, signedOutId), style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.account_sign_in_hint), style = MaterialTheme.typography.bodyMedium)
             } else {
                 Text(stringResource(if (canRegister) R.string.onboarding_server_hint else R.string.account_sign_in_hint),
                     style = MaterialTheme.typography.bodyMedium)
@@ -269,15 +350,22 @@ public fun WelcomeOnboardingScreen(
                     qrScanner.launch(EnrollmentQrScannerActivity.intent(context, QrScanPurpose.Server))
                 },
                 enabled = !saving, modifier = Modifier.fillMaxWidth(),
-            ) { app.autplay.ui.profilepairing.QrActionLabel(R.string.profile_scan_server_qr) }
+            ) { QrActionLabel(R.string.profile_scan_server_qr) }
             OutlinedTextField(
                 value = server,
-                onValueChange = { server = it.take(2048); invalidServerQr = false; saveFailed = false },
+                onValueChange = { changeServer(it.take(2048)) },
                 label = { Text(stringResource(R.string.profile_server_origin)) }, enabled = !saving,
                 singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
                 modifier = Modifier.fillMaxWidth(),
             )
-            if (invalidServerQr) Text(stringResource(R.string.account_qr_invalid), color = MaterialTheme.colorScheme.error)
+            serverQrError?.let { error ->
+                Text(stringResource(error), color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                if (server.isNotBlank()) TextButton(
+                    onClick = { serverQrError = null }, enabled = !saving,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) { Text(stringResource(R.string.account_start_keep_address)) }
+            }
             if (canRegister) {
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                     SegmentedButton(
@@ -290,25 +378,27 @@ public fun WelcomeOnboardingScreen(
                     ) { Text(stringResource(R.string.portable_account_create)) }
                 }
             }
-        } else Text(stringResource(R.string.onboarding_welcome_body), style = MaterialTheme.typography.bodyLarge)
-        if (!continuing) OutlinedTextField(
+        } else Text(stringResource(R.string.account_start_local_id), style = MaterialTheme.typography.bodyMedium)
+        if (owner == null) OutlinedTextField(
             value = publicIdInput,
             onValueChange = { publicIdInput = it.take(64); saveFailed = false },
             label = { Text(stringResource(R.string.ui_friends_refresh_public_id_label)) },
-            supportingText = { Text(stringResource(R.string.ui_friends_refresh_public_id_rules)) },
+            supportingText = { Text(stringResource(R.string.account_start_id_rules)) },
             isError = publicIdInput.isNotBlank() && publicId == null,
             enabled = !saving, singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next),
             keyboardActions = KeyboardActions(onNext = { focus.moveFocus(FocusDirection.Down) }),
             modifier = Modifier.fillMaxWidth(),
         )
-        if (creating || signingIn) {
+        if (creating || signingIn) key(step, owner) {
             AccountPasswordField(
                 value = password,
                 onValueChange = { password = it.take(256); saveFailed = false },
                 label = R.string.portable_account_password,
-                supportingText = { if (!signingIn) Text(stringResource(if (password.isNotEmpty() && !passwordValid)
-                    R.string.onboarding_password_invalid else R.string.portable_account_password_rules)) },
+                supportingText = {
+                    if (!signingIn) Text(stringResource(if (password.isNotEmpty() && !passwordValid)
+                        R.string.account_start_password_invalid else R.string.account_start_password_rules))
+                },
                 isError = !signingIn && password.isNotEmpty() && !passwordValid,
                 enabled = !saving,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password,
@@ -331,10 +421,10 @@ public fun WelcomeOnboardingScreen(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-        if (!usesServer) Text(stringResource(R.string.onboarding_local_note), style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (!ready && !offlineReady && !saving) {
-            Text(stringResource(R.string.onboarding_required_fields), style = MaterialTheme.typography.bodySmall)
+        if (signingIn && onRecoverAccount != null) {
+            TextButton(onClick = { recover() }, enabled = !saving, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(stringResource(R.string.account_start_forgot))
+            }
         }
         if (saving) {
             if (rememberInterfaceAnimationsEnabled()) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -352,6 +442,8 @@ public fun WelcomeOnboardingScreen(
                 "ACCOUNT_SAVED_PASSWORD_INVALID", "ACCOUNT_AUTHENTICATION_FAILED" ->
                     if (continuing) R.string.account_offline_password_invalid else R.string.account_sign_in_check_credentials
                 "ACCOUNT_DEVICE_LIMIT_REACHED" -> R.string.self_pairing_limit
+                "FIRST_BIND_CEREMONY_BUSY", "ACCOUNT_CONNECTION_OUTCOME_PENDING" -> R.string.self_pairing_busy
+                "ACCOUNT_SERVER_IDENTITY_CHANGED" -> R.string.admission_identity_changed
                 "REGISTRATION_CLOSED" -> R.string.onboarding_registration_closed
                 else -> R.string.portable_account_operation_failed
             }
@@ -359,10 +451,12 @@ public fun WelcomeOnboardingScreen(
             if (diagnostic == null) Text(stringResource(message), color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             else app.autplay.ui.profilepairing.PairingConnectionDiagnostic(diagnostic)
+            if (message == R.string.self_pairing_limit) Text(stringResource(R.string.account_start_quota_help))
         }
         Button(onClick = { submit() }, enabled = !saving && ready, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
             Text(stringResource(when {
                 continuing -> R.string.onboarding_continue_connection
+                startWithSignIn -> R.string.account_start_sign_in_sona
                 signingIn -> R.string.portable_account_sign_in
                 usesServer -> R.string.onboarding_create_on_server
                 else -> R.string.onboarding_continue_local
@@ -376,9 +470,15 @@ public fun WelcomeOnboardingScreen(
         } else if (signingIn) {
             if (onOfflineSignIn != null) {
                 OutlinedButton(
-                    onClick = { onExitSignIn(); onOfflineSignIn() },
+                    onClick = { leaveForm(); onOfflineSignIn() },
                     enabled = !saving, modifier = Modifier.fillMaxWidth(),
                 ) { Text(stringResource(R.string.account_sign_in_offline)) }
+            }
+            if (startWithSignIn && onConnectPhone != null) {
+                TextButton(onClick = { leaveForm(); onConnectPhone() }, enabled = !saving,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    QrActionLabel(R.string.account_start_second_phone)
+                }
             }
             if (!saving) signInFooter()
         }

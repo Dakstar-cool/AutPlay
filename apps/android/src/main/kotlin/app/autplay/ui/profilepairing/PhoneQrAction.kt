@@ -46,7 +46,7 @@ internal fun PhoneQrAction(scan: Boolean, onClick: () -> Unit) {
                 Modifier.size(48.dp).background(colors.primary, MaterialTheme.shapes.medium),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(painterResource(R.drawable.ic_autplay_scan), null, Modifier.size(32.dp), tint = colors.onPrimary)
+                Icon(painterResource(R.drawable.ic_autplay_mobile), null, Modifier.size(32.dp), tint = colors.onPrimary)
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(stringResource(if (scan) R.string.self_pairing_scan else R.string.self_pairing_add),
@@ -62,7 +62,12 @@ internal fun PhoneQrAction(scan: Boolean, onClick: () -> Unit) {
 @Composable
 internal fun QrActionLabel(@StringRes title: Int) {
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(painterResource(R.drawable.ic_autplay_scan), null, Modifier.size(22.dp))
+        val icon = when (title) {
+            R.string.profile_scan_server_qr -> R.drawable.ic_autplay_server
+            R.string.self_pairing_scan, R.string.account_start_second_phone -> R.drawable.ic_autplay_mobile
+            else -> R.drawable.ic_autplay_scan
+        }
+        Icon(painterResource(icon), null, Modifier.size(22.dp))
         Text(stringResource(title))
     }
 }

@@ -30,6 +30,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.viewinterop.AndroidView
+import app.autplay.application.profilepairing.OriginNormalizer
+import app.autplay.application.selfpairing.SelfPairingQr
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.ui.AutPlayTheme
 import com.google.zxing.BinaryBitmap
@@ -45,6 +47,7 @@ class EnrollmentQrScannerActivity : ComponentActivity() {
     private val returned = AtomicBoolean(false)
     private var cameraProvider: ProcessCameraProvider? = null
     private var hintRes by mutableIntStateOf(R.string.qr_scan_hint)
+    private lateinit var purpose: QrScanPurpose
 
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startCamera() else hintRes = R.string.qr_scan_camera_permission_required
@@ -63,7 +66,7 @@ class EnrollmentQrScannerActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         previewView = PreviewView(this)
         val requestedPurpose = intent.getStringExtra(EXTRA_PURPOSE)
-        val purpose = QrScanPurpose.entries.firstOrNull { it.name == requestedPurpose } ?: QrScanPurpose.Generic
+        purpose = QrScanPurpose.entries.firstOrNull { it.name == requestedPurpose } ?: QrScanPurpose.Generic
         val settingsStore = applicationNonSecretSettingsStore(applicationContext)
         setContent {
             val loadedSettings by settingsStore.settings.collectAsState(initial = null)
@@ -71,12 +74,16 @@ class EnrollmentQrScannerActivity : ComponentActivity() {
             Box(Modifier.fillMaxSize().background(Color.Black)) {
                 AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
                 if (settings != null) AppLanguageProvider(settings.appLanguage) {
-                    AutPlayTheme(appearanceFrom(settings)) {
+                    AutPlayTheme(appearanceFrom(settings), interfaceAnimationsEnabled = settings.interfaceAnimationsEnabled) {
                         QrScannerOverlay(
                             hintRes = hintRes,
                             purpose = purpose,
                             onCameraSettings = {
                                 cameraSettings.launch(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()))
+                            },
+                            onRescan = {
+                                hintRes = R.string.qr_scan_hint
+                                returned.set(false)
                             },
                             onCancel = { finish() },
                         )
@@ -115,7 +122,13 @@ class EnrollmentQrScannerActivity : ComponentActivity() {
             if (returned.get()) return
             val payload = runCatching { decodeQrFrame(image) }.getOrNull() ?: return
             if (payload.length !in 2..MAX_QR_PAYLOAD_CHARS || !returned.compareAndSet(false, true)) return
+            val mismatch = qrPurposeMismatch(purpose, payload)
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (mismatch != null) {
+                    hintRes = mismatch
+                    return@runOnUiThread
+                }
                 setResult(Activity.RESULT_OK, Intent().putExtra(EXTRA_PAYLOAD, payload))
                 finish()
             }
@@ -137,6 +150,23 @@ class EnrollmentQrScannerActivity : ComponentActivity() {
 
         const val EXTRA_PAYLOAD = "app.autplay.QR_PAYLOAD"
         private const val MAX_QR_PAYLOAD_CHARS = 16_384
+    }
+}
+
+/** Never route an invitation or a rendezvous secret to an origin field or to discovery. */
+internal fun qrPurposeMismatch(purpose: QrScanPurpose, payload: String): Int? {
+    if (payload.length !in 2..4096) return null
+    return when (purpose) {
+        QrScanPurpose.Phone -> if (runCatching {
+            OriginNormalizer.normalize(payload.trim(), allowUnsafeDevelopmentHttp = true)
+        }.isSuccess) R.string.account_start_use_server_qr else null
+        QrScanPurpose.Server -> {
+            val bytes = payload.toByteArray(Charsets.UTF_8)
+            try {
+                if (SelfPairingQr.hasPhoneFormat(bytes)) R.string.account_start_use_phone_qr else null
+            } finally { bytes.fill(0) }
+        }
+        else -> null
     }
 }
 
