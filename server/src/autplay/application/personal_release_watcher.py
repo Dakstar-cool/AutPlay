@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -79,7 +80,7 @@ class PersonalReleaseWatcher:
         *,
         agent: SharedAcquisition | None,
         jamendo_client_id: str | None,
-        local_vault: bool = False,
+        local_vault: bool | None = None,
         yandex_enabled: bool = True,
         clock: Callable[[], datetime] = _now,
     ) -> None:
@@ -87,6 +88,8 @@ class PersonalReleaseWatcher:
         self.report = report
         self.authorize = authorize
         self.agent = agent
+        if local_vault is None:
+            local_vault = os.environ.get("AUTPLAY_PERSONAL_RELEASES_LOCAL_VAULT") == "true"
         if local_vault and agent is not None:
             raise ValueError("local_vault_requires_no_external_agent")
         self.local_vault = local_vault
