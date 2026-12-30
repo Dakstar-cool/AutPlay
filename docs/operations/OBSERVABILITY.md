@@ -1,5 +1,7 @@
 # AutPlay RC1 observability and failure runbook
 
+See the [Admin Web improvement plan](../development/ADMIN_WEB_PLAN.md) for milestones and acceptance criteria.
+
 ## Current executable surface
 
 API and stream expose `/health/live` and Prometheus `/metrics`; API also exposes dependency-aware
