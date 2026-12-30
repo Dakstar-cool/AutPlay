@@ -10,7 +10,7 @@ import uvicorn
 from autplay.domain.web_admin import WebActor
 from autplay.entrypoints.admin_web_http import TrustedDeviceWebItem
 from autplay.web.renderer import AdminTemplateRenderer
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Page, expect, sync_playwright
 
 from .test_admin_web_http import _Admission, _client
 from .test_backup_control_browser import _free_loopback_port, _wait_until_started
@@ -69,7 +69,7 @@ def _assert_contained(page: Page) -> None:
     assert page.evaluate(
         "document.documentElement.scrollWidth === document.documentElement.clientWidth"
     )
-    assert page.locator(".trusted-device-card button:visible").evaluate_all(
+    assert page.locator(".trusted-device-card :is(button, summary):visible").evaluate_all(
         "elements => elements.every(element => {"
         "const rect = element.getBoundingClientRect();"
         "return rect.left >= 0 && rect.right <= document.documentElement.clientWidth;"
@@ -109,7 +109,7 @@ def test_trusted_devices_are_compact_localized_and_keyboard_accessible(tmp_path:
                 assert page.locator(".trusted-device-card").count() == 3
                 assert "FUTURE_STATE" in page.locator(".trusted-device-card").last.inner_text()
                 first = page.locator(".trusted-device-card").first
-                buttons = first.locator("button")
+                buttons = first.locator(":is(button, summary):visible")
                 assert buttons.count() == 2
                 assert page.locator(".trusted-device-developer").count() == 0
                 for width in (1920, 1440, 1024, 768, 390, 320):
@@ -160,26 +160,39 @@ def test_trusted_devices_are_compact_localized_and_keyboard_accessible(tmp_path:
                     ("unblock", "UNBLOCK_FUTURE_ADMISSION"),
                     ("revoke-and-remove", "REVOKE_AND_REMOVE"),
                 ):
-                    page.goto(f"{origin}/admin/trusted-devices?lang={locale}")
-                    button = page.locator(
-                        f'form[action="/admin/trusted-devices/{admission.key_reference}/{action}"] '
-                        'button[type="submit"]'
-                    )
+                    state = f"lang={locale}&sort=name&direction=asc"
+                    url = f"{origin}/admin/trusted-devices?{state}"
+                    page.goto(url)
+                    button = first.locator(f'form[action*="/{action}?"] button[type="submit"]')
+                    if action == "revoke-and-remove":
+                        before = len(admission.calls)
+                        assert not button.is_visible()
+                        disclosure = first.locator("summary")
+                        disclosure.press("Enter")
+                        assert button.is_visible()
+                        assert first.locator(".field-help").is_visible()
+                        _assert_contained(page)
+                        disclosure.press("Enter")
+                        assert not button.is_visible()
+                        assert len(admission.calls) == before
+                        disclosure.press("Enter")
                     with page.expect_response(
                         lambda response: response.request.method == "POST"
                     ) as posted:
                         button.click()
                     assert posted.value.status == 303
-                    page.wait_for_url(f"{origin}/admin/trusted-devices")
+                    assert posted.value.headers["location"] == f"/admin/trusted-devices?{state}"
                     assert admission.calls[-1][0] == expected
                     if action == "revoke-and-remove":
-                        assert page.locator(".trusted-device-card").count() == 2
+                        expect(page.locator(".trusted-device-card")).to_have_count(2)
                         assert page.locator(".trusted-device-card h2", has_text="A55").count() == 0
                     else:
                         next_action = "unblock" if action == "block" else "block"
-                        assert first.locator(f'form[action$="/{next_action}"]').count() == 1
-                        assert first.locator(f'form[action$="/{action}"]').count() == 0
+                        expect(first.locator(f'form[action*="/{next_action}?"]')).to_have_count(1)
+                        assert first.locator(f'form[action*="/{action}?"]').count() == 0
                         assert first.locator("button").count() == 2
+                    assert page.url == url
+                    assert page.locator("html").get_attribute("lang") == locale
 
                 admission.empty = True
                 page.goto(f"{origin}/admin/trusted-devices?lang={locale}")

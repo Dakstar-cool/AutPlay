@@ -93,6 +93,9 @@ def test_owner_selects_target_and_requests_bounded_external_agent(tmp_path: Path
         follow_redirects=False,
     )
     assert saved.status_code == 303
+    saved_page = client.get(saved.headers["location"])
+    assert saved_page.text.count("Настройки резервного копирования сохранены.") == 1
+    assert "backup_policy_saved" not in saved_page.text
 
     configured = client.get("/admin/recovery?lang=en")
     request = _form(configured.text, "/admin/recovery/request")
@@ -103,6 +106,11 @@ def test_owner_selects_target_and_requests_bounded_external_agent(tmp_path: Path
         follow_redirects=False,
     )
     assert accepted.status_code == 303
+    requested_page = client.get(accepted.headers["location"])
+    assert requested_page.text.count("Backup requested.") == 1
+    assert "backup_requested" not in requested_page.text
+    assert 'http-equiv="refresh"' not in requested_page.text
+    assert 'href="/admin/recovery?lang=en">Refresh now' in requested_page.text
     document = json.loads((service.root / "request.json").read_text(encoding="utf-8"))
     assert document["max_backup_bytes"] == 140 * 1024**3
     assert document["warning_percent"] == 90
@@ -128,4 +136,6 @@ def test_origin_and_csrf_fail_without_mutating_policy(tmp_path: Path) -> None:
     response = client.post("/admin/recovery/policy", data=form)
 
     assert response.status_code == 409
+    assert 'href="/admin/recovery?lang=ru"' in response.text
+    assert 'href="/admin/recovery/policy?lang=ru"' not in response.text
     assert not (service.root / "policy.json").exists()

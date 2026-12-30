@@ -18,7 +18,11 @@
     const feedback = find("[data-feedback]");
     const refresh = find("[data-refresh]");
     const clock = find("[role=timer]");
-    const liveUrl = card.closest(".acquisition-page").dataset.refreshUrl;
+    const page = card.closest(".acquisition-page");
+    const liveControl = page.querySelector("[data-live-control]");
+    const liveToggle = liveControl.querySelector("button");
+    const paused = page.querySelector("[data-refresh-paused]");
+    let live = liveToggle.dataset.active === "true";
     let state = JSON.parse(text.state);
     let ends = Date.now() + state.remaining_ms;
     let sending = false;
@@ -195,16 +199,41 @@
       if (document.hidden) clearTimeout(timer);
       else read();
     }
+    function editing() {
+      // Include unfocused drafts, selected files and changes in collapsed queue settings.
+      if (page.querySelector("form:focus-within, form[data-pending], .acquisition-results")) return true;
+      return [...page.querySelectorAll("input:not([type=hidden]), textarea, select")].some(field => {
+        if (field.type === "checkbox") return field.checked;
+        if (field instanceof HTMLSelectElement) return !field.selectedOptions[0]?.defaultSelected;
+        return field.value !== "" || field.defaultValue !== "";
+      });
+    }
     function liveRefresh() {
-      // Do not discard a custom duration or a command awaiting confirmation.
-      if (document.hidden || sending || expected || state.pending || card.contains(document.activeElement)) {
+      const dirty = editing();
+      paused.hidden = !dirty;
+      if (document.hidden || sending || expected || state.pending || card.contains(document.activeElement) || dirty) {
         liveTimer = setTimeout(liveRefresh, 10000);
       } else {
-        location.replace(liveUrl);
+        location.replace(page.dataset.refreshUrl);
       }
     }
+    liveControl.hidden = false;
+    liveToggle.addEventListener("click", () => {
+      live = !live;
+      clearTimeout(liveTimer);
+      liveToggle.textContent = live ? liveToggle.dataset.stop : liveToggle.dataset.start;
+      paused.hidden = !live || !editing();
+      const url = new URL(location.href);
+      if (live) {
+        url.searchParams.set("live", "1");
+        liveTimer = setTimeout(liveRefresh, 10000);
+      } else {
+        url.searchParams.delete("live");
+      }
+      history.replaceState(null, "", url);
+    });
     document.addEventListener("visibilitychange", visible);
-    if (liveUrl) liveTimer = setTimeout(liveRefresh, 10000);
+    if (live) liveTimer = setTimeout(liveRefresh, 10000);
     const interval = setInterval(tick, 1000);
     update(state);
     dispose = () => {

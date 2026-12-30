@@ -172,8 +172,6 @@ def _issue(item: AdminVaultIssue, locale: str, *, can_acquire: bool) -> dict[str
     actions = []
     if reason in {"capacity", "storage"}:
         actions.append(("vault_disk_title", "#vault-disk-status"))
-    if scope in {"object", "replica"}:
-        actions.append(("nav_recovery", f"/admin/recovery?lang={locale}"))
     if reason in {"timeout", "internal", "pending", "unknown"}:
         actions.append(("nav_jobs", f"/admin/jobs?lang={locale}"))
         actions.append(("nav_audit", f"/admin/audit?lang={locale}"))

@@ -58,10 +58,25 @@ def test_form_wait_retry_and_fast_response(locale: str, pending: str, error: str
             locked.id = 'locked';
             form.append(locked);
         }""")
-        page.locator("#browser-invitation").fill("x" * 40)
+        invitation = page.locator("#browser-invitation")
+        invitation.fill("x" * 40)
+        toggle = page.locator("[data-invitation-toggle]")
+        expect(invitation).to_have_attribute("type", "password")
+        toggle.press("Enter")
+        expect(invitation).to_have_attribute("type", "text")
+        expect(toggle).to_have_text("Скрыть" if locale == "ru" else "Hide")
+        page.clock.fast_forward(15_000)
+        expect(invitation).to_have_attribute("type", "password")
+        expect(invitation).to_have_value("x" * 40)
+        toggle.click()
+        page.evaluate("window.dispatchEvent(new Event('blur'))")
+        expect(invitation).to_have_attribute("type", "password")
+        toggle.click()
+        assert not submissions
         button.focus()
         with page.expect_request(lambda request: request.method == "POST"):
             page.keyboard.press("Enter")
+        expect(invitation).to_have_attribute("type", "password")
         status = form.get_by_role("status")
         expect(button).to_be_disabled()
         expect(button).to_have_attribute("aria-busy", "true")
@@ -85,5 +100,6 @@ def test_form_wait_retry_and_fast_response(locale: str, pending: str, error: str
         submissions[1].fulfill(content_type="text/html", body=html)
         expect(page.locator("#main")).to_be_focused()
         page.clock.fast_forward(500)
-        expect(status).to_have_count(0)
+        expect(status).to_be_empty()
+        assert len(submissions) == 2
         browser.close()

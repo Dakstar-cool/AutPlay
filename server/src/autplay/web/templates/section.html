@@ -11,4 +11,27 @@
   </a>
   {% endfor %}
 </div>
+{% if can_normalize|default(false) or name_status|default(none) %}
+<section class="section-card" id="music-operations" aria-labelledby="normalize-title">
+  <h2 id="normalize-title">{{ t("normalize_names") }}</h2><p>{{ t("normalize_names_scope") }}</p>
+  {% if name_status %}
+  <p role="status">{{ t("normalization_last_run") }} ·
+    {{ t("status_unavailable" if name_status.state == "UNAVAILABLE" else "job_state_" ~ name_status.state|lower) }}
+    {% if name_status.progress_total is defined and name_status.progress_total is not none %}
+      · {{ name_status.progress_current|default(0, true) }} / {{ name_status.progress_total }}
+    {% endif %}
+  </p>
+  {% if name_status.state in ("QUEUED", "RUNNING", "RETRY_WAIT", "PAUSED") %}
+  <a href="/admin/jobs?lang={{ locale }}&amp;live=1">{{ t("watch_normalization") }}</a>
+  {% endif %}
+  {% endif %}
+  {% if can_normalize %}
+  <form method="post" action="/admin/operations/normalize-names?lang={{ locale }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="operation_id" value="{{ normalize_operation_id }}">
+    <button type="submit"{% if name_status and name_status.state in ("QUEUED", "RUNNING", "RETRY_WAIT", "PAUSED") %} disabled{% endif %}>{{ t("run_normalization") }}</button>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
 {% endblock %}

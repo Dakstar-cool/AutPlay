@@ -58,7 +58,7 @@ class DiagnosticFilter:
             self.days not in (7, 30)
             or self.source not in ("", "api", "android")
             or (self.stage and self.stage not in STAGES)
-            or (self.reason and self.reason not in HISTORY_REASONS)
+            or (self.reason not in ("", "errors") and self.reason not in HISTORY_REASONS)
             or (self.version not in ("", "unknown") and not valid_version(self.version))
         ):
             raise ValueError("invalid diagnostic filter")

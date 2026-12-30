@@ -17,6 +17,7 @@ from autplay.application.discovery_automation import (
     PolicyMutation,
     PolicyView,
     ReleaseCandidateView,
+    normalize_run_error_code,
 )
 from autplay.domain.web_admin import AuthenticatedWebSession, WebAdminError
 from autplay.entrypoints.admin_web_http import Renderer, WebAdminHttp
@@ -53,16 +54,25 @@ def create_discovery_automation_router(
         runs: tuple[DiscoveryRunView, ...] = (),
         candidates: tuple[ReleaseCandidateView, ...] = (),
         selected_run_id: UUID | None = None,
+        editing: PolicyView | None = None,
         notice: str | None = None,
+        run_state: str | None = None,
     ) -> Response:
         locale = resolve_locale(
             request.query_params.get("lang"), request.headers.get("accept-language")
         )
+        language_url = "/admin/discovery/automation"
+        if selected_run_id is not None:
+            language_url += f"/runs/{selected_run_id}"
+        language_url += f"?lang={'ru' if locale == 'en' else 'en'}"
+        if editing is not None:
+            language_url += f"&edit={editing.policy_id}"
+        as_of = now()
         content = renderer.render(
             "discovery_automation.html",
             locale=locale,
             context={
-                "page_title": "Discovery automation",
+                "page_title": "Автопоиск музыки" if locale == "ru" else "Discovery automation",
                 "authenticated": True,
                 "navigation": navigation(
                     "discovery-automation",
@@ -71,19 +81,28 @@ def create_discovery_automation_router(
                 ),
                 "flash": None,
                 "development_mode": not cookies.secure,
-                "language_url": (
-                    f"/admin/discovery/automation?lang={'ru' if locale == 'en' else 'en'}"
-                ),
+                "language_url": language_url,
                 "csrf_token": encode_request_integrity_token(authenticated.csrf),
                 "policy_operation_id": str(uuid4()),
                 "policies": policies,
+                "provider_ids": {p.policy_id: p.provider_artist_id for p in policies},
+                "editing": editing,
                 "runs": runs,
+                "run_state": run_state,
+                "normalize_run_error_code": normalize_run_error_code,
                 "candidates": candidates,
                 "selected_run_id": str(selected_run_id) if selected_run_id is not None else None,
-                "run_operation_ids": {str(policy.policy_id): str(uuid4()) for policy in policies},
+                "run_operation_ids": {
+                    str(policy.policy_id): str(uuid4())
+                    for policy in policies
+                    if policy.discovery_mode == "SCHEDULED"
+                    and policy.automation_enabled
+                    and policy.next_eligible_at is not None
+                    and policy.next_eligible_at <= as_of
+                },
                 "candidate_operation_ids": {
                     str(candidate.candidate_id): {
-                        action: str(uuid4()) for action in ("select", "retry", "ignore")
+                        action: str(uuid4()) for action in _candidate_actions(candidate)
                     }
                     for candidate in candidates
                 },
@@ -110,10 +129,18 @@ def create_discovery_automation_router(
         if isinstance(authenticated, Response):
             return authenticated
         try:
+            policies = automation.policies(authenticated.actor, limit=100)
+            editing = None
+            if "edit" in request.query_params:
+                policy_id = UUID(request.query_params["edit"])
+                editing = next((p for p in policies if p.policy_id == policy_id), None)
+                if editing is None:
+                    return _error(renderer, request, cookies, status=404)
             return render_page(
                 request,
                 authenticated,
-                policies=automation.policies(authenticated.actor, limit=100),
+                policies=policies,
+                editing=editing,
                 runs=automation.runs(authenticated.actor, limit=50),
             )
         except ValueError, DiscoveryAutomationError:
@@ -165,7 +192,9 @@ def create_discovery_automation_router(
                 provider_artist_id=form["provider_artist_id"],
                 discovery_mode=form["discovery_mode"],
                 import_mode=form["import_mode"],
-                automation_enabled=_boolean(form["automation_enabled"]),
+                automation_enabled=_automation_enabled(
+                    form["automation_enabled"], form["discovery_mode"]
+                ),
                 expected_revision=expected_revision,
                 operation_id=operation_id,
                 confirmation_code=confirmation,
@@ -184,7 +213,7 @@ def create_discovery_automation_router(
                 authenticated,
                 policies=automation.policies(authenticated.actor, limit=100),
                 runs=automation.runs(authenticated.actor, limit=50),
-                notice="Policy replayed." if result.replayed else "Policy saved.",
+                notice="automation_replayed" if result.replayed else "automation_saved",
             )
         except ValueError, WebAdminError, DiscoveryAutomationError:
             return _error(renderer, request, cookies, status=403)
@@ -214,7 +243,7 @@ def create_discovery_automation_router(
                 authenticated,
                 policies=automation.policies(authenticated.actor, limit=100),
                 runs=automation.runs(authenticated.actor, limit=50),
-                notice=f"Run {run.state}.",
+                run_state=run.state,
             )
         except ValueError, WebAdminError, DiscoveryAutomationError:
             return _error(renderer, request, cookies, status=403)
@@ -254,11 +283,7 @@ def create_discovery_automation_router(
                 runs=automation.runs(authenticated.actor, limit=50),
                 candidates=automation.candidates(authenticated.actor, run_id, limit=50),
                 selected_run_id=run_id,
-                notice=(
-                    f"Candidate {action} replayed."
-                    if result.replayed
-                    else f"Candidate {action} requested."
-                ),
+                notice="automation_replayed" if result.replayed else f"automation_{action}_done",
             )
         except KeyError, ValueError, WebAdminError, DiscoveryAutomationError:
             return _error(renderer, request, cookies, status=403)
@@ -273,7 +298,20 @@ def create_discovery_automation_router(
     return router
 
 
-def _boolean(value: str) -> bool:
+def _candidate_actions(candidate: ReleaseCandidateView) -> tuple[str, ...]:
+    if candidate.disposition not in {"SELECTABLE", "SELECTED"}:
+        return ()
+    if candidate.acquisition_state in {"NOT_REQUESTED", "CANCELLED"}:
+        return "select", "ignore"
+    if candidate.acquisition_state == "FAILED_TERMINAL":
+        return "retry", "ignore"
+    return ()
+
+
+def _automation_enabled(value: str, mode: str) -> bool:
+    if value == "from_mode":
+        return mode == "SCHEDULED"
+    # Keep forms loaded before the update subject to PolicyMutation's consistency check.
     if value == "true":
         return True
     if value == "false":
@@ -296,20 +334,26 @@ def _error(
     locale = resolve_locale(
         request.query_params.get("lang"), request.headers.get("accept-language")
     )
+    title = "Действие недоступно" if locale == "ru" else "Action unavailable"
     content = renderer.render(
         "error.html",
         locale=locale,
         context={
-            "page_title": "Unavailable",
+            "page_title": title,
             "authenticated": False,
             "navigation": (),
             "flash": None,
             "development_mode": not cookies.secure,
-            "language_url": f"{request.url.path}?lang={'ru' if locale == 'en' else 'en'}",
+            "language_url": f"/admin/discovery/automation?lang={'ru' if locale == 'en' else 'en'}",
             "error_code": "discovery_automation_unavailable",
-            "title": "Unavailable",
-            "message": "This action is unavailable.",
+            "title": title,
+            "message": (
+                "Откройте автопоиск заново и проверьте настройки и состояние задачи."
+                if locale == "ru"
+                else "Reopen discovery automation and check the settings and job status."
+            ),
             "retry_url": "/admin/discovery/automation",
+            "retry_label": "nav_discovery_automation",
         },
     )
     return apply_admin_security_headers(HTMLResponse(content, status_code=status))

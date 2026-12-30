@@ -24,7 +24,6 @@ from autplay.domain.admin_views import (
     AdminVaultStatus,
     AdminWaitingJob,
 )
-from autplay.domain.auth import AccountRole
 from autplay.domain.web_admin import WebActor
 from autplay.runtime.api_diagnostics import REASONS, STAGES
 from autplay.runtime.metrics import ApiMetricPoint
@@ -46,7 +45,7 @@ class NavigationItem:
 
 
 _NAVIGATION: Final = (
-    ("/admin/", "nav_dashboard", "dashboard"),
+    ("/admin/connection-history", "diag_history_title", "connection-history"),
     ("/admin/devices", "nav_devices", "devices"),
     ("/admin/sessions", "nav_sessions", "sessions"),
     ("/admin/invitations", "nav_invitations", "invitations"),
@@ -59,7 +58,6 @@ _NAVIGATION: Final = (
     ("/admin/jobs", "nav_jobs", "jobs"),
     ("/admin/imports", "imports_title", "imports"),
     ("/admin/review", "nav_review", "review"),
-    ("/admin/recovery", "nav_recovery", "recovery"),
     ("/admin/audit", "nav_audit", "audit"),
     ("/admin/discovery", "nav_discovery", "discovery"),
     ("/admin/acquisition", "nav_acquisition", "acquisition"),
@@ -99,7 +97,7 @@ _SECTIONS: Final = (
             "artist-releases",
         ),
     ),
-    ("server", "nav_server", ("quotas", "vault", "sona-collection", "recovery", "audit")),
+    ("server", "nav_server", ("audit", "connection-history", "vault", "quotas", "sona-collection")),
 )
 
 
@@ -113,6 +111,9 @@ def navigation(
     passkeys_enabled: bool = False,
     quotas_enabled: bool = False,
     users_enabled: bool = False,
+    history_enabled: bool = False,
+    collection_enabled: bool = True,
+    admission_enabled: bool = True,
 ) -> tuple[NavigationItem, ...]:
     """Group existing, permission-checked surfaces without introducing new authority."""
     links = {
@@ -124,6 +125,9 @@ def navigation(
         and (discovery_automation_enabled or candidate != "discovery-automation")
         and (passkeys_enabled or candidate != "passkeys")
         and (quotas_enabled or candidate != "quotas")
+        and (history_enabled or candidate != "connection-history")
+        and (collection_enabled or candidate != "sona-collection")
+        and (admission_enabled or candidate not in {"connection-requests", "trusted-devices"})
     }
     return tuple(
         NavigationItem(
@@ -154,9 +158,6 @@ def dashboard_context(
     actor: WebActor,
     *,
     locale: str,
-    backups_configured: bool = False,
-    backup_at: datetime | None = None,
-    backup_error: bool = False,
     vault_low_disk_bytes: int = 0,
 ) -> dict[str, object]:
     def health(label: str, status: str, detail: str) -> dict[str, object]:
@@ -181,7 +182,6 @@ def dashboard_context(
             "valid_for": None,
             "disk": None,
             "warning": None,
-            "value": None,
             "link_label": None,
         }
 
@@ -251,6 +251,7 @@ def dashboard_context(
         vault["warning"] = ("vault_disk_below_reserve", format_bytes(vault_low_disk_bytes, locale))
 
     queue = health("component_job_queue", "UNKNOWN", "dashboard_queue_unavailable")
+    queue.update(link=f"/admin/job-queue?lang={locale}", link_label="queue_open")
     if dashboard.queue is not None:
         waiting = dashboard.queue
         if not waiting.oldest_jobs:
@@ -273,27 +274,8 @@ def dashboard_context(
                 ),
             )
 
-    backups: tuple[dict[str, object], ...] = ()
-    if actor.role is AccountRole.OWNER:
-        backup = health("component_backup", "UNKNOWN", "dashboard_backup_not_configured")
-        if backups_configured:
-            backup.update(link=f"/admin/recovery?lang={locale}", link_label="nav_recovery")
-            if backup_at is not None:
-                backup.update(
-                    status="dashboard_backup_recorded",
-                    tone="good",
-                    detail="dashboard_backup_last_success",
-                    value=format_datetime(backup_at, locale),
-                )
-            elif backup_error:
-                backup.update(status="status_unavailable", detail="dashboard_backup_unavailable")
-            else:
-                backup.update(status="status_unknown", detail="dashboard_backup_no_success")
-        backups = (backup,)
-
     return {
         "server_label": dashboard.label,
-        "account_label": "OWNER" if actor.role.value == "OWNER" else "ADMIN",
         "role": actor.role.value,
         "health": (
             health(
@@ -309,15 +291,10 @@ def dashboard_context(
             worker,
             vault,
             queue,
-            *backups,
         ),
         "facts": (
             {"label": "version", "value": dashboard.build_version},
             {"label": "capability_revision", "value": dashboard.capability_revision},
-            {
-                "label": "recovery_status",
-                "value": "status_healthy" if dashboard.recovery_available else "status_unavailable",
-            },
         ),
         "logout_current_url": f"/admin/confirm/logout-current/{actor.web_session_id}",
         "logout_all_url": f"/admin/confirm/logout-all/{actor.user_id}",
@@ -490,6 +467,8 @@ def page_context(
     *,
     locale: str,
     session_filters: AdminSessionFilters | None = None,
+    audit_search: str = "",
+    after: str | None = None,
 ) -> dict[str, object]:
     session_filters = session_filters or AdminSessionFilters()
     columns = _columns(surface)
@@ -502,7 +481,22 @@ def page_context(
             current=session_filters.current,
             action=session_filters.action,
         )
+    options: dict[str, object] = {}
+    if surface == "audit":
+        if audit_search:
+            query["q"] = audit_search
+        other = {"lang": "ru" if locale == "en" else "en"}
+        if audit_search:
+            other["q"] = audit_search
+        if after:
+            other["after"] = after
+        options.update(
+            audit_search=audit_search,
+            audit_older=bool(after),
+            language_url=f"/admin/audit?{urlencode(other)}",
+        )
     return {
+        **options,
         "page_title_key": f"{surface}_title",
         "page_intro_key": f"{surface}_intro",
         "notice_key": "no_secret_notice" if surface == "invitations" else None,
@@ -757,7 +751,7 @@ def _row(item: object, surface: str, *, locale: str) -> dict[str, object]:
         values = {"state": item.status}
     elif isinstance(item, AdminAuditItem):
         values = {
-            "time": format_datetime(item.occurred_at, locale),
+            "time": format_datetime(item.occurred_at, locale, seconds=True),
             "action": item.action,
             "target": item.target_type,
             "reason": item.reason_code or "—",

@@ -15,6 +15,20 @@
   {% endif %}
 </header>
 {% if notice_key %}<p class="notice" role="note">{{ t(notice_key) }}</p>{% endif %}
+{% if audit_search is defined %}
+<form method="get" action="/admin/audit" class="session-filters" role="search" aria-label="{{ t('audit_title') }}">
+  <input type="hidden" name="lang" value="{{ locale }}">
+  <div>
+    <label for="audit-search">{{ t("audit_search") }}</label>
+    <input id="audit-search" type="search" name="q" maxlength="64" autocomplete="off" spellcheck="false" value="{{ audit_search }}" placeholder="{{ t('audit_search_hint') }}">
+  </div>
+  <div class="session-filter-actions">
+    <button type="submit">{{ t("search") }}</button>
+    {% if audit_search %}<a class="button secondary" href="/admin/audit?lang={{ locale }}">{{ t("reset_filters") }}</a>{% endif %}
+  </div>
+</form>
+{% if audit_older %}<a class="health-link" href="/admin/audit?lang={{ locale }}{% if audit_search %}&amp;q={{ audit_search|urlencode }}{% endif %}">{{ t("audit_latest") }}</a>{% endif %}
+{% endif %}
 {% if session_filters %}
 <form method="get" action="/admin/sessions" class="session-filters" aria-label="{{ t('session_filters') }}">
   <input type="hidden" name="lang" value="{{ locale }}">
@@ -29,7 +43,7 @@
 </form>
 {% endif %}
 {% if rows %}
-<div class="table-scroll" tabindex="0" role="region" aria-label="{{ page_title }}">
+<div class="table-scroll" tabindex="0" role="region" aria-label="{{ t(page_title_key) }}">
 <table>
   <thead><tr>{% for column in columns %}<th scope="col">{{ t(column.label) }}</th>{% endfor %}{% if actions %}<th scope="col">{{ t("action") }}</th>{% endif %}</tr></thead>
   <tbody>
@@ -50,6 +64,7 @@
   </tbody>
 </table>
 </div>
+{% elif audit_search|default('') %}<section class="empty" aria-labelledby="empty-title"><h2 id="empty-title">{{ t("audit_empty") }}</h2></section>
 {% else %}<section class="empty" aria-labelledby="empty-title"><h2 id="empty-title">{{ t("empty_title") }}</h2><p>{{ t("empty_body") }}</p></section>{% endif %}
-{% if previous_url or next_url %}<nav class="pagination" aria-label="Pagination">{% if previous_url %}<a href="{{ previous_url }}">{{ t("previous") }}</a>{% endif %}{% if next_url %}<a href="{{ next_url }}">{{ t("next") }}</a>{% endif %}</nav>{% endif %}
+{% if previous_url or next_url %}<nav class="pagination" aria-label="{{ t('pagination') }}">{% if previous_url %}<a href="{{ previous_url }}">{{ t("previous") }}</a>{% endif %}{% if next_url %}<a href="{{ next_url }}">{{ t("next") }}</a>{% endif %}</nav>{% endif %}
 {% endblock %}

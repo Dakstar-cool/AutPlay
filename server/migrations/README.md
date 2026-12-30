@@ -1,7 +1,7 @@
 # PostgreSQL migrations for Sona 1.1.12
 
-The single Alembic head is [`0100_diagnostic_history`](versions/0100_diagnostic_history.py).
-It follows [`0099_portable_kinds`](versions/0099_portable_kinds.py) from Sona 1.1.9.
+The single Alembic head is [`0101_admin_deletion`](versions/0101_admin_deletion.py).
+It follows [`0100_diagnostic_history`](versions/0100_diagnostic_history.py).
 The [readiness probe](../src/autplay/adapters/postgresql/readiness.py) checks the
 full revision ID. Use full IDs when inspecting the chain because two earlier
 revisions share the `0098` prefix.
@@ -22,14 +22,12 @@ uv run --project server --frozen alembic -c server/alembic.ini heads
 uv run --project server --frozen alembic -c server/alembic.ini current
 ```
 
-For a 1.1.10 or 1.1.11 installation already on `0100_diagnostic_history`, verify the
-existing tables and preserve their rows. No further migration is required.
-
-For the 1.1.9 rehearsal, confirm `0099_portable_kinds` and run the following
-against that same isolated copy with writers still stopped.
+Confirm the starting revision on the isolated copy. Sona 1.1.9 uses
+[`0099_portable_kinds`](versions/0099_portable_kinds.py). Sona 1.1.10, 1.1.11 and
+earlier builds of 1.1.12 use `0100_diagnostic_history`. Keep writers stopped.
 
 ```sh
-uv run --project server --frozen alembic -c server/alembic.ini upgrade 0100_diagnostic_history
+uv run --project server --frozen alembic -c server/alembic.ini upgrade 0101_admin_deletion
 uv run --project server --frozen alembic -c server/alembic.ini current
 ```
 
@@ -40,7 +38,15 @@ account, queue and Vault state with the recorded baseline. After starting the ma
 [connection history](../../docs/operations/OBSERVABILITY.md#connection-history-in-1110)
 with and without the Android version header.
 
-Downgrading this revision drops both tables. A 1.1.9 image requires 0099.
+Revision 0101 records the previous account status only for `admin-v1` deletion
+requests. Verify that existing device requests retain their original evidence
+and that the owner can cancel an administrative request before the 720-hour
+deadline. Cancellation requires a fresh web decision by the active owner.
+The same private purge process applies after the deadline.
+
+Downgrade to 0100 refuses to discard any retained administrative decision,
+including cancelled requests. Downgrading 0100 drops both diagnostic tables.
+A 1.1.9 image requires 0099.
 Follow the recovery procedure for the actual schema and retained data. Never downgrade a live
 database to make an older worker start.
 

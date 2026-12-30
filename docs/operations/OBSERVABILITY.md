@@ -15,7 +15,47 @@ Labels are bounded. Room/user/device/Recording identifiers, tokens, URLs, paths 
 forbidden as metric labels. Structured logs use sanitized request IDs and the existing recursive
 redaction boundary.
 
+## Owner directory
+
+Open **Users** to search by part of a login or by account UUID. Counts cover
+the whole directory. Select a role and state to narrow the results. Each
+account shows devices and trust, active sessions, effective limits and up to
+eight recent decisions by the signed-in owner. The individual quota link
+appears only for accounts the existing quota policy lets that owner edit.
+
+End a session to require sign-in again. Unlink a device to close its sessions
+and revoke trusted reenrollment. Suspend an account to stop access temporarily.
+Disabling an account also removes its social connections. For full erasure,
+follow [administrative deletion](../design/AutPlay_Account_Deletion_Contract_v1.md#administrative-deletion).
+Check **Pending deletion** for deadlines, including requests made in the app.
+If a deadline has passed, check the CPU worker, outstanding work and holds.
+The worker uses the independent deletion ledger during purge and restore.
+
+## Investigating a connection error
+
+Select **Investigate error** from the overview or open a result in connection
+history. The selected reason shows a short check and links to tools enabled for
+the current role. Aggregated reports contain no account identifier. Verify the
+account with the person reporting the issue before changing access. Opening a
+diagnostic link only reads data. Actions retain their own confirmation and audit
+rules. Admin Web accepts no arbitrary commands or executable scripts.
+
 ## Authenticated Web Admin health cards
+
+The dashboard at `/admin/` shows API, PostgreSQL, CPU worker, Vault and the job
+queue. The update time is local to the browser. **Server details** contains the
+build, capability revision and configured addresses. The dashboard does not poll
+the backup agent. Existing backup schedules are independent of this view.
+
+Open **Administrative audit** to search actions you performed and events targeting
+your account. The search matches part of an action code, target type or reason
+code, ignoring case. For example, enter `web.login` to find browser login events.
+It applies before pagination. Use **Latest events** to return to the newest matches.
+Only enter event codes in the search box. The search term appears in the page URL.
+
+Use **Jobs** to inspect progress and open the waiting queue. **Music and transfers**
+contains the track title and artist normalization control. **Music acquisition**
+contains the single-track form when the acquisition agent is configured.
 
 The CPU process publishes its latest observation every five seconds in `jobs.worker_health`
 (migration `0062_cpu_worker_health`). One row per personal server bounds retention. A new reporting
@@ -95,6 +135,9 @@ original status and is counted as interrupted.
 
 The **Connection history** link opens `/admin/connection-history` for OWNER and ADMIN
 sessions. The older `/admin/diagnostics` link still redirects to the audit log.
+Choose **Errors only** to exclude successful requests and sign-in probes from both
+the chart and the table. Select a row's result to inspect matching events for that
+source, stage and version. The dashboard links directly to the last seven days of errors.
 Select the last 7 or 30 days, source, app version, stage and result. Daily totals use
 UTC. Individual timestamps use browser time. Each row groups a source, version,
 stage, reason and status. Totals include all matching rows even when the table

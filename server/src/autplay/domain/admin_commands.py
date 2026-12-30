@@ -19,6 +19,9 @@ QUEUE_CANCELLABLE_TYPES = frozenset(
     }
 )
 MANAGED_DEVICE_REVOKED = "web.managed_device_revoked"
+MANAGED_SESSION_REVOKED = "web.managed_session_revoked"
+MANAGED_BROWSER_SESSION_REVOKED = "web.managed_browser_session_revoked"
+MANAGED_SESSIONS_REVOKED = "web.managed_sessions_revoked"
 MANAGED_ACCOUNT_DISABLED = "web.managed_account_disabled"
 MANAGED_ACCOUNT_SUSPENDED = "web.managed_account_suspended"
 MANAGED_ACCOUNT_RESTORED = "web.managed_account_restored"
@@ -57,7 +60,9 @@ class AdminCommand:
             raise ValueError("request_sha256 must contain 32 bytes")
         if self.reason_code is not None and not 1 <= len(self.reason_code) <= 64:
             raise ValueError("reason_code must contain 1..64 characters")
-        if self.expected_account_version is not None and self.expected_account_version < 1:
+        if self.expected_account_version is not None and (
+            type(self.expected_account_version) is not int or self.expected_account_version < 1
+        ):
             raise ValueError("expected_account_version must be positive")
 
 

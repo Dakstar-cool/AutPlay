@@ -9,6 +9,7 @@
   <div><h1>{{ t("trusted_devices_title") }}</h1><p class="page-summary">{{ t("trusted_devices_intro") }}</p></div>
 </header>
 {% if items %}
+{% set state = "lang=" ~ locale ~ "&sort=" ~ sort_key ~ "&direction=" ~ sort_direction %}
 <nav class="trusted-device-sort" aria-label="{{ t('sort_devices') }}">
   <span>{{ t('sort_by') }}</span>{{ sort_link('name', 'name') }}{{ sort_link('connected_at', 'connected_at') }}
 </nav>
@@ -43,18 +44,21 @@
         {% set block_action = 'unblock' if item.blocked else 'block' %}
         {% set block_label = 'unblock_trusted_device' if item.blocked else 'block_trusted_device' %}
         {% set block_consequence = 'unblock_future_admission_consequence' if item.blocked else 'block_future_admission_consequence' %}
-        <form method="post" action="/admin/trusted-devices/{{ item.key_reference }}/{{ block_action }}">
+        <form method="post" action="/admin/trusted-devices/{{ item.key_reference }}/{{ block_action }}?{{ state }}">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input type="hidden" name="operation_id" value="{{ operations[item.key_reference|string][block_action] }}">
           <p class="visually-hidden" id="trusted-device-{{ device_index }}-block">{{ t(block_consequence) }}</p>
           <button class="secondary" type="submit" title="{{ t(block_consequence) }}" aria-describedby="trusted-device-{{ device_index }}-block">{{ t(block_label) }}</button>
         </form>
-        <form method="post" action="/admin/trusted-devices/{{ item.key_reference }}/revoke-and-remove">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <input type="hidden" name="operation_id" value="{{ operations[item.key_reference|string]['revoke-and-remove'] }}">
-          <p class="visually-hidden" id="trusted-device-{{ device_index }}-delete">{{ t('revoke_and_remove_consequence') }}</p>
-          <button class="secondary danger-outline" type="submit" title="{{ t('revoke_and_remove_consequence') }}" aria-describedby="trusted-device-{{ device_index }}-delete">{{ t('delete_trusted_device') }}</button>
-        </form>
+        <details>
+          <summary class="button secondary danger-outline" aria-describedby="trusted-device-{{ device_index }}">{{ t('delete_trusted_device') }}</summary>
+          <form method="post" action="/admin/trusted-devices/{{ item.key_reference }}/revoke-and-remove?{{ state }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="operation_id" value="{{ operations[item.key_reference|string]['revoke-and-remove'] }}">
+            <p class="field-help" id="trusted-device-{{ device_index }}-delete">{{ t('revoke_and_remove_consequence') }}</p>
+            <button class="danger" type="submit" aria-describedby="trusted-device-{{ device_index }}-delete">{{ t('revoke_and_remove') }}</button>
+          </form>
+        </details>
       </div>
     </td>
   </tr>
@@ -63,6 +67,6 @@
 </table>
 </div>
 {% else %}
-<section class="empty"><h2>{{ t("empty_title") }}</h2><p>{{ t("empty_body") }}</p></section>
+<section class="empty"><h2>{{ t("trusted_devices_empty") }}</h2><a class="button" href="/admin/connection-requests?lang={{ locale }}">{{ t("connection_setup_title") }}</a></section>
 {% endif %}
 {% endblock %}

@@ -200,7 +200,17 @@ local finalizer passed.
 
 <a id="upgrade-1112"></a>
 
-## Upgrading from 1.1.11 to 1.1.12
+## Admin Web revision after the original 1.1.12 build
+
+Check the head packaged with the approved Sona build. The original `v1.1.12`
+tag uses `0100_diagnostic_history`. Builds with administrative account deletion
+require [0101](../../server/migrations/README.md). Rehearse the migration and a
+verified restore in isolation, then stop writers and migrate before starting
+the matching services. Preserve the independent privacy ledger outside the
+database backup. Check readiness and the owner directory with a test account.
+Use a forward fix if an administrative request has already been recorded.
+
+## Upgrading from 1.1.11 to the original 1.1.12 build
 
 The [release notes](../release/RELEASE_NOTES_1.1.12.md) cover Android build 61
 and Sona for Linux x86-64. Both databases keep their existing schemas. Record

@@ -337,3 +337,70 @@ def test_account_header_sort_spans_pages_and_retains_search(
                 assert "q=%40zulu" in filtered.text
         latest = client.get("/admin/users?sort=created&order=desc")
         assert latest.text.index("@zulu") < latest.text.index("@alpha")
+
+        # A filter change restarts paging. The previous page, account links and
+        # language switch must keep all selected filters on subsequent pages.
+        criteria = "role=USER&status=ACTIVE&sort=identity&order=asc"
+        suffix = criteria.replace("&", "&amp;")
+        query = f"/admin/users?lang=ru&{criteria}"
+        result = client.get(query)
+        assert result.status_code == 200 and "@omega" not in result.text
+        assert f'{suffix}&amp;after={oldest}" rel="next"' in result.text
+        result = client.get(f"{query}&after={oldest}")
+        assert "@zulu" in result.text and "@alpha" not in result.text
+        assert f'{suffix}&amp;before={newest}" rel="prev"' in result.text
+        assert f'/admin/users?lang=en&amp;{suffix}&amp;after={oldest}"' in result.text
+        assert f'/admin/users/{newest}?lang=ru&amp;{suffix}&amp;after={oldest}"' in result.text
+        assert '/admin/users?lang=ru&amp;sort=identity&amp;order=asc"' in result.text
+        assert "role=USER&amp;status=ACTIVE&amp;sort=created&amp;order=desc" in result.text
+        previous = client.get(f"{query}&before={newest}")
+        assert previous.text.index("@alpha") < previous.text.index("@beta")
+        assert "@zulu" not in previous.text and 'rel="prev"' not in previous.text
+
+        matches = client.get("/admin/users?q=%40A&role=USER&status=ACTIVE")
+        assert "@alpha" in matches.text and "@beta" in matches.text
+        assert "@omega" not in matches.text and "@zulu" not in matches.text
+        for invalid in (
+            "role=ROOT",
+            "role=ADMIN&role=USER",
+            "status=DELETED",
+            "status=ACTIVE&status=ACTIVE",
+            "q=abc&q=def",
+            "before=bad",
+            f"before={middle}&after={oldest}",
+        ):
+            assert client.get(f"/admin/users?{invalid}").status_code == 400
+
+
+def test_directory_counts_ignore_cursors_and_search_treats_wildcards_literally(
+    policy: PolicyHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("autplay.adapters.postgresql.admin_users._PAGE_SIZE", 1)
+    with policy.sessions.begin() as session:
+        for login, status in (
+            ("night_one", "ACTIVE"),
+            ("night_two", "ACTIVE"),
+            ("nightowl", "SUSPENDED"),
+            ("other", "DISABLED"),
+        ):
+            account = UserAccountRow(
+                user_id=uuid4(), role="USER", status=status, display_name="Test"
+            )
+            session.add(account)
+            session.flush()
+            session.add(PublicIdRegistrationRow(user_id=account.user_id, public_id=login))
+    directory = SqlAlchemyAdminUsers(policy.sessions)
+    page = directory.page(policy.actor, identity="@IGHt_", role="USER")
+    assert dict(page.status_totals) == {
+        "ACTIVE": 3,
+        "SUSPENDED": 1,
+        "DISABLED": 1,
+    }
+    assert page.matched == 2 and len(page.accounts) == 1 and page.next_after
+    older = directory.page(policy.actor, page.next_after, identity="_")
+    assert older.matched == 2 and len(older.accounts) == 1 and older.next_after is None
+    assert older.accounts != page.accounts
+    assert directory.page(policy.actor, identity="%").matched == 0
+    assert directory.page(policy.actor, identity="@").matched == 0
+    assert directory.page(policy.actor, identity="night", status="SUSPENDED").matched == 1
+    assert directory.page(policy.actor, role="ADMIN").matched == 0

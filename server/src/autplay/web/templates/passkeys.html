@@ -2,7 +2,8 @@
 {% block head %}<script src="/admin/static/passkeys-v1.js" defer></script>{% endblock %}
 {% block content %}
 <header class="page-heading"><div><h1>{{ t("nav_passkeys") }}</h1><p class="page-summary">{{ t("passkey_intro") }}</p></div></header>
-<form data-passkey="register" data-error="{{ t('passkey_error') }}" data-unsupported="{{ t('passkey_unsupported') }}">
+<noscript><p class="notice">{{ t('passkey_script_required') }}</p></noscript>
+<form method="post" class="section-card" data-passkey="register" data-error="{{ t('passkey_error') }}" data-unsupported="{{ t('passkey_unsupported') }}">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <input type="hidden" name="operation_id" value="{{ operation_id }}">
   <label for="passkey-label">{{ t("passkey_label") }}</label>
@@ -25,7 +26,7 @@
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="operation_id" value="{{ revoke_operations[key.passkey_id] }}">
         <button class="danger" type="submit">{{ t("passkey_confirm_remove") }}</button>
-        <p data-passkey-status role="status"></p>
+        <p data-form-status role="status"></p>
       </form>
     </details>
     {% endif %}

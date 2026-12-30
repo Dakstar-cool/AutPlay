@@ -7,7 +7,7 @@ Use the [deployment guide](../../docs/operations/DEPLOYMENT.md) for a persistent
 
 | Component | Check before opening traffic |
 | --- | --- |
-| PostgreSQL and Vault | Rehearse a [verified restore](../../docs/operations/BACKUP_RESTORE.md#isolated-restore) and the [migration from 0099](../../server/migrations/README.md). Keep an existing `0100_diagnostic_history` database intact. |
+| PostgreSQL and Vault | Rehearse a [verified restore](../../docs/operations/BACKUP_RESTORE.md#isolated-restore) and the [migration to 0101](../../server/migrations/README.md). Preserve diagnostic history and the separate deletion ledger. |
 | API, Admin Web and Stream | Test My Wave with a large library and check playback with the earlier client. Keep [connection history](../../docs/operations/OBSERVABILITY.md#connection-history-in-1110) confined to the administrative API. |
 | Shared acquisition | Update the [agent, launcher, downloader image and bridge](../../docs/operations/SHARED_ACQUISITION.md#перед-обновлением) from the same commit. Preserve the existing queue and receipts. |
 | Optional GPU processes | Match the server revision and migration head. [QA167](../../docs/operations/QA167_VAULT.md) runs independently of the optional CLAP worker. |

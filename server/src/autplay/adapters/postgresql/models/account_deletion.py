@@ -57,10 +57,10 @@ class AccountDeletionRequestRow(Base):
     identity_epoch: Mapped[int] = mapped_column(BigInteger)
     identity_thumbprint_sha256: Mapped[bytes] = mapped_column(BYTEA)
     request_sha256: Mapped[bytes] = mapped_column(BYTEA)
-    actor_device_id: Mapped[UUID] = mapped_column(ForeignKey("account.device.device_id"))
-    actor_public_key_spki: Mapped[bytes] = mapped_column(BYTEA)
-    code_generation: Mapped[int] = mapped_column(BigInteger)
-    code_verifier_sha256: Mapped[bytes] = mapped_column(BYTEA)
+    actor_device_id: Mapped[UUID | None] = mapped_column(ForeignKey("account.device.device_id"))
+    actor_public_key_spki: Mapped[bytes | None] = mapped_column(BYTEA)
+    code_generation: Mapped[int | None] = mapped_column(BigInteger)
+    code_verifier_sha256: Mapped[bytes | None] = mapped_column(BYTEA)
     authority_generation: Mapped[int] = mapped_column(BigInteger)
     requested_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
     cancel_before: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
@@ -72,6 +72,7 @@ class AccountDeletionRequestRow(Base):
     purge_started_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     contract_version: Mapped[str] = mapped_column(Text, server_default=text("'v1'"))
     platform: Mapped[str | None] = mapped_column(Text)
+    admin_previous_status: Mapped[str | None] = mapped_column(Text)
     __table_args__ = (
         ForeignKeyConstraint(
             ["user_id", "actor_device_id"],
@@ -79,8 +80,16 @@ class AccountDeletionRequestRow(Base):
             name="deletion_request_actor_fkey",
         ),
         CheckConstraint(
-            "(contract_version='v1' AND platform IS NULL) OR "
-            "COALESCE((contract_version='v2' AND platform IN ('ANDROID','MACOS')),false)",
+            "(((contract_version='v1' AND platform IS NULL) OR "
+            "COALESCE((contract_version='v2' AND platform IN ('ANDROID','MACOS')),false)) "
+            "AND admin_previous_status IS NULL "
+            "AND actor_device_id IS NOT NULL AND actor_public_key_spki IS NOT NULL "
+            "AND code_generation IS NOT NULL AND code_verifier_sha256 IS NOT NULL) "
+            "OR (contract_version='admin-v1' AND platform IS NULL "
+            "AND admin_previous_status IS NOT NULL "
+            "AND admin_previous_status IN ('ACTIVE','SUSPENDED','DISABLED') "
+            "AND actor_device_id IS NULL AND actor_public_key_spki IS NULL "
+            "AND code_generation IS NULL AND code_verifier_sha256 IS NULL)",
             name="deletion_request_v2_check",
         ),
         CheckConstraint(

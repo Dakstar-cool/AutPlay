@@ -15,7 +15,7 @@ from sqlalchemy.exc import (
     TimeoutError,
 )
 
-EXPECTED_MIGRATION_HEAD: Final = "0100_diagnostic_history"
+EXPECTED_MIGRATION_HEAD: Final = "0101_admin_deletion"
 
 
 @dataclass(frozen=True, slots=True)

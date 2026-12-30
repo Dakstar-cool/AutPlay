@@ -36,6 +36,7 @@ from autplay.adapters.postgresql.sync_binding_v2 import BindingDatabaseRuntime
 from autplay.adapters.postgresql.wave_answers import WaveAnswers
 from autplay.adapters.public_music_search import MusicBrainzDiscoveryProvider
 from autplay.application.acquisition_control import AcquisitionControlService
+from autplay.application.admin_deletion import AdminDeletionService
 from autplay.application.artist_release_index import ArtistReleaseIndex
 from autplay.application.artist_subscriptions import ArtistSubscriptions
 from autplay.application.auth import AuthService
@@ -888,11 +889,19 @@ def create_app(
                 )
             )
         admin_sessions = sessionmaker(engine, expire_on_commit=False)
+        deletion_evidence.configure(admin_sessions)
         admin_commands = build_admin_command_service(engine)
         app.include_router(
             create_admin_users_router(
                 web=web,
                 directory=SqlAlchemyAdminUsers(admin_sessions),
+                deletion=AdminDeletionService(
+                    admin_sessions,
+                    deletion_evidence.ledger,
+                    accept_requests=resolved_settings.account_deletion_enabled,
+                )
+                if resolved_settings.privacy_ledger_path is not None
+                else None,
                 commands=admin_commands,
                 renderer=admin_renderer or AdminTemplateRenderer(),
                 origin=origin,
@@ -950,7 +959,6 @@ def create_app(
                 passkeys_enabled=passkeys is not None,
                 users_enabled=True,
                 quotas_enabled=resource_io is not None,
-                backups=backups,
                 vault_low_disk_bytes=resolved_settings.vault_low_disk_bytes,
                 metrics=runtime_metrics,
                 diagnostic_store=diagnostic_store,

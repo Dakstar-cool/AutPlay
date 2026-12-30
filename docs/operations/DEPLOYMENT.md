@@ -1,5 +1,11 @@
 # Production Deployment Boundary
 
+## Sona with administrative account deletion
+
+For builds containing `0101_admin_deletion`, follow the [Admin Web migration
+procedure](CI_RELEASE.md#admin-web-revision-after-the-original-1112-build).
+Preserve the independent ledger and verify the worker can finish due purges.
+
 ## Android and Sona 1.1.12
 
 Follow the [1.1.11 → 1.1.12 procedure](CI_RELEASE.md#upgrade-1112) and
@@ -8,7 +14,7 @@ recovery generation, immutable artifacts and acceptance results for each target.
 
 | Component | Update in place | Check before resuming use |
 | --- | --- | --- |
-| Sona 1.1.11 | Deploy the 1.1.12 Linux x86-64 CPU image for API, Web Admin, Stream and workers. Keep the single head `0100_diagnostic_history` without migration. | Verify readiness, retained data and history, sync, playback permissions and [shared acquisition](SHARED_ACQUISITION.md#перед-обновлением) if enabled. |
+| Sona 1.1.11 | Deploy the 1.1.12 Linux x86-64 CPU image for API, Web Admin, Stream and workers. The original tag keeps `0100_diagnostic_history`. Builds with administrative deletion require `0101_admin_deletion`. | Verify readiness, retained data and history, sync, playback permissions and [shared acquisition](SHARED_ACQUISITION.md#перед-обновлением) if enabled. |
 | Android 1.1.11 | Install the signed `app.autplay` build 61 over build 60 with the same signer. Keep Room 37 and all application data. | Compare profile, library, downloads, playback position and queue. Check restart, offline access and sync. |
 
 Test the server first with the previous Android client. Compare first and

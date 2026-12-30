@@ -3,6 +3,6 @@
 <section class="empty" aria-labelledby="quota-error-title">
   <h1 id="quota-error-title">{{ t("nav_quotas") }}</h1>
   <p role="alert">{{ t(error_key) }}</p>
-  <a class="button" href="/admin/quotas?lang={{ locale }}">{{ t("quota_back") }}</a>
+  <a class="button" href="{{ editor_path }}?lang={{ locale }}">{{ t("quota_override" if account_editor else "quota_back") }}</a>
 </section>
 {% endblock %}

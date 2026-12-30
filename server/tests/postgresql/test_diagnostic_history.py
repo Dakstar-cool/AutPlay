@@ -52,6 +52,12 @@ def test_history_report_groups_filters_and_utc_days(engine: Engine) -> None:
     assert report.daily == (("2026-01-01", 4, 4), ("2026-01-02", 108, 6))
     assert report.rows[0] == replace(_API, count=7, last_second=26, max_ms=510)
     assert store.recent() == (report.rows[0], _PHONE)
+    failures = store.report(DiagnosticFilter(reason="errors"))
+    assert (failures.total, failures.errors, failures.groups) == (10, 10, 3)
+    assert failures.daily == (("2026-01-01", 4, 4), ("2026-01-02", 6, 6))
+    assert {row.reason for row in failures.rows} == {"expired", "auth", "dns"}
+    assert store.report(DiagnosticFilter(reason="errors", stage="login")).rows == (_PHONE,)
+    assert store.report(DiagnosticFilter(reason="login_probe")).total == 2
     assert store.report(DiagnosticFilter(days=30)).total == 114
     selected = store.report(
         DiagnosticFilter(source="android", stage="login", reason="dns", version="1.1.9")
@@ -119,6 +125,7 @@ def test_failed_batch_neither_counts_nor_consumes_receipt(engine: Engine) -> Non
         replace(_PHONE, version="1.01.9"),
         replace(_PHONE, stage="unexpected"),
         replace(_PHONE, reason="unexpected"),
+        replace(_PHONE, reason="errors"),
         replace(_PHONE, status=403),
     ):
         with pytest.raises(IntegrityError):

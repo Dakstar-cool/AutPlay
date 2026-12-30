@@ -14,7 +14,6 @@ from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 
-from autplay.application.backup_control import BackupControlService
 from autplay.application.follow_admin import FollowAdmin
 from autplay.application.follow_policy import FollowPolicy
 from autplay.application.sona_collection import SonaCollectionService
@@ -91,6 +90,7 @@ class AdminViewsHttp(Protocol):
         limit: int = 100,
         after: str | None = None,
         session_filters: AdminSessionFilters | None = None,
+        audit_search: str = "",
         hide_completed: bool = False,
     ) -> AdminPage: ...
     def status(self, actor: WebActor, surface: str) -> object: ...
@@ -271,7 +271,6 @@ def create_admin_web_router(
     passkeys_enabled: bool = False,
     users_enabled: bool = False,
     quotas_enabled: bool = False,
-    backups: BackupControlService | None = None,
     vault_low_disk_bytes: int = 0,
     metrics: RuntimeMetrics | None = None,
     metrics_peers: ApiMetricsPeers | None = None,
@@ -286,7 +285,11 @@ def create_admin_web_router(
         return navigation(
             surface,
             discovery_enabled=discovery_enabled,
-            acquisition_enabled=acquisition_enabled,
+            acquisition_enabled=acquisition_enabled and actor.role is AccountRole.OWNER,
+            history_enabled=diagnostic_store is not None
+            and actor.role in {AccountRole.OWNER, AccountRole.ADMIN},
+            collection_enabled=sona_collection is not None,
+            admission_enabled=device_admission is not None,
             artist_releases_enabled=follow_admin is not None,
             discovery_automation_enabled=discovery_automation_enabled,
             passkeys_enabled=passkeys_enabled,
@@ -339,6 +342,10 @@ def create_admin_web_router(
     @router.get("/static/admin-v2.css")
     def static_css_v2() -> Response:
         return stylesheet("admin-v2.css")
+
+    @router.get("/static/users-v1.css")
+    def static_users() -> Response:
+        return stylesheet("users-v1.css")
 
     @router.get("/static/diagnostics-v1.css")
     def static_diagnostics() -> Response:
@@ -561,7 +568,7 @@ def create_admin_web_router(
                 "diagnostics.html",
                 request,
                 authenticated=True,
-                navigation=admin_navigation("dashboard", actor),
+                navigation=admin_navigation("connection-history", actor),
                 page_title="История подключений" if locale == "ru" else "Connection history",
                 language_url=f"/admin/connection-history?{language_query}",
                 filters=filters,
@@ -603,36 +610,14 @@ def create_admin_web_router(
                 traffic, missing_metrics_peers = metrics_peers.read()
             elif metrics is not None:
                 traffic = metrics.api_history()
-        backup_at = None
-        backup_error = False
-        if backups is not None and actor.role is AccountRole.OWNER:
-            try:
-                backup_at = backups.last_successful_backup_at(actor)
-            except WebAdminError:
-                backup_error = True
-        name_status = None
-        can_normalize = name_jobs is not None and actor.role == AccountRole.OWNER
-        if not health_only and name_jobs is not None:
-            try:
-                name_status = name_jobs.latest()
-            except SQLAlchemyError:
-                name_status = {"state": "UNAVAILABLE"}
-                can_normalize = False
         value = response(
             render(
                 "dashboard_live.html" if health_only else "dashboard.html",
                 request,
                 authenticated=True,
                 navigation=admin_navigation("dashboard", actor),
-                discovery_enabled=discovery_enabled,
                 web_origin=origin,
                 mobile_api_origin=mobile_api_origin,
-                name_status=name_status,
-                can_normalize=can_normalize,
-                can_download=acquisition_enabled and actor.role == AccountRole.OWNER,
-                csrf_token=encode_request_integrity_token(authenticated.csrf),
-                normalize_operation_id=str(uuid4()),
-                download_operation_id=str(uuid4()),
                 api_traffic=api_traffic_context(traffic, locale=locale),
                 api_traffic_missing_peers=missing_metrics_peers,
                 api_traffic_combined=metrics_peers is not None,
@@ -641,9 +626,6 @@ def create_admin_web_router(
                     dashboard_value,
                     actor,
                     locale=locale,
-                    backups_configured=backups is not None,
-                    backup_at=backup_at,
-                    backup_error=backup_error,
                     vault_low_disk_bytes=vault_low_disk_bytes,
                 ),
             )
@@ -684,7 +666,7 @@ def create_admin_web_router(
             request.query_params.get("lang"), request.headers.get("accept-language")
         )
         return apply_admin_security_headers(
-            RedirectResponse(f"/admin/?lang={locale}#music-operations", status_code=303)
+            RedirectResponse(f"/admin/music?lang={locale}#music-operations", status_code=303)
         )
 
     @router.head("/", include_in_schema=False)
@@ -1135,6 +1117,20 @@ def create_admin_web_router(
             cookies.set_session(value, authenticated.rotated_bearer.decode(), max_age=1800)
         return value
 
+    def admission_redirect(request: Request, path: str) -> Response:
+        # Carry only validated display preferences, never admission data, across the POST.
+        params = request.query_params
+        state = {}
+        if params.get("lang") in {"en", "ru"}:
+            state["lang"] = params["lang"]
+        if path == "/admin/trusted-devices" and params.get("sort") in {"name", "connected_at"}:
+            state["sort"] = params["sort"]
+            if params.get("direction") in {"asc", "desc"}:
+                state["direction"] = params["direction"]
+        if state:
+            path += "?" + urlencode(state)
+        return apply_admin_security_headers(RedirectResponse(path, status_code=303))
+
     @router.post("/connection-requests/pending/{request_id}/{action}")
     async def connection_requests_pending_decision(
         request_id: UUID, action: str, request: Request
@@ -1175,9 +1171,7 @@ def create_admin_web_router(
             )
         except ValueError, WebAdminError:
             return error("connection_request_unavailable", 403)
-        return apply_admin_security_headers(
-            RedirectResponse("/admin/connection-requests", status_code=303)
-        )
+        return admission_redirect(request, "/admin/connection-requests")
 
     @router.post("/connection-requests/resolve")
     async def connection_requests_resolve(request: Request) -> Response:
@@ -1207,9 +1201,7 @@ def create_admin_web_router(
             )
         except ValueError, WebAdminError:
             return error("connection_request_unavailable", 403)
-        return apply_admin_security_headers(
-            RedirectResponse("/admin/connection-requests/review", status_code=303)
-        )
+        return admission_redirect(request, "/admin/connection-requests/review")
 
     @router.get("/connection-requests/review")
     def connection_requests_review(request: Request) -> Response:
@@ -1271,9 +1263,7 @@ def create_admin_web_router(
             )
         except ValueError, WebAdminError:
             return error("connection_request_unavailable", 403)
-        return apply_admin_security_headers(
-            RedirectResponse("/admin/connection-requests", status_code=303)
-        )
+        return admission_redirect(request, "/admin/connection-requests")
 
     @router.get("/trusted-devices")
     def trusted_devices(request: Request) -> Response:
@@ -1343,21 +1333,10 @@ def create_admin_web_router(
                 csrf_token=encode_request_integrity_token(authenticated.csrf),
                 operations={
                     str(item.key_reference): {
-                        action: str(uuid4())
-                        for action in (
-                            "remove-trust",
-                            "block",
-                            "unblock",
-                            "revoke-access",
-                            "revoke-and-remove",
-                        )
+                        "unblock" if item.blocked else "block": str(uuid4()),
+                        "revoke-and-remove": str(uuid4()),
                     }
                     for item in items
-                },
-                developer_operations={
-                    str(item.device_id): {action: str(uuid4()) for action in ("enable", "disable")}
-                    for item in items
-                    if item.device_id is not None
                 },
             )
         )
@@ -1406,9 +1385,7 @@ def create_admin_web_router(
             )
         except ValueError, WebAdminError:
             return error("trusted_device_unavailable", 403)
-        return apply_admin_security_headers(
-            RedirectResponse("/admin/trusted-devices", status_code=303)
-        )
+        return admission_redirect(request, "/admin/trusted-devices")
 
     @router.post("/trusted-devices/device/{device_id}/developer-mode/{action}")
     async def trusted_device_developer_mode(
@@ -1442,9 +1419,7 @@ def create_admin_web_router(
             )
         except ValueError, WebAdminError:
             return error("trusted_device_unavailable", 403)
-        return apply_admin_security_headers(
-            RedirectResponse("/admin/trusted-devices", status_code=303)
-        )
+        return admission_redirect(request, "/admin/trusted-devices")
 
     @router.get("/vault")
     def vault_page(request: Request) -> Response:
@@ -1584,6 +1559,19 @@ def create_admin_web_router(
         try:
             if surface in {"accounts", "music", "server"}:
                 context = section_context(surface, admin_navigation(surface, actor))
+                if surface == "music" and name_jobs is not None:
+                    can_normalize = actor.role is AccountRole.OWNER
+                    try:
+                        name_status = name_jobs.latest()
+                    except SQLAlchemyError:
+                        name_status = {"state": "UNAVAILABLE"}
+                        can_normalize = False
+                    context.update(
+                        name_status=name_status,
+                        can_normalize=can_normalize,
+                        csrf_token=encode_request_integrity_token(authenticated.csrf),
+                        normalize_operation_id=str(uuid4()),
+                    )
                 template = "section.html"
             elif surface in {"vault", "recovery"}:
                 context = status_context(views.status(actor, surface), surface, locale=locale)
@@ -1591,9 +1579,19 @@ def create_admin_web_router(
             else:
                 after = request.query_params.get("after")
                 session_filters = AdminSessionFilters()
+                audit_search = ""
                 hide_completed = surface == "jobs" and request.query_params.get("hide") == "1"
                 if hide_completed:
                     page_value = views.page(actor, surface, after=after, hide_completed=True)
+                elif surface == "audit":
+                    audit_search = request.query_params.get("q", "").strip()
+                    if (
+                        len(request.query_params.getlist("q")) > 1
+                        or len(audit_search) > 64
+                        or not all(c.isprintable() for c in audit_search)
+                    ):
+                        return error("invalid_request", 400)
+                    page_value = views.page(actor, surface, after=after, audit_search=audit_search)
                 elif surface == "sessions":
                     session_filters = AdminSessionFilters(
                         state=request.query_params.get("state", "all"),
@@ -1626,7 +1624,12 @@ def create_admin_web_router(
                     template = "job_queue.html"
                 else:
                     context = page_context(
-                        page_value, surface, locale=locale, session_filters=session_filters
+                        page_value,
+                        surface,
+                        locale=locale,
+                        session_filters=session_filters,
+                        audit_search=audit_search,
+                        after=after,
                     )
                     template = "table.html"
         except OperationalError:

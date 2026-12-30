@@ -257,7 +257,8 @@ def test_artist_group_renders_bounded_status_without_playlist_contents(tmp_path:
     )
     assert "Управление загрузкой" in html
     assert "First" not in html and "Second" not in html
-    assert f"/admin/acquisition/{operation_id}/pause" in html
+    assert f"/admin/acquisition/{operation_id}/pause?lang=ru" in html
+    assert f"/admin/acquisition/{operation_id}/configure?lang=ru" in html
     assert "yt_dlp" in html and "Охлаждение" in html
     assert "Отменено" in html
     assert f"/admin/acquisition/{cancelled_id}/" not in html
@@ -327,10 +328,14 @@ def test_web_track_form_requires_origin_and_csrf(tmp_path: Path) -> None:
     )
     client = TestClient(app, base_url="http://127.0.0.1:8787")
     assert client.get("/admin/acquisition").status_code == 200
+    client.headers["Accept-Language"] = "en"
     prefilled = client.get(
-        "/admin/acquisition", params={"track_artist": "A & B", "track_title": 'A "song"'}
+        "/admin/acquisition",
+        params={"lang": "ru", "track_artist": "A & B", "track_title": 'A "song"'},
     )
     assert prefilled.status_code == 200
+    for action in ("upload", "track", "artist-group", "search", "artist-search"):
+        assert f'action="/admin/acquisition/{action}?lang=ru"' in prefilled.text
     assert 'value="A &amp; B"' in prefilled.text
     assert 'value="A &#34;song&#34;"' in prefilled.text
     fields = {
@@ -345,26 +350,28 @@ def test_web_track_form_requires_origin_and_csrf(tmp_path: Path) -> None:
     denied = client.post("/admin/acquisition/track", data=fields, follow_redirects=False)
     assert denied.status_code == 400
     accepted = client.post(
-        "/admin/acquisition/track",
+        "/admin/acquisition/track?lang=ru",
         data=fields,
         headers={"Origin": "http://127.0.0.1:8787"},
         follow_redirects=False,
     )
     assert accepted.status_code == 303
+    assert accepted.headers["location"] == "/admin/acquisition?submitted=1&lang=ru"
     assert len(control.queues(actor)) == 1
     upload_fields = {key: value for key, value in fields.items() if key not in {"artist", "title"}}
     upload_fields["operation_id"] = str(uuid4())
     uploaded = client.post(
-        "/admin/acquisition/upload",
+        "/admin/acquisition/upload?lang=ru",
         data=upload_fields,
         files={"playlist": ("tracks.txt", b"Artist\tAnother\n", "text/plain")},
         headers={"Origin": "http://127.0.0.1:8787"},
         follow_redirects=False,
     )
     assert uploaded.status_code == 303
+    assert uploaded.headers["location"] == accepted.headers["location"]
     assert len(control.queues(actor)) == 2
     searched = client.post(
-        "/admin/acquisition/search",
+        "/admin/acquisition/search?lang=ru",
         data={
             "csrf_token": fields["csrf_token"],
             "operation_id": str(uuid4()),
@@ -373,8 +380,10 @@ def test_web_track_form_requires_origin_and_csrf(tmp_path: Path) -> None:
         headers={"Origin": "http://127.0.0.1:8787"},
     )
     assert searched.status_code == 200 and "Artist" in searched.text
+    assert '<td data-label="Исполнитель">' in searched.text and "<td>" not in searched.text
+    assert 'action="/admin/acquisition/selection?lang=ru"' in searched.text
     artist_results = client.post(
-        "/admin/acquisition/artist-search",
+        "/admin/acquisition/artist-search?lang=ru",
         data={
             "csrf_token": fields["csrf_token"],
             "operation_id": str(uuid4()),
@@ -384,8 +393,9 @@ def test_web_track_form_requires_origin_and_csrf(tmp_path: Path) -> None:
     )
     assert artist_results.status_code == 200
     assert 'name="selection"' in artist_results.text
+    assert 'action="/admin/acquisition/selection?lang=ru"' in artist_results.text
     selected = client.post(
-        "/admin/acquisition/selection",
+        "/admin/acquisition/selection?lang=ru",
         data={
             "csrf_token": fields["csrf_token"],
             "operation_id": str(uuid4()),
@@ -398,6 +408,8 @@ def test_web_track_form_requires_origin_and_csrf(tmp_path: Path) -> None:
         follow_redirects=False,
     )
     assert selected.status_code == 303 and len(control.queues(actor)) == 3
+    assert selected.headers["location"] == accepted.headers["location"]
+    assert '<html lang="ru">' in client.get(selected.headers["location"]).text
 
 
 def test_catalogue_handoff_preserves_long_track_reference() -> None:

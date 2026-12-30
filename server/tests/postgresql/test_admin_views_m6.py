@@ -147,6 +147,10 @@ def test_owner_scope_cursor_sessions_audit_and_vault_are_bounded(
             second = views.devices(actor, limit=2, after=first.next_after)
             sessions = views.sessions(actor, limit=10)
             audit = views.audit(actor, limit=10)
+            for term in ("WEB.test", "device", "safe_reason"):
+                assert views.audit(actor, limit=10, search=term) == audit
+            for term in ("%", "safe_reaso_", "unrelated"):
+                assert not views.audit(actor, limit=10, search=term).items
             vault = views.vault(actor)
             confirmation = views.confirmation_target(actor, "device", owner_devices[0])
             with pytest.raises(WebAdminError, match="forbidden"):

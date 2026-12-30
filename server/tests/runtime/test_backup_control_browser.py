@@ -15,7 +15,7 @@ from autplay.entrypoints.backup_control_http import create_backup_control_router
 from autplay.web.renderer import AdminTemplateRenderer
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Page, expect, sync_playwright
 
 
 class _Web:
@@ -127,7 +127,7 @@ def test_backup_control_is_responsive_localized_and_keyboard_accessible(
                 page.locator(
                     "link[rel='stylesheet'][href^='/admin/static/admin-v2.css']"
                 ).get_attribute("href")
-                == "/admin/static/admin-v2.css?v=17"
+                == "/admin/static/admin-v2.css?v=18"
             )
             _assert_no_horizontal_overflow(page)
             assert page.locator("select").evaluate_all(
@@ -156,6 +156,21 @@ def test_backup_control_is_responsive_localized_and_keyboard_accessible(
             assert page.locator("form[action^='/admin/recovery/request'] button").is_enabled()
             page.locator("#backup-schedule-mode").select_option("automatic")
             assert page.locator("[data-backup-automatic-schedule]").is_visible()
+            hour = page.locator("#backup-schedule-hour")
+            hour.fill("99")
+            assert not hour.evaluate("input => input.validity.valid")
+            page.locator("#backup-schedule-mode").select_option("manual")
+            assert hour.evaluate("input => input.validity.valid")
+            page.locator("form[action^='/admin/recovery/policy'] button").press("Enter")
+            status = page.locator("main > .notice[role=status]")
+            expect(status).to_have_text("Настройки резервного копирования сохранены.")
+            saved = backups.snapshot(actor).policy
+            assert saved and saved.schedule_mode == "manual" and saved.schedule_hour is None
+            run = page.locator("form[action^='/admin/recovery/request'] button")
+            run.press("Enter")
+            expect(status).to_have_text("Запрос на резервное копирование создан.")
+            expect(run).to_be_disabled()
+            expect(page.locator("meta[http-equiv=refresh]")).to_have_count(0)
             browser.close()
     finally:
         server.should_exit = True

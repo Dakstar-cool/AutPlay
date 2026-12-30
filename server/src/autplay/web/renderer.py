@@ -15,20 +15,21 @@ from markupsafe import Markup
 SUPPORTED_LOCALES: Final = ("en", "ru")
 STATIC_ASSET_DIGESTS: Final = {
     "game-mode-v1.css": "4b2fc0bace02050d4680d16fb5b8bac1547f6bc30404a49159cae534f7155e8a",
-    "game-mode-v1.js": "38d1f512d6be80635b77100ecf1e493e3418500330fbd4fd1341247a800f0d71",
+    "game-mode-v1.js": "a4b35fa69c328a46885609edf5570513954bffaf97ecba0b925350778896dd9c",
     "dispatch-status-v1.js": "8354a19c5be3b0a19e91bd2ca4c0c1fc3816ddddc2cdc75057ec3200963912dd",
     "admin-local-time-v1.js": "7d71fb9042df0b02d6566ff8381a4145aad696eae30ce4355a5f4215e6a71723",
     "vault-disk-v1.css": "8da59cf38522c55e64bc04b1a47c27845c1abaaac3c8e8a2e762214907cf5c0c",
     "vault-v1.js": "ffd036c58086c095206173342269a616a2911702ef4146ebbe294752c067b7f3",
     "vault-v1.css": "60447f7eb6401441d1144e1759774fc90512cc2350bce9219a92bd111775288f",
-    "dashboard-health-v1.js": "b380f92ce2193f2fbf671f64eb19c3f804d5691d40b1a4a13cdc15859ab968e3",
-    "diagnostics-v1.css": "e2eb6646af97cc69eea31156e1f00e3fb02dfb912c90019628eb9fd47d7c0f57",
-    "pending-devices-v1.js": "90452832f3611ee128c4c1d2cb27ba78813cf9cd0e318d3a308e5aa576eab405",
+    "dashboard-health-v1.js": "cdb8a71622de2646f462e5102efed594a9dd517841ae359cda06252ab587739e",
+    "diagnostics-v1.css": "124dbadc63d6fd92567c0cb2faf20097776497f295f3b4674a24767b4bed3abd",
+    "pending-devices-v1.js": "4abff1406a26b159375f56ba653f0bd8990717917e08d5ed3417ad1ccd406739",
     "server-connection-v1.js": "49c106551e5f5cbafbbf070e21a28953d60606203b0bf0240e273b852cffd7f7",
     "qrcodegen-v1.js": "2511bc17f40a3c41d4a0578995db956b38997334d3d20113a5d4dc5c49c69480",
-    "admin-forms-v1.js": "c3c645473afda5d51320ed3108279e513d17cd5c43b3d43436a4926ed6d5674e",
+    "admin-forms-v1.js": "9e35506dcb68549e9b55f4d2f471aa29d7ef9a9c5fd5d62c6fc1d257afd33d6f",
     "admin-v1.css": "b3c13018b1db8ec4c083b6f708ce473b1bf18aec620f73df81f7cbfc27d6b9ec",
-    "admin-v2.css": "e8b506f757b2ee12ba52e15a4f9cab37a721be5ada9a0e6ce056109116f6c7f2",
+    "users-v1.css": "d62640916910f57d5a3ddd706cbe46b18fbfc885f3d4af0f8d3960bea15f4475",
+    "admin-v2.css": "c3e5c1d83ff5e67130eccbe1cab5a9131d37bd9ffbfa005f669ad16a07f24f2a",
     "passkeys-v1.js": "0e680bd5de574d07a0f728104ec11a962fdef5c0fc81e0849cf1ba5ed4acc2e5",
 }
 _MONTHS: Final = {

@@ -303,13 +303,35 @@ class PostgreSqlAdminViews:
         )
         return AdminPage(items, str(rows[limit - 1].invitation_id) if len(rows) > limit else None)
 
-    def audit(self, actor: WebActor, *, limit: int, after: str | None = None) -> AdminPage:
-        query = select(AuditEventRow).where(
-            or_(
-                AuditEventRow.actor_user_id == actor.user_id,
-                AuditEventRow.target_id == actor.user_id,
+    def audit(
+        self, actor: WebActor, *, limit: int, after: str | None = None, search: str = ""
+    ) -> AdminPage:
+        query = (
+            select(AuditEventRow)
+            .options(
+                load_only(
+                    AuditEventRow.audit_event_id,
+                    AuditEventRow.occurred_at,
+                    AuditEventRow.action,
+                    AuditEventRow.target_type,
+                    AuditEventRow.reason_code,
+                )
+            )
+            .where(
+                or_(
+                    AuditEventRow.actor_user_id == actor.user_id,
+                    AuditEventRow.target_id == actor.user_id,
+                )
             )
         )
+        if search:
+            query = query.where(
+                or_(
+                    AuditEventRow.action.icontains(search, autoescape=True),
+                    AuditEventRow.target_type.icontains(search, autoescape=True),
+                    AuditEventRow.reason_code.icontains(search, autoescape=True),
+                )
+            )
         if after is not None:
             query = query.where(AuditEventRow.audit_event_id < _cursor(after))
         rows = self._session.scalars(

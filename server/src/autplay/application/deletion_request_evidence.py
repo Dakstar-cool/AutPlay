@@ -22,6 +22,24 @@ from autplay.ports.privacy_deletion import DeletionRequestLedger
 
 def initial_receipt_sha256(row: AccountDeletionRequestRow) -> str:
     """Include immutable private authority facts, not only the public receipt."""
+    if row.contract_version == "admin-v1":
+        return canonical_sha256(
+            {
+                "purpose": "admin-deletion-acceptance-v1",
+                "request_id": str(row.deletion_request_id),
+                "user_id": str(row.user_id),
+                "server_instance_id": str(row.server_instance_id),
+                "identity_epoch": row.identity_epoch,
+                "identity_thumbprint_sha256": row.identity_thumbprint_sha256.hex(),
+                "request_sha256": row.request_sha256.hex(),
+                "previous_status": row.admin_previous_status,
+                "authority_generation": row.authority_generation,
+                "requested_at": iso8601(row.requested_at),
+                "cancel_before": iso8601(row.cancel_before),
+            }
+        ).hex()
+    if row.actor_public_key_spki is None or row.code_verifier_sha256 is None:
+        raise DeletionEvidenceError()
     return canonical_sha256(
         {
             "purpose": "account-deletion-acceptance-v1",

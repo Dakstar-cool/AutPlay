@@ -33,7 +33,10 @@ from autplay.domain.admin_commands import (
     MANAGED_ACCOUNT_DISABLED,
     MANAGED_ACCOUNT_RESTORED,
     MANAGED_ACCOUNT_SUSPENDED,
+    MANAGED_BROWSER_SESSION_REVOKED,
     MANAGED_DEVICE_REVOKED,
+    MANAGED_SESSION_REVOKED,
+    MANAGED_SESSIONS_REVOKED,
     QUEUE_CANCELLABLE_TYPES,
     WAITING_JOB_CANCELLED,
     AdminCommand,
@@ -46,6 +49,13 @@ _ACCOUNT_TRANSITIONS = {
     MANAGED_ACCOUNT_DISABLED: ({"ACTIVE", "DISABLED"}, "DISABLED"),
     MANAGED_ACCOUNT_SUSPENDED: ({"ACTIVE"}, "SUSPENDED"),
     MANAGED_ACCOUNT_RESTORED: ({"SUSPENDED"}, "ACTIVE"),
+}
+_MANAGED_TARGETS = {
+    **dict.fromkeys(_ACCOUNT_TRANSITIONS, "USER_ACCOUNT"),
+    MANAGED_DEVICE_REVOKED: "DEVICE",
+    MANAGED_SESSION_REVOKED: "USER_SESSION",
+    MANAGED_BROWSER_SESSION_REVOKED: "WEB_SESSION",
+    MANAGED_SESSIONS_REVOKED: "USER_ACCOUNT",
 }
 
 
@@ -65,8 +75,13 @@ class SqlAlchemyAdminCommandRepository:
         ):
             raise WebAdminError("forbidden")
         transition = _ACCOUNT_TRANSITIONS.get(action)
-        managed = transition is not None or action == MANAGED_DEVICE_REVOKED
-        if managed != (command.managed_user_id is not None):
+        managed = action in _MANAGED_TARGETS
+        if (
+            managed != (command.managed_user_id is not None)
+            or (managed and _MANAGED_TARGETS[action] != target_type)
+            or (target_type == "WEB_SESSION" and action != MANAGED_BROWSER_SESSION_REVOKED)
+            or (target_type == "USER_ACCOUNT" and command.target_id != command.managed_user_id)
+        ):
             raise WebAdminError("forbidden")
         subject_id = command.managed_user_id or command.actor.user_id
         with self._sessions.begin() as session:
@@ -114,6 +129,8 @@ class SqlAlchemyAdminCommandRepository:
                 or subject is None
                 or subject.role == AccountRole.OWNER.value
                 or subject.deleted_at is not None
+                or (transition is None and subject.status != "ACTIVE")
+                or not _sole_active_owner(session, command.actor.user_id)
             ):
                 raise WebAdminError("forbidden")
 
@@ -133,6 +150,21 @@ class SqlAlchemyAdminCommandRepository:
                     raise WebAdminError("operation_conflict")
                 return _result(command.operation_id, receipt.outcome, receipt.terminal_at)
 
+            # Check resource ownership before reporting a stale account version.
+            resource = (
+                self._lock_target(session, command, target_type, subject_id)
+                if managed and target_type != "USER_ACCOUNT"
+                else None
+            )
+            # Existing device/disable commands predate the account version field. All
+            # other managed actions require the exact version shown at confirmation.
+            if managed and subject is not None:
+                optional = action in (MANAGED_DEVICE_REVOKED, MANAGED_ACCOUNT_DISABLED)
+                if (
+                    not optional or command.expected_account_version is not None
+                ) and subject.row_version != command.expected_account_version:
+                    raise WebAdminError("operation_conflict")
+
             details: dict[str, object] = {}
             if batch is not None:
                 details = select_jobs(session, subject_id, batch, now)
@@ -140,32 +172,24 @@ class SqlAlchemyAdminCommandRepository:
                     return details
                 terminal_at = now
                 outcome = "APPLIED"
+            elif action == MANAGED_SESSIONS_REVOKED:
+                _revoke_account_sessions(session, subject_id, command.actor.server_instance_id, now)
+                terminate_resource_authority(session, subject_id, now, device_sessions_only=True)
+                terminal_at = now
+                outcome = "APPLIED"
             else:
                 target_status = None
                 if transition is not None:
-                    if (
-                        subject is None
-                        or subject.user_id != command.target_id
-                        or target_type != "USER_ACCOUNT"
-                    ):
+                    if subject is None:
                         raise WebAdminError("forbidden")
                     allowed, target_status = transition
                     if subject.status not in allowed:
                         raise WebAdminError("forbidden")
-                    if action != MANAGED_ACCOUNT_DISABLED and (
-                        subject.row_version != command.expected_account_version
-                    ):
-                        raise WebAdminError("operation_conflict")
                     target: TargetRow = subject
                 else:
-                    target = self._lock_target(session, command, target_type, subject_id)
-                if (
-                    managed
-                    and isinstance(target, DeviceRow)
-                    and subject is not None
-                    and subject.status != "ACTIVE"
-                ):
-                    raise WebAdminError("forbidden")
+                    target = resource or self._lock_target(
+                        session, command, target_type, subject_id
+                    )
                 already_terminal = _terminal(target, now, target_status)
                 terminal_at = _terminal_at(target, now, target_status)
                 if not already_terminal:
@@ -204,6 +228,8 @@ class SqlAlchemyAdminCommandRepository:
                                 session, subject_id, command.actor.server_instance_id, now
                             )
                             terminate_resource_authority(session, subject_id, now)
+                    elif isinstance(target, WebSessionRow):
+                        target.revoked_at = now
                     else:
                         target.revoked_at = now
                         terminate_retired_session(session, target, now)
@@ -277,21 +303,48 @@ class SqlAlchemyAdminCommandRepository:
                 and (command.actor.role is AccountRole.OWNER or job.user_id == subject_id)
             ):
                 return job
-        else:
+        elif target_type == "USER_SESSION":
             user_session = session.scalar(
                 select(UserSessionRow)
                 .where(
                     UserSessionRow.session_id == command.target_id,
-                    UserSessionRow.user_id == command.actor.user_id,
+                    UserSessionRow.user_id == subject_id,
                 )
                 .with_for_update()
             )
             if user_session is not None:
                 return user_session
+        elif target_type == "WEB_SESSION":
+            browser_session = session.scalar(
+                select(WebSessionRow)
+                .where(
+                    WebSessionRow.web_session_id == command.target_id,
+                    WebSessionRow.user_id == subject_id,
+                    WebSessionRow.server_instance_id == command.actor.server_instance_id,
+                )
+                .with_for_update()
+            )
+            if browser_session is not None:
+                return browser_session
         raise WebAdminError("forbidden")
 
 
-type TargetRow = EnrollmentInvitationRow | DeviceRow | UserSessionRow | UserAccountRow | JobRow
+type TargetRow = (
+    EnrollmentInvitationRow | DeviceRow | UserSessionRow | WebSessionRow | UserAccountRow | JobRow
+)
+
+
+def _sole_active_owner(session: Session, actor_id: UUID) -> bool:
+    owners = session.scalars(
+        select(UserAccountRow.user_id)
+        .where(
+            UserAccountRow.role == AccountRole.OWNER.value,
+            UserAccountRow.status == "ACTIVE",
+            UserAccountRow.deleted_at.is_(None),
+        )
+        .limit(2)
+    ).all()
+    return owners == [actor_id]
 
 
 def _cancel_waiting_job(session: Session, job: JobRow) -> None:

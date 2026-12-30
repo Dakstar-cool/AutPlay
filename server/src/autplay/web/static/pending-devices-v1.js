@@ -3,13 +3,17 @@
 (() => {
   let attempts = 0;
   let stopped = false;
+  function isBusy(section) {
+    return section.contains(document.activeElement) ||
+      section.querySelector('form[data-pending="true"]') ||
+      Array.from(section.querySelectorAll("input[name=device_name]"))
+        .some(input => input.value !== input.defaultValue);
+  }
   async function refresh() {
     if (stopped || attempts >= 180) return;
     const section = document.querySelector("[data-pending-devices]");
     if (!section) return;
-    if (document.hidden || section.contains(document.activeElement) ||
-        Array.from(section.querySelectorAll("input[name=device_name]"))
-          .some(input => input.value !== input.defaultValue)) {
+    if (document.hidden || isBusy(section)) {
       setTimeout(refresh, 5000);
       return;
     }
@@ -23,9 +27,7 @@
       if (!result.ok || result.redirected) { stopped = true; return; }
       const updated = new DOMParser().parseFromString(await result.text(), "text/html")
         .querySelector("[data-pending-devices]");
-      if (updated && !section.contains(document.activeElement) &&
-          !Array.from(section.querySelectorAll("input[name=device_name]"))
-            .some(input => input.value !== input.defaultValue)) {
+      if (updated && !isBusy(section)) {
         section.replaceChildren(...updated.childNodes);
       }
     } catch (_) {

@@ -6,14 +6,24 @@
 {% endmacro %}
 {% block head %}{% if not view.target and view.dispatch is defined and view.dispatch %}<script src="/admin/static/dispatch-status-v1.js" defer></script>{% endif %}{% endblock %}
 {% block content %}
-<header class="page-heading"><div><h1>{{ t("nav_quotas") }}{% if view.target %}: {{ view.target.display_name }}{% endif %}</h1><p class="page-summary">{{ t("quota_intro") }}</p></div></header>
-{% if view.target %}<p><a href="/admin/quotas?lang={{ locale }}">{{ t("quota_back") }}</a></p>{% endif %}
+{% if view.target %}
+<p><a href="/admin/users/{{ view.target.user_id }}?lang={{ locale }}">{{ t("quota_user_back") }}</a></p>
+<header class="page-heading">
+  <div class="user-identity">
+    <h1>{{ view.target.display_name or view.target.user_id }}</h1>
+    <details><summary>{{ t("user_internal_id") }}</summary><code>{{ view.target.user_id }}</code></details>
+  </div>
+  <a class="button secondary" href="/admin/quotas?lang={{ locale }}#accounts-title">{{ t("quota_back") }}</a>
+</header>
+{% else %}
+<header class="page-heading"><div><h1>{{ t("nav_quotas") }}</h1><p class="page-summary">{{ t("quota_intro") }}</p></div></header>
+{% endif %}
 {% if not view.target and view.dispatch is defined and view.dispatch %}
 <div data-dispatch-refresh="/admin/quotas?lang={{ locale }}&amp;fragment=dispatch" data-stale="{{ t('dispatch_stale') }}" data-reopen="{{ t('dispatch_reopen') }}">
   <p class="notice" role="status" data-dispatch-notice hidden></p>
   <div data-dispatch-readings>{% include "quota_readings.html" %}</div>
 </div>
-{% else %}
+{% elif not view.target %}
 {% include "quota_readings.html" %}
 {% endif %}
 <section class="section-card" aria-labelledby="limits-title">
@@ -22,16 +32,26 @@
   <form method="post" action="{% if view.target %}/admin/quotas/accounts/{{ view.target.user_id }}{% else %}/admin/quotas/defaults{% endif %}?lang={{ locale }}">
     {{ tokens(operation_id) }}
     {% if view.target %}<input type="hidden" name="expected_account_revision" value="{{ view.policy.account_revision }}">{% endif %}
-    {% for name in ("devices", "playbacks", "transfers") %}
-    <label for="limit-{{ name }}">{{ t("quota_" ~ name) }}</label>
-    <input id="limit-{{ name }}" name="{{ name }}" type="number" min="1" max="1000000" step="1" inputmode="numeric"{% if not view.target %} required{% endif %} value="{% if view.target %}{{ (view.policy.override|attr(name)) if (view.policy.override|attr(name)) is not none else '' }}{% else %}{{ view.policy.defaults|attr(name) }}{% endif %}"{% if view.target %} aria-describedby="inherited-{{ name }}"{% endif %}>
-    {% if view.target %}<p id="inherited-{{ name }}">{{ t("quota_inherited_value") }}: {{ format_count(view.policy.defaults|attr(name)) }}</p>{% endif %}
-    {% endfor %}
-    <p>{{ t("quota_lowering") }}</p>
+    <div class="section-grid">
+      {% for name in ("devices", "playbacks", "transfers") %}
+      {% set default = view.policy.defaults|attr(name) %}
+      {% set value = view.policy.override|attr(name) if view.target else default %}
+      <div>
+        <label for="limit-{{ name }}">{{ t("quota_" ~ name) }}</label>
+        <input id="limit-{{ name }}" name="{{ name }}" type="number" min="1" max="1000000" step="1" inputmode="numeric"
+               value="{{ value if value is not none else '' }}"
+               {% if view.target %}placeholder="{{ default }}" aria-describedby="inherited-{{ name }}"{% else %}required{% endif %}>
+        {% if view.target %}<p class="field-help" id="inherited-{{ name }}">{{ t("quota_inherited_value") }} · {{ format_count(default) }}</p>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    <p class="field-help">{{ t("quota_lowering") }}</p>
     <button type="submit">{{ t("quota_save") }}</button>
   </form>
 </section>
-{% if not view.target %}
+{% if view.target %}
+{% include "quota_readings.html" %}
+{% else %}
 <section class="section-card" aria-labelledby="budget-title">
   <h2 id="budget-title">{{ t("quota_budget") }}</h2>
   <p>{{ t("quota_budget_intro") }}</p>

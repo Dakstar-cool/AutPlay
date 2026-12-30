@@ -6,7 +6,10 @@ from autplay.domain.admin_commands import (
     MANAGED_ACCOUNT_DISABLED,
     MANAGED_ACCOUNT_RESTORED,
     MANAGED_ACCOUNT_SUSPENDED,
+    MANAGED_BROWSER_SESSION_REVOKED,
     MANAGED_DEVICE_REVOKED,
+    MANAGED_SESSION_REVOKED,
+    MANAGED_SESSIONS_REVOKED,
     WAITING_JOB_CANCELLED,
     AdminCommand,
 )
@@ -47,6 +50,21 @@ class AdminCommandService:
     def revoke_managed_device(self, command: AdminCommand) -> dict[str, object]:
         return self._repository.execute(
             command, action=MANAGED_DEVICE_REVOKED, target_type="DEVICE"
+        )
+
+    def revoke_managed_session(self, command: AdminCommand) -> dict[str, object]:
+        return self._repository.execute(
+            command, action=MANAGED_SESSION_REVOKED, target_type="USER_SESSION"
+        )
+
+    def revoke_managed_browser_session(self, command: AdminCommand) -> dict[str, object]:
+        return self._repository.execute(
+            command, action=MANAGED_BROWSER_SESSION_REVOKED, target_type="WEB_SESSION"
+        )
+
+    def revoke_managed_sessions(self, command: AdminCommand) -> dict[str, object]:
+        return self._repository.execute(
+            command, action=MANAGED_SESSIONS_REVOKED, target_type="USER_ACCOUNT"
         )
 
     def disable_managed_account(self, command: AdminCommand) -> dict[str, object]:

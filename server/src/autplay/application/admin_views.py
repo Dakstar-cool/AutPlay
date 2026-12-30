@@ -47,6 +47,7 @@ class AdminViewService:
         limit: int = 100,
         after: str | None = None,
         session_filters: AdminSessionFilters | None = None,
+        audit_search: str = "",
         hide_completed: bool = False,
     ) -> AdminPage:
         self._authorize(actor)
@@ -57,7 +58,9 @@ class AdminViewService:
         if surface == "invitations":
             return self._views.invitations(actor, limit=limit, after=after)
         if surface == "audit":
-            return self._views.audit(actor, limit=limit, after=after)
+            if len(audit_search) > 64:
+                raise ValueError("invalid audit filter")
+            return self._views.audit(actor, limit=limit, after=after, search=audit_search)
         if surface == "sessions":
             return self._views.sessions(actor, limit=limit, after=after, filters=session_filters)
         if surface == "jobs":

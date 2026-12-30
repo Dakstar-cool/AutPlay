@@ -91,6 +91,7 @@ def test_invalid_or_unbounded_payloads_are_never_saved_or_echoed() -> None:
         {"version": "1.0.1000"},
         {"stage": "private_text"},
         {"reason": "server"},
+        {"reason": "errors"},
         {"reason": []},
         {"count": True},
         {"count": 0},

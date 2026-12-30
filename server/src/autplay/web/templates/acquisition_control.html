@@ -1,18 +1,21 @@
 {% extends "base.html" %}
 {% block head %}
   <link rel="stylesheet" href="/admin/static/game-mode-v1.css?v=1">
-  <script src="/admin/static/game-mode-v1.js?v=1" defer></script>
-  {% if live %}<noscript><meta http-equiv="refresh" content="10;url=/admin/acquisition?lang={{ locale }}&amp;live=1"></noscript>{% endif %}
+  <script src="/admin/static/game-mode-v1.js?v=2" defer></script>
 {% endblock %}
 {% block content %}
-<div class="acquisition-page"{% if live %} data-refresh-url="/admin/acquisition?lang={{ locale }}&amp;live=1"{% endif %}>
+<div class="acquisition-page" data-refresh-url="/admin/acquisition?lang={{ locale }}&amp;live=1">
   <header class="page-heading acquisition-heading">
     <div><h1>{{ t("acquisition_title") }}</h1><p class="page-summary">{{ t("acquisition_intro") }}</p></div>
     <div class="jobs-controls acquisition-refresh">
       <a class="button secondary compact-button" href="/admin/acquisition?lang={{ locale }}">{{ t("refresh_now") }}</a>
-      <a class="button secondary compact-button" href="/admin/acquisition?lang={{ locale }}{% if not live %}&amp;live=1{% endif %}">{{ t("stop_live_refresh") if live else t("start_live_refresh") }}</a>
+      <span hidden data-live-control>
+        <button type="button" class="secondary compact-button" data-start="{{ t('start_live_refresh') }}"
+                data-stop="{{ t('stop_live_refresh') }}" data-active="{{ 'true' if live else 'false' }}">{{ t("stop_live_refresh") if live else t("start_live_refresh") }}</button>
+      </span>
     </div>
   </header>
+  <p class="notice" role="status" data-refresh-paused hidden>{{ t("acquisition_refresh_paused") }}</p>
   {% if notice %}<p class="notice" role="status">{{ t(notice) }}</p>{% endif %}
   <div class="acquisition-agent{% if agent_online %} acquisition-agent-online{% endif %}" role="status">
     <strong>{{ t("acquisition_agent") }}: {{ t("acquisition_agent_online") if agent_online else t("acquisition_agent_offline") }}</strong>
@@ -69,8 +72,8 @@
             {% endif %}
             {% if queue.last_error %}<p class="notice" role="alert">{{ queue.last_error }}</p>{% endif %}
             {% if queue.state not in ('cancelling', 'cancelled') %}
-            <form method="post" action="/admin/acquisition/{{ queue.queue_id }}/configure" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ configure_operation_ids[queue.queue_id|string] }}">{{ concurrency(queue.workers, queue.yt_dlp_concurrency, queue.soundcloud_concurrency, true) }}</form>
-            {% if queue.requested %}<div class="jobs-controls acquisition-actions">{% for action in ("run", "pause", "resume", "retry", "retry_not_found", "verify") %}<form method="post" action="/admin/acquisition/{{ queue.queue_id }}/{{ action }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ action_operation_ids[queue.queue_id|string][action] }}"><button type="submit" class="secondary compact-button">{{ t("acquisition_action_" + action) }}</button></form>{% endfor %}</div>{% endif %}
+            <form method="post" action="/admin/acquisition/{{ queue.queue_id }}/configure?lang={{ locale }}" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ configure_operation_ids[queue.queue_id|string] }}">{{ concurrency(queue.workers, queue.yt_dlp_concurrency, queue.soundcloud_concurrency, true) }}</form>
+            {% if queue.requested %}<div class="jobs-controls acquisition-actions">{% for action in ("run", "pause", "resume", "retry", "retry_not_found", "verify") %}<form method="post" action="/admin/acquisition/{{ queue.queue_id }}/{{ action }}?lang={{ locale }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ action_operation_ids[queue.queue_id|string][action] }}"><button type="submit" class="secondary compact-button">{{ t("acquisition_action_" + action) }}</button></form>{% endfor %}</div>{% endif %}
             {% endif %}
           </article>
         {% endfor %}
@@ -85,22 +88,22 @@
   <div class="acquisition-grid">
     <section class="acquisition-card" aria-labelledby="acquisition-upload-title">
       <h2 id="acquisition-upload-title">{{ t("acquisition_upload_title") }}</h2><p>{{ t("acquisition_upload_intro") }}</p>
-      <form method="post" action="/admin/acquisition/upload" enctype="multipart/form-data" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ upload_operation_id }}"><label>{{ t("collection_file") }} <input name="playlist" type="file" accept=".txt,text/plain" required></label>{{ concurrency() }}<button type="submit">{{ t("acquisition_enqueue") }}</button></form>
+      <form method="post" action="/admin/acquisition/upload?lang={{ locale }}" enctype="multipart/form-data" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ upload_operation_id }}"><label>{{ t("collection_file") }} <input name="playlist" type="file" accept=".txt,text/plain" required></label>{{ concurrency() }}<button type="submit">{{ t("acquisition_enqueue") }}</button></form>
     </section>
     <section class="acquisition-card" aria-labelledby="acquisition-track-title">
       <h2 id="acquisition-track-title">{{ t("acquisition_track_title") }}</h2>
-      <form method="post" action="/admin/acquisition/track" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ track_operation_id }}"><label>{{ t("artist") }} <input name="artist" required maxlength="200" autocomplete="off" value="{{ track_artist|default('') }}"></label><label>{{ t("name") }} <input name="title" required maxlength="200" autocomplete="off" value="{{ track_title|default('') }}"></label>{{ concurrency() }}<button type="submit">{{ t("acquisition_enqueue") }}</button></form>
+      <form method="post" action="/admin/acquisition/track?lang={{ locale }}" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ track_operation_id }}"><label>{{ t("artist") }} <input name="artist" required maxlength="200" autocomplete="off" value="{{ track_artist|default('') }}"></label><label>{{ t("name") }} <input name="title" required maxlength="200" autocomplete="off" value="{{ track_title|default('') }}"></label>{{ concurrency() }}<button type="submit">{{ t("acquisition_enqueue") }}</button></form>
     </section>
     <section class="acquisition-card" aria-labelledby="acquisition-group-title">
       <h2 id="acquisition-group-title">{{ t("acquisition_group_title") }}</h2><p>{{ t("acquisition_group_intro") }}</p>
-      <form method="post" action="/admin/acquisition/artist-group" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ group_operation_id }}"><label>{{ t("artist") }} <input name="artist" required maxlength="200" autocomplete="off"></label><label>{{ t("acquisition_titles") }} <textarea name="titles" required rows="5" maxlength="12000"></textarea></label>{{ concurrency() }}<button type="submit">{{ t("acquisition_enqueue") }}</button></form>
+      <form method="post" action="/admin/acquisition/artist-group?lang={{ locale }}" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ group_operation_id }}"><label>{{ t("artist") }} <input name="artist" required maxlength="200" autocomplete="off"></label><label>{{ t("acquisition_titles") }} <textarea name="titles" required rows="5" maxlength="12000"></textarea></label>{{ concurrency() }}<button type="submit">{{ t("acquisition_enqueue") }}</button></form>
       {% if discovery_enabled %}<p><a href="/admin/discovery?lang={{ locale }}">{{ t("acquisition_artist_discovery") }}</a></p>{% endif %}
     </section>
     {% if discovery_enabled %}
       <section class="acquisition-card" aria-labelledby="acquisition-lookup-title">
         <h2 id="acquisition-lookup-title">{{ t("acquisition_lookup_title") }}</h2><p>{{ t("acquisition_lookup_intro") }}</p>
-        <form method="post" action="/admin/acquisition/search" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ search_operation_id }}"><label>{{ t("name") }} <input name="query" maxlength="200" required autocomplete="off"></label><button type="submit">{{ t("search") }}</button></form>
-        <form method="post" action="/admin/acquisition/artist-search" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ artist_search_operation_id }}"><label>{{ t("artist") }} <input name="artist" maxlength="200" required autocomplete="off"></label><button type="submit">{{ t("acquisition_find_artist") }}</button></form>
+        <form method="post" action="/admin/acquisition/search?lang={{ locale }}" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ search_operation_id }}"><label>{{ t("name") }} <input name="query" maxlength="200" required autocomplete="off"></label><button type="submit">{{ t("search") }}</button></form>
+        <form method="post" action="/admin/acquisition/artist-search?lang={{ locale }}" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ artist_search_operation_id }}"><label>{{ t("artist") }} <input name="artist" maxlength="200" required autocomplete="off"></label><button type="submit">{{ t("acquisition_find_artist") }}</button></form>
       </section>
     {% endif %}
   </div>
@@ -108,7 +111,7 @@
   {% if search_results or artist_results %}
     <section class="acquisition-card acquisition-results" aria-labelledby="acquisition-results-title">
       <h2 id="acquisition-results-title">{{ t("acquisition_results_title") }}</h2>
-      <form method="post" action="/admin/acquisition/selection" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ selection_operation_id }}">
+      <form method="post" action="/admin/acquisition/selection?lang={{ locale }}" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ selection_operation_id }}">
         <div class="table-scroll" tabindex="0" role="region" aria-label="{{ t('acquisition_results_title') }}">
           <table><thead><tr><th scope="col">{{ t("select") }}</th><th scope="col">{{ t("artist") }}</th><th scope="col">{{ t("name") }}</th><th scope="col">{{ t("license") }}</th></tr></thead><tbody>
             {% for candidate in search_results %}<tr><td data-label="{{ t('select') }}"><input type="checkbox" name="selection" value="{{ candidate.artist }}&#9;{{ candidate.title }}" aria-label="{{ candidate.artist }} — {{ candidate.title }}"></td><td data-label="{{ t('artist') }}">{{ candidate.artist }}</td><td data-label="{{ t('name') }}"><a href="{{ candidate.share_url }}" rel="noreferrer">{{ candidate.title }}</a></td><td data-label="{{ t('license') }}"><a href="{{ candidate.license_url }}" rel="noreferrer">CC</a></td></tr>{% endfor %}
@@ -122,7 +125,7 @@
   {% if preservation is defined and preservation is not none %}
   <section id="preservation">
     <h2>Music Preservation Watcher</h2>
-    <form method="post" action="/admin/acquisition/preservation/scan">
+    <form method="post" action="/admin/acquisition/preservation/scan?lang={{ locale }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input type="hidden" name="operation_id" value="{{ scan_operation_id }}">
       <button type="submit">{{ t("mpw_scan") }}</button>

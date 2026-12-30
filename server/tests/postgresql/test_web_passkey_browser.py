@@ -91,7 +91,7 @@ def _virtual_page(context: BrowserContext, origin: str, harness: Harness) -> Pag
 
 def _register(page: Page, origin: str, label: str) -> None:
     page.goto(origin + "/admin/passkeys?lang=en")
-    page.get_by_label("Key name, such as Laptop or A55").fill(label)
+    page.get_by_label("Key name", exact=True).fill(label)
     page.get_by_role("button", name="Add a key on this device").click()
     expect(page.get_by_role("heading", name=label, exact=True)).to_be_visible(timeout=15_000)
 

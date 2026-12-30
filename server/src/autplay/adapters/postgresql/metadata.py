@@ -258,7 +258,7 @@ EXPECTED_TABLE_COLUMN_COUNTS: dict[str, int] = {
     "account.training_consent_operation": 7,
     "account.account_deletion_hold": 3,
     "account.account_deletion_proof": 17,
-    "account.account_deletion_request": 20,
+    "account.account_deletion_request": 21,
     "account.account_purge_receipt": 3,
     "account.account_recovery_credential": 8,
     "account.account_recovery_operation": 24,
@@ -626,7 +626,7 @@ EXPECTED_EXPLICIT_INDEX_NAMES: frozenset[str] = frozenset(
         "ix_social_guest_rate_expiry",
     }
 )
-EXPECTED_COLUMN_COUNT = 2224
+EXPECTED_COLUMN_COUNT = 2225
 
 __all__ = (
     "EXPECTED_COLUMN_COUNT",
