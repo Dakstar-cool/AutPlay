@@ -212,7 +212,7 @@ class HomeMyWaveTest {
         compose.runOnIdle { assertEquals(2, starts) }
     }
 
-    @Test fun unfamiliarChipWaitsForPlaybackAndCanReturnToMyWave() {
+    @Test fun unfamiliarWheelItemWaitsForPlaybackAndOnlyTheHeadingClosesIt() {
         val session = PersonalWaveSession.start("GENERAL").copy(unfamiliarOnly = true)
         val queue = ActiveQueueContext.Loaded(session.id.value, "entry", "USER", session.queueContext(null))
         val player = mutableStateOf(PlaybackPresentationState())
@@ -254,10 +254,13 @@ class HomeMyWaveTest {
         }
         chip.assertIsNotEnabled().assertIsNotSelected()
         compose.runOnIdle { player.value = player.value.copy(mediaId = "entry") }
-        chip.performScrollTo().assertIsSelected().assertIsEnabled()
-        assertEquals(context.getString(R.string.home_return_my_wave),
-            chip.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
-        chip.performClick()
+        chip.performScrollTo().assertIsSelected().assertIsNotEnabled().performClick()
+        compose.runOnIdle { assertEquals(0, returns); assertEquals(2, starts) }
+        val heading = hasAnyAncestor(hasTestTag("home-wave-heading"))
+        compose.onNode(heading and hasText(context.getString(R.string.home_unfamiliar_wave)))
+            .performScrollTo().assertIsDisplayed()
+        compose.onNode(heading and hasTestTag("home-return-my-wave"))
+            .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).performClick()
         compose.runOnIdle { assertEquals(1, returns) }
     }
 
@@ -424,7 +427,7 @@ class HomeMyWaveTest {
         compose.runOnIdle { assertEquals(1, starts) }
     }
 
-    @Test fun returnBelowTransportStartsGeneralWaveAndShowsTheCurrentPerformer() {
+    @Test fun closeBesideTheTitleStartsGeneralWaveAndShowsTheCurrentPerformer() {
         val mix = PersonalWaveSession.start("GENERAL", genre = "rock")
         val general = PersonalWaveSession.start("GENERAL")
         val player = mutableStateOf(PlaybackPresentationState(
@@ -447,10 +450,14 @@ class HomeMyWaveTest {
         val hero = hasAnyAncestor(hasTestTag("home-playback-hero"))
         compose.onNode(hasText(context.getString(R.string.home_wheel_rock)) and hero).assertIsDisplayed()
         compose.onNodeWithText("Performer").assertIsDisplayed()
-        compose.onNodeWithTag("home-close-wave").assertDoesNotExist()
-        val back = compose.onNodeWithTag("home-return-my-wave").performScrollTo().assertIsDisplayed()
-        val title = compose.onNodeWithTag("home-track-title").fetchSemanticsNode()
-        assertTrue(back.fetchSemanticsNode().boundsInRoot.top >= title.boundsInRoot.bottom)
+        compose.onNodeWithText(context.getString(R.string.home_my_wave)).assertDoesNotExist()
+        val heading = hasAnyAncestor(hasTestTag("home-wave-heading"))
+        val back = compose.onNode(heading and hasTestTag("home-return-my-wave"))
+            .performScrollTo().assertIsDisplayed().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+        val title = compose.onNode(heading and hasText(context.getString(R.string.home_wheel_rock)))
+            .fetchSemanticsNode().boundsInRoot
+        val close = back.fetchSemanticsNode().boundsInRoot
+        assertTrue(title.center.y in close.top..close.bottom && title.right <= close.left)
         compose.onNodeWithContentDescription(context.getString(R.string.home_return_my_wave)).performClick()
         compose.onNodeWithText(context.getString(R.string.home_my_wave)).assertIsDisplayed()
         compose.onNodeWithTag("home-return-my-wave").assertDoesNotExist()
@@ -463,6 +470,7 @@ class HomeMyWaveTest {
             return ActiveQueueContext.Loaded(session.id.value, "track", "USER", session.queueContext(null))
         }
         val sources = listOf(
+            wave("sleep") to context.getString(R.string.home_wheel_sleep),
             wave("mix_reading_one") to context.getString(R.string.home_wheel_reading),
             wave("rock", AlbumWave("Record", "Group")) to context.getString(R.string.home_album_wave, "Record"),
             ActiveQueueContext.Loaded("library", "track", "LIBRARY", ArtistPlayback("id", "Group", false).source()) to

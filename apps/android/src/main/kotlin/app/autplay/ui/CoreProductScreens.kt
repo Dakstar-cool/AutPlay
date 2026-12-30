@@ -306,6 +306,7 @@ public fun HomeProductScreen(
     val namedWaveTitle = heroState.albumWave?.let { stringResource(R.string.home_album_wave, it.title) }
         ?: heroState.waveGenre?.let { homeWaveGenreLabel(it) }
         ?: heroState.queueArtist?.let { stringResource(R.string.artist_popular_playing, it) }
+        ?: if (heroState.unfamiliarOnly) stringResource(R.string.home_unfamiliar_wave) else null
     val returnToMyWave = onStartMyWave.takeIf { heroState.offersWaveReturn }
     val unfamiliar = onStartUnfamiliarWave?.takeUnless { state.localMode }
     // Room can already have replaced the queue while Media3 still displays the old item.
@@ -314,6 +315,11 @@ public fun HomeProductScreen(
     val canStart = myWaveAllowed && !myWaveStarting && !switching
     val resumeActiveTrack = heroState.hasActivePlayback && heroState.playPauseEnabled
     val resumeSavedTrack = !heroState.hasActivePlayback && heroState.trackId != null
+    // Keep resume and start distinct without a second row of wave buttons.
+    val startFromTitle = onStartMyWave.takeIf {
+        !heroState.isPersonalWave && returnToMyWave == null && !switching &&
+            (showArtwork || resumeActiveTrack || resumeSavedTrack)
+    }
     val listState = rememberLazyListState()
     val showFirstTrack = state.localMode && state.localLibraryEmpty && heroState.trackId == null && !heroState.hasActivePlayback
     Box(Modifier.fillMaxWidth().padding(contentPadding)) {
@@ -375,6 +381,7 @@ public fun HomeProductScreen(
                                 onNext = onNextTrack,
                                 artists = heroArtists,
                                 waveTitle = namedWaveTitle ?: myWaveTitle,
+                                onStartFromTitle = startFromTitle,
                                 onReturnToMyWave = returnToMyWave,
                                 returnToMyWaveEnabled = canStart,
                             )
@@ -400,18 +407,11 @@ public fun HomeProductScreen(
                                 onOpenTrack = if (heroState.hasActivePlayback) onOpenPlayer else onContinueListening,
                                 onLike = onLikeHeroTrack,
                                 modifier = heroModifier,
+                                onStartFromTitle = startFromTitle,
                                 onReturnToMyWave = returnToMyWave,
                                 returnToMyWaveEnabled = canStart,
                                 onOpenArtist = onOpenHeroArtist,
                             )
-                        }
-                    }
-                    val showStart = !heroState.isPersonalWave && returnToMyWave == null && !switching &&
-                        (showArtwork || resumeActiveTrack || resumeSavedTrack)
-                    if (showStart) {
-                        OutlinedButton(onClick = onStartMyWave, enabled = canStart,
-                            modifier = Modifier.fillMaxWidth().testTag(if (showArtwork) "home-my-wave" else "home-start-new-wave")) {
-                            Text(myWaveTitle)
                         }
                     }
                     if (showFirstTrack) {
@@ -428,12 +428,13 @@ public fun HomeProductScreen(
                         HomeWaveWheel(
                             state.wheelOrder, state.wheelMixes, canStart, playerState.isPlaying,
                             playingGenre = heroState.waveGenre, onPlay = onPlayWheelMix,
+                            generalWaveActive = heroState.isPersonalWave && !heroState.offersWaveReturn,
                             unfamiliar = unfamiliar?.let { start ->
                                 UnfamiliarWaveChoice(
                                     active = heroState.unfamiliarOnly,
                                     pending = unfamiliarWaveStarting,
                                     enabled = canStart && !firstWaveSyncing,
-                                    toggle = if (heroState.unfamiliarOnly) onStartMyWave else start,
+                                    start = start,
                                 )
                             },
                         )

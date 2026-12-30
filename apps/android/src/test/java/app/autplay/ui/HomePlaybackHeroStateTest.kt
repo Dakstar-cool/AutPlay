@@ -32,6 +32,8 @@ class HomePlaybackHeroStateTest {
     @Test fun onlyMatchingNamedSourcesOfferReturnEvenWhenPausedOrControlsAreLocked() {
         val album = AlbumWave("Record", "Performer")
         val contexts = listOf(
+            "USER" to PersonalWaveSession.start("GENERAL", unfamiliarOnly = true).queueContext(null),
+            "USER" to PersonalWaveSession.start("GENERAL", genre = "sleep").queueContext(null),
             "USER" to PersonalWaveSession.start("GENERAL", album = album).queueContext(null),
             "USER" to PersonalWaveSession.start("GENERAL", genre = "mue:aggressive+genre:rock").queueContext(null),
             "LIBRARY" to ArtistPlayback("id", "Artist", true).source(),

@@ -95,7 +95,7 @@ private const val WheelStart = Int.MAX_VALUE / 2
 
 /** A server action, never a genre or an ancestor of a local mix. */
 internal data class UnfamiliarWaveChoice(
-    val active: Boolean, val pending: Boolean, val enabled: Boolean, val toggle: () -> Unit,
+    val active: Boolean, val pending: Boolean, val enabled: Boolean, val start: () -> Unit,
 )
 
 private val compass = PulseSign("unfamiliar", "", Color(0xFF8853A3),
@@ -104,14 +104,14 @@ private val compass = PulseSign("unfamiliar", "", Color(0xFF8853A3),
 
 @Composable
 private fun UnfamiliarWaveChip(choice: UnfamiliarWaveChoice, unit: Dp, tint: Color, modifier: Modifier) {
-    val action = stringResource(if (choice.active) R.string.home_return_my_wave else R.string.home_unfamiliar_wave_start)
-    val enabled = choice.enabled && !choice.pending
+    val action = stringResource(R.string.home_unfamiliar_wave_start)
+    val enabled = choice.enabled && !choice.pending && !choice.active
     Column(
         modifier.testTag("home-unfamiliar-wave").semantics {
             liveRegion = LiveRegionMode.Polite
             if (enabled) onClick(label = action, action = null)
         }.selectable(selected = choice.active, enabled = enabled, role = Role.Button,
-            onClick = { if (enabled) choice.toggle() })
+            onClick = { if (enabled) choice.start() })
             .heightIn(min = 96.dp).padding(top = unit * 30, bottom = 22.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -134,6 +134,7 @@ internal fun HomeWaveWheel(
     order: List<String>, mixes: Map<String, HomeWheelMix>, playbackAllowed: Boolean, playing: Boolean,
     playingGenre: String? = null,
     unfamiliar: UnfamiliarWaveChoice? = null,
+    generalWaveActive: Boolean = false,
     onPlay: (HomeWheelMix) -> Unit,
 ) {
     // Keep the visible order as soon as the listener engages, including across lazy item disposal.
@@ -148,6 +149,13 @@ internal fun HomeWaveWheel(
     if (roots.isEmpty() && unfamiliar == null) return
     var trail by rememberSaveable { mutableStateOf(listOf<String>()) }
     var returnTo by rememberSaveable { mutableStateOf<String?>(null) }
+    // Only the confirmed general queue closes a branch. A failed start keeps its level.
+    LaunchedEffect(generalWaveActive) {
+        if (generalWaveActive) {
+            trail = emptyList()
+            returnTo = null
+        }
+    }
     val path = trail.takeWhile(available::containsKey)
     LaunchedEffect(path) { if (trail != path) trail = path }
     val parent = path.lastOrNull()
