@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,9 +20,11 @@ from autplay.adapters.release_source_http import PublicReleaseHttp, ReleaseSourc
 from autplay.application.job_worker import JobExecutionContext
 from autplay.application.personal_releases import (
     INTERVAL,
+    CatalogueTransportError,
     PersonalCatalog,
     PersonalTrack,
     eligible_day,
+    source_error_code,
 )
 from autplay.application.popular_releases import _replace_json, _retry_at
 from autplay.application.shared_acquisition import AgentRecording, SharedAcquisition
@@ -31,6 +34,36 @@ from autplay.domain.jobs import JobLease, RetryableJobError, TerminalJobError
 from autplay.ports.track_metadata import MetadataProviderError
 
 _LOG = logging.getLogger(__name__)
+_METADATA_CODES = frozenset(
+    {
+        "invalid_catalogue_url",
+        "metadata_artist_missing",
+        "metadata_provider_busy",
+        "metadata_provider_unavailable",
+        "metadata_release_missing",
+        "metadata_response_invalid",
+        "personal_catalogue_cooldown",
+        "personal_catalogue_unavailable",
+    }
+)
+
+
+def _failure_code(error: Exception, *, cooldown: bool = False) -> str:
+    # Provider details, exception text and database statements can contain
+    # credentials or private artist IDs. Never derive a label from their content.
+    if isinstance(error, CatalogueTransportError):
+        return error.report_code
+    if isinstance(error, ReleaseSourceError):
+        return source_error_code(error, cooldown=cooldown)
+    if isinstance(error, MetadataProviderError):
+        if type(error.code) is str and error.code in _METADATA_CODES:
+            return error.code
+        return "metadata_error"
+    if isinstance(error, SQLAlchemyError):
+        return "database_error"
+    if isinstance(error, OSError):
+        return "io_error"
+    return "invalid_data"
 
 
 def _now() -> datetime:
@@ -87,7 +120,9 @@ class PersonalReleaseWatcher:
             return None
         self._owner()
         members = self.queue.audience(now)
-        queued = errors = checked = 0
+        queued = checked = 0
+        error_codes: Counter[str] = Counter()
+        weekly_error = None
 
         def enqueue(tracks: list[PersonalTrack]) -> None:
             nonlocal queued
@@ -123,7 +158,11 @@ class PersonalReleaseWatcher:
                         and self.agent.available(actor)
                         and self.queue.catalog_enabled()
                     )
-                    self.catalog.check(http, member, now, enqueue if enabled else None, stop.is_set)
+                    # The mobile API can set a short retry_at while a large scan
+                    # is in progress. Evaluate it when we reach this artist.
+                    self.catalog.check(
+                        http, member, self.clock(), enqueue if enabled else None, stop.is_set
+                    )
                     checked += 1
                 except (
                     MetadataProviderError,
@@ -133,14 +172,15 @@ class PersonalReleaseWatcher:
                     OSError,
                     KeyError,
                     SQLAlchemyError,
-                ):
-                    errors += 1
+                ) as exc:
+                    error_codes[_failure_code(exc)] += 1
                 finally:
                     http.cache.clear()
             # Fill gaps only after the normal lookups. A display-only page must
             # never prevent the first attempt at a complete artist overview.
             if self.agent is None and members and not stop.is_set():
                 self._owner()
+                before = getattr(http, "remaining", None)
                 try:
                     weekly_cards = cache_weekly_releases(
                         self.queue.cache, http, members, self.clock()
@@ -151,13 +191,18 @@ class PersonalReleaseWatcher:
                     SQLAlchemyError,
                     ValueError,
                     OSError,
-                ):
+                ) as exc:
+                    # The single public feed is independent of the per-artist
+                    # totals and never influences the normal retry schedule.
+                    skipped = type(before) is int and http.remaining == before
+                    weekly_error = _failure_code(exc, cooldown=skipped)
                     _LOG.warning("Weekly release metadata temporarily unavailable")
         finally:
             http.close()
         if stop.is_set():
             return None
         self._owner()
+        errors = error_codes.total()
         delay = timedelta(minutes=15) if errors and not checked else INTERVAL
         _replace_json(
             self.report,
@@ -170,6 +215,8 @@ class PersonalReleaseWatcher:
                 "queued": queued,
                 "weekly_cards": weekly_cards,
                 "errors": errors,
+                "error_codes": dict(error_codes),
+                **({"weekly_error": weekly_error} if weekly_error is not None else {}),
             },
         )
         return queued

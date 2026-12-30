@@ -47,6 +47,42 @@ def eligible_day(value: object, member: ReleaseAudienceMember, today: date) -> d
     return day
 
 
+_SOURCE_CODES = frozenset(
+    {
+        "access_denied",
+        "endpoint_unavailable",
+        "network_unavailable",
+        "request_budget_exhausted",
+        "response_timeout",
+        "response_too_large",
+        "schema_invalid",
+        "stopping",
+        "url_rejected",
+    }
+)
+
+
+def source_error_code(error: ReleaseSourceError, *, cooldown: bool = False) -> str:
+    """Only fixed labels may leave the public metadata transport."""
+    code = error.code
+    if type(code) is str:
+        if code == "rate_limited":
+            return "host_cooldown_429" if cooldown else "http_429"
+        if code == "temporarily_unavailable":
+            return "host_cooldown_503" if cooldown else "http_503"
+        if code in _SOURCE_CODES:
+            return code
+    return "source_error"
+
+
+class CatalogueTransportError(MetadataProviderError):
+    """Keep the original retry contract and a separate, bounded diagnostic."""
+
+    def __init__(self, source: ReleaseSourceError, *, cooldown: bool) -> None:
+        super().__init__("personal_catalogue_unavailable", retry_after_seconds=source.retry_after)
+        self.report_code = source_error_code(source, cooldown=cooldown)
+
+
 class _Metadata:
     """Translate transport failures without leaking a private URL or provider body."""
 
@@ -56,12 +92,14 @@ class _Metadata:
     def json(self, url: str) -> dict[str, Any]:
         if not url.startswith(_MB):
             raise MetadataProviderError("invalid_catalogue_url", retryable=False)
+        # A 429/503 replayed from the host cooldown consumes no request budget.
+        # Compare around this call, not the artist's whole multi-request overview.
+        before = getattr(self.http, "remaining", None)
         try:
             return self.http.json(url)
         except ReleaseSourceError as exc:
-            raise MetadataProviderError(
-                "personal_catalogue_unavailable", retry_after_seconds=exc.retry_after
-            ) from None
+            skipped = type(before) is int and self.http.remaining == before
+            raise CatalogueTransportError(exc, cooldown=skipped) from None
 
 
 def _credit(rows: object, artist: UUID) -> bool:
