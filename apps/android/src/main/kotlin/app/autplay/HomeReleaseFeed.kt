@@ -104,7 +104,7 @@ internal fun deliveredHomeReleases(
 internal fun rememberHomeReleaseFeed(
     context: Context, binding: ClientEventBinding?, window: HomeReleaseWindow,
     weekly: List<RecentRelevantReleaseRow>, local: HomeReleaseFeed,
-    personal: HomeReleaseFeed,
+    personal: HomeReleaseFeed, taste: ReleaseTaste,
 ): HomeReleaseFeed {
     if (binding == null) return HomeReleaseFeed()
     val recent = remember(personal.editions, local.editions) { personal.editions + local.editions }
@@ -120,10 +120,13 @@ internal fun rememberHomeReleaseFeed(
         }
         flow.collectAsStateWithLifecycle(initialValue = null).value
     }
-    return remember(recent, previous, window.visible, weekly, vault, personal.status) {
+    val feed = remember(recent, previous, window.visible, weekly, vault, personal.status) {
         val status = if (vault == null && mbids.isNotEmpty() && personal.status == HomeReleaseStatus.Ready)
             HomeReleaseStatus.Updating else personal.status
         deliveredHomeReleases(recent, previous, vault.orEmpty(), window.visible, weekly, status)
+    }
+    return remember(feed, recent, taste) {
+        feed.copy(cards = orderReleases(feed.cards, recent, taste))
     }
 }
 

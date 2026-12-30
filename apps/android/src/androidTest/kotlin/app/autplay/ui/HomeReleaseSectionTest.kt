@@ -24,7 +24,9 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.unit.width
 import androidx.compose.ui.unit.height
 import app.autplay.R
+import app.autplay.application.library.CoreReleaseSummary
 import app.autplay.ui.core.DetailKind
+import app.autplay.ui.core.buildHomeScreenUiState
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -196,6 +198,34 @@ class HomeReleaseSectionTest {
             .assertIsDisplayed().performClick()
         compose.onNodeWithTag("home-releases-sheet").assertDoesNotExist()
         compose.runOnIdle { assertEquals(listOf(month.id), opened) }
+    }
+
+    @Test fun artistRankThenReleaseDateOrdersBothTheStripAndTheFullGrid() {
+        val state = buildHomeScreenUiState(
+            localMode = false, recommendationLoading = false, offlineFallback = false,
+            releases = listOf(
+                CoreReleaseSummary("unranked", "Newest", "Unknown", "2026-12-29"),
+                CoreReleaseSummary("second", "Second", "B", "2026-12-28", artistRank = 2),
+                CoreReleaseSummary("older", "Older", "A", "2026-12-24", artistRank = 1),
+                CoreReleaseSummary("hidden", "Hidden", "C", "2026-12-27", catalogueOnly = true, artistRank = 0),
+                CoreReleaseSummary("newer", "Newer", "A", "2026-12-25", artistRank = 1),
+            ),
+            recommendations = emptyList(), continueListening = null, recentlyPlayed = emptyList(),
+            recentlyAdded = emptyList(), libraryTracks = emptyList(), problems = emptyList(),
+            recommendationError = false, untitledTrack = "",
+        )
+        render(items = state.releases)
+        fun checkOrder(tag: String) {
+            val keys = compose.onNodeWithTag(tag).fetchSemanticsNode().config[SemanticsProperties.IndexForKey]
+            assertEquals(0, keys("newer"))
+            assertEquals(1, keys("older"))
+            assertEquals(2, keys("second"))
+            assertEquals(3, keys("unranked"))
+            assertEquals(-1, keys("hidden"))
+        }
+        checkOrder("home-release-strip")
+        compose.onNodeWithTag("home-releases-all").performClick()
+        checkOrder("home-releases-list")
     }
 
     @Test fun lastReleaseUsesItsActualPrecisionAndOnlyOpensWhenReady() {

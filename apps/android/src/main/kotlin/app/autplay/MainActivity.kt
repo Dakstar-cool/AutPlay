@@ -1715,6 +1715,8 @@ private fun OfflineLibraryScreen(
     val collectionPreferences = rememberCollectionPreferences(context, binding?.userId?.value ?: settings.portableAccountId, activeProfileId)
     val homeContent = homeFeedContent(context, view, settings.m5Binding?.bindingCommitId, coreBindingKey,
         binding, activeHomeFeed, homeRetryNonce, presentationResults, repositorySnapshot.releaseWindow,
+        releaseTaste = rememberReleaseTaste(binding?.takeIf { view == "Home" }, libraryEntries,
+            collectionPreferences.favorites, activeHomeFeed?.releaseListeningMs.orEmpty()),
         searchingWaves = destination == UiDestination.Library && searchCategory == LibrarySearchCategory.Wave)
     val personalWaveRoomState by (waveCoordinator?.uiState ?: flowOf(app.autplay.application.wave.WaveUiState()))
         .collectAsState(initial = app.autplay.application.wave.WaveUiState())
@@ -3252,6 +3254,7 @@ private fun homeFeedContent(
     context: android.content.Context, view: String, commit: String?, coreBindingKey: String,
     binding: ClientEventBinding?, activeHomeFeed: HomeFeed?, homeRetryNonce: Boolean, presentationResults: Map<String, RecommendationPresentationResult>,
     releaseWindow: HomeReleaseWindow,
+    releaseTaste: ReleaseTaste,
     searchingWaves: Boolean,
 ): HomeFeedContent {
     val wheelOwner = homeWheelOwner(coreBindingKey, binding, commit)
@@ -3383,6 +3386,6 @@ private fun homeFeedContent(
         releaseFeedOn(candidates, releaseDay, 6, artists)
     }
     val releases = rememberHomeReleaseFeed(context, binding, releaseWindow, relevantReleases,
-        homeReleases, personalReleases)
+        homeReleases, personalReleases, releaseTaste)
     return HomeFeedContent(visit, releases, homeRecommendations, wheelOrder, wheelSuggestions)
 }

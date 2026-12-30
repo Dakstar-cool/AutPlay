@@ -151,6 +151,7 @@ public data class HomeReleaseUiItem(
     public val releaseMbid: String? = null,
     public val catalogueOnly: Boolean = false,
     public val fromSubscription: Boolean = false,
+    public val artistRank: Int = Int.MAX_VALUE,
 )
 
 public data class HomeRecommendationUiItem(

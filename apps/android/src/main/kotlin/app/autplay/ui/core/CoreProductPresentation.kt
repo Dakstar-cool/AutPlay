@@ -111,7 +111,7 @@ internal fun buildHomeScreenUiState(
     fun releaseItem(it: CoreReleaseSummary) = HomeReleaseUiItem(
         it.stableId, it.title, it.artistName ?: unknownArtist, it.releaseDateText,
         releaseMbid = it.mbid, artworkTrackId = it.artworkTrackId, inLibrary = (it.ownedTrackCount ?: 0) > 0,
-        catalogueOnly = it.catalogueOnly, fromSubscription = it.fromSubscription,
+        catalogueOnly = it.catalogueOnly, fromSubscription = it.fromSubscription, artistRank = it.artistRank,
     )
     val playableTrackIds = buildMap {
         for (track in libraryTracks) if (track.availability == TrackAvailability.Available) {

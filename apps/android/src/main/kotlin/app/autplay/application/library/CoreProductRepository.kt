@@ -626,7 +626,8 @@ class CoreProductRepository(
 data class CoreReleaseSummary(val stableId: String, val title: String, val artistName: String?,
     val releaseDateText: String? = null, val ownedTrackCount: Int? = null,
     val artworkTrackId: String? = null, val mbid: String? = null, val releaseGroup: String? = null,
-    val catalogueOnly: Boolean = false, val fromSubscription: Boolean = false)
+    val catalogueOnly: Boolean = false, val fromSubscription: Boolean = false,
+    val artistRank: Int = Int.MAX_VALUE, val artistMbid: String? = null, val libraryArtistId: String? = null)
 
 private const val HOME_RELEASE_LIMIT = 200
 
