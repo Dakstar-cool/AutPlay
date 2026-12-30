@@ -52,6 +52,7 @@ from .device_platform_evidence import (
 )
 from .models import AuditEventRow, DeviceRow, UserAccountRow, UserSessionRow
 from .models.profile_pairing import DeviceKeyBlockRow, ServerInstanceRow
+from .models.public_id import PublicIdRegistrationRow
 from .models.self_device_pairing import (
     SelfDevicePairingRow,
     SelfPairingCommandRow,
@@ -113,9 +114,13 @@ class SqlAlchemySelfPairingRepository:
         )
         if row is None or row.status != "ACTIVE" or row.deleted_at is not None:
             raise SelfPairingError()
-        return PairingAccount(
-            row.user_id, row.authority_generation, row.display_name, AccountRole(row.role)
+        login = self._s.scalar(
+            select(PublicIdRegistrationRow.public_id).where(
+                PublicIdRegistrationRow.user_id == user_id
+            )
         )
+        label = f"@{login}" if login is not None else row.display_name
+        return PairingAccount(row.user_id, row.authority_generation, label, AccountRole(row.role))
 
     def _device(self, user_id: UUID, device_id: UUID) -> DeviceRow:
         row = self._s.scalar(

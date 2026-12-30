@@ -20,6 +20,7 @@ from autplay.adapters.filesystem.deletion_ledger import FilesystemDeletionLedger
 from autplay.adapters.postgresql.models import DeviceRow, UserAccountRow, UserSessionRow
 from autplay.adapters.postgresql.models.account_recovery import AccountRecoveryCredentialRow
 from autplay.adapters.postgresql.models.profile_pairing import ServerInstanceRow
+from autplay.adapters.postgresql.models.public_id import PublicIdRegistrationRow
 from autplay.adapters.postgresql.resource_limits import lock_resource_admission
 from autplay.adapters.postgresql.retained_deletion_reservations import (
     configure_retained_deletion_reservations,
@@ -264,6 +265,28 @@ def test_v1_self_pairing_refuses_mac_recipient_evidence(pair: PairingHarness, st
             connection.execute(text("SELECT * FROM account.user_session ORDER BY session_id")).all()
             == before
         )
+
+
+@pytest.mark.parametrize(
+    ("login", "expected_label"), [("listener", "@listener"), (None, "Invited user")]
+)
+def test_recipient_sees_login_only_after_approval(
+    pair: PairingHarness, login: str | None, expected_label: str
+) -> None:
+    if login is not None:
+        with Session(pair.engine) as session, session.begin():
+            session.add(PublicIdRegistrationRow(user_id=pair.actor.user_id, public_id=login))
+    pair.service.start(pair.actor, pair.start())
+    claim = pair.claim()
+    claimed = pair.service.claim(pair.rendezvous, claim)
+    assert "account_label" not in claimed
+    pair.service.decide(pair.actor, pair.approve(claimed))
+    poll = pair.request(
+        "poll", {"claim_id": claim["claim_id"], "claim_request_sha256": claim["request_sha256"]}
+    )
+    approved = pair.service.poll(pair.poll_secret, poll)
+    assert approved["account_label"] == expected_label
+    assert approved["account_id"] == str(pair.actor.user_id)
 
 
 def test_user_requires_both_confirmations_and_keeps_existing_device(pair: PairingHarness) -> None:
