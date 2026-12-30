@@ -1,6 +1,7 @@
 package app.autplay.application.recommendation
 
 import app.autplay.data.local.preferCollections
+import app.autplay.application.library.WaveArtworkRequest
 import androidx.room3.withWriteTransaction
 import app.autplay.application.playback.NewPlaybackQueueEntry
 import app.autplay.application.playback.OrdinaryQueueReplacementGuard
@@ -17,6 +18,7 @@ import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.buildJsonObject
@@ -33,6 +35,7 @@ internal class PersonalWaveQueue(
     }
 
     private var pending: Preparation? = null
+    internal val artwork = MutableStateFlow<WaveArtworkRequest?>(null)
 
     private suspend fun newSession(profile: String?): PersonalWaveSession {
         val previous = database.queueDao().activeSnapshotOnce()
@@ -58,9 +61,12 @@ internal class PersonalWaveQueue(
                     if (cursor?.deviceId != binding.deviceId.value ||
                         (binding.journalEpoch != null && cursor.journalEpoch != binding.journalEpoch.value)) return@map null
                     rankedEntries(binding, slot.wave, order, true, System.currentTimeMillis())
-                        .take(3).map { it.trackRefId }.takeIf { it.isNotEmpty() }
+                        .map { it.trackRefId }.takeIf { it.isNotEmpty() }
                 }.first { it != null }.orEmpty()
-                if (tracks.isNotEmpty()) warmTracks(tracks)
+                if (tracks.isNotEmpty() && synchronized(this) { pending === slot }) {
+                    artwork.value = WaveArtworkRequest(binding, tracks.map { it.value })
+                    warmTracks(tracks.take(3))
+                }
             }
             // Keep the selection available while this screen is visible. A later tap checks its age.
             kotlinx.coroutines.awaitCancellation()
@@ -105,7 +111,8 @@ internal class PersonalWaveQueue(
         }
         // An ordinary pack or a library sample cannot prove a QA167 match.
         check(!unfamiliarOnly || result.response != null) { "UNFAMILIAR_WAVE_UNAVAILABLE" }
-        return BindingAuthorityWriteGate.serialized {
+        var covers: WaveArtworkRequest? = null
+        val activated = BindingAuthorityWriteGate.serialized {
             check(stillActive()) { "WAVE_OWNER_CHANGED" }
             database.withWriteTransaction {
                 val journalBinding = binding?.let {
@@ -167,9 +174,12 @@ internal class PersonalWaveQueue(
                 }
                 // Queue writes suspend. A newer manual choice must still roll back this whole transaction.
                 check(stillActive()) { "WAVE_OWNER_CHANGED" }
+                if (binding != null && connected) covers = WaveArtworkRequest(binding, entries.map { it.trackRefId.value })
                 wave.id
             }
         }
+        if (activated != null) artwork.value = covers
+        return activated
     }
 
     private fun fallbackEntry(ref: String) =

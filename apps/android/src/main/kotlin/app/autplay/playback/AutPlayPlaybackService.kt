@@ -107,6 +107,7 @@ class AutPlayPlaybackService : MediaSessionService() {
     private var queueGeneration = 0L
     private var waveExtensionJob: Job? = null
     private var queueSelectionJob: Job? = null
+    private var queueCleanupJob: Job? = null
     private var waveAdvancePastMissingEntry: String? = null
     private var queueRestoreRequest = 0L
     private val resolutionJobs = mutableMapOf<String, Job>()
@@ -1138,13 +1139,32 @@ class AutPlayPlaybackService : MediaSessionService() {
             publishRuntimeState(unavailableReason = currentUnavailableReason())
             QueueResolutionPlan(queue, generation)
         }
-        if (plan != null) scheduleQueueResolution(plan.queue, plan.generation)
+        if (plan != null) {
+            scheduleQueueResolution(plan.queue, plan.generation)
+            scheduleQueueCleanup(plan.queue.snapshot.queueSnapshotId)
+        }
         // The first resolution runs off the main looper. Build the session here on
         // main before playback, even when the requested queue has disappeared.
         if (scope.isActive && !platformSession.isInitialized()) platformSession.value
         if (autoplayOrder != null) queueAutoplay.afterRestore(autoplayOrder,
             accountSignedOut == false && request == queueRestoreRequest && plan != null &&
                 plan.generation == queueGeneration, onlinePlayback)
+    }
+
+    /** Keep large cascading deletes off the selection transaction and yield the writer between queues. */
+    private fun scheduleQueueCleanup(restoredId: String) {
+        queueCleanupJob?.cancel()
+        queueCleanupJob = scope.launch(Dispatchers.IO) {
+            delay(3_000)
+            try {
+                val queues = AutPlayRuntime.database(applicationContext).queueDao()
+                while (isActive && queues.deleteObsoleteQueue(restoredId) > 0) delay(500)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Retry on the next restore. Maintenance must never interrupt playback.
+            }
+        }
     }
 
     /** Use the actual Media3 successor order. ONE must not hide the rest of the queue. */

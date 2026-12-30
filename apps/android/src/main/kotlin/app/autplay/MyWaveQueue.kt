@@ -8,11 +8,16 @@ import android.os.SystemClock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.util.UnstableApi
 import app.autplay.application.playback.ActiveQueueContext
+import app.autplay.application.library.WaveArtworkRequest
+import app.autplay.application.library.waveArtworkGeneration
+import app.autplay.application.library.warmWaveArtwork
 import app.autplay.application.recommendation.PersonalWaveQueue
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.settings.NonSecretSettings
@@ -24,6 +29,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -47,7 +53,23 @@ internal fun rememberPreparedPersonalWaveQueue(
         settings.serverBaseUrl, settings.streamBaseUrl, roomId) {
         PersonalWaveQueue(AutPlayRuntime.database(context)) { waveVaultAvailable(context) }
     }
-    LaunchedEffect(personalWaveQueue, prepare, lifecycleOwner, settings.downloadOnMeteredNetwork) {
+    // Cover requests have a separate lifetime and budget. Never make the Play action,
+    // the three audio prefixes or the artist page cache wait for the images.
+    LaunchedEffect(personalWaveQueue, lifecycleOwner, settings.accountSignedOut) {
+        if (binding == null || settings.accountSignedOut || roomId != null) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val links = waveConnections(context.getSystemService(ConnectivityManager::class.java))
+            personalWaveQueue.artwork.availableWaveArtwork(binding, links).collectLatest { request ->
+                if (request != null) try {
+                    warmWaveArtwork(context.applicationContext, request)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { /* Artwork is optional. Playback and browsing can retry on demand. */ }
+            }
+        }
+    }
+    // A change in audio consent must not request another ranking or restart cleared artwork.
+    val audioSettings = rememberUpdatedState(settings)
+    LaunchedEffect(personalWaveQueue, prepare, lifecycleOwner) {
         if (!prepare || binding == null) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             networkAvailability(context.getSystemService(ConnectivityManager::class.java)).collectLatest { connected ->
@@ -56,11 +78,14 @@ internal fun rememberPreparedPersonalWaveQueue(
                     personalWaveQueue.prepare(binding, { owner, wave ->
                         AutPlayRuntime.serverFeatures(context, owner).startWave(wave)
                     }) { tracks ->
-                        waveConnections(context.getSystemService(ConnectivityManager::class.java)).collectLatest { link ->
-                            if (link.prefetch(settings.downloadOnMeteredNetwork) != WavePrefetchMode.OFF) {
-                                warmPersonalWaveTracks(context, settings, binding.serverProfileId, tracks)
+                        val links = waveConnections(context.getSystemService(ConnectivityManager::class.java))
+                        val consent = snapshotFlow { audioSettings.value.downloadOnMeteredNetwork }
+                        combine(links, consent) { link, allowed -> link.prefetch(allowed) }
+                            .collectLatest { mode ->
+                                if (mode != WavePrefetchMode.OFF) {
+                                    warmPersonalWaveTracks(context, audioSettings.value, binding.serverProfileId, tracks)
+                                }
                             }
-                        }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -72,6 +97,14 @@ internal fun rememberPreparedPersonalWaveQueue(
     }
     return personalWaveQueue
 }
+
+// Artwork uses any usable connection, including metered Wi-Fi and cellular data.
+internal fun Flow<WaveArtworkRequest?>.availableWaveArtwork(
+    binding: ClientEventBinding,
+    links: Flow<WaveConnection>,
+): Flow<WaveArtworkRequest?> = combine(this, links, waveArtworkGeneration) { request, link, generation ->
+    request?.takeIf { link.vaultAvailable && it.owner == binding && it.generation == generation }
+}.distinctUntilChanged()
 
 internal fun canStartMyWave(context: ActiveQueueContext, roomActive: Boolean): Boolean =
     !roomActive && when (context) {

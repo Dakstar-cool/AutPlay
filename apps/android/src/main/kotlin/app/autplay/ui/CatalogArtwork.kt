@@ -18,6 +18,10 @@ import app.autplay.application.server.CatalogArtworkPending
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.application.library.TrackMetadataRepository
+import app.autplay.application.library.ArtworkCache
+import app.autplay.application.library.MISSING_COVER_TTL
+import app.autplay.application.library.markArtworkUsed
+import app.autplay.work.ArtworkMaintenanceWorker
 import app.autplay.networkAvailability
 import app.autplay.playback.PlaybackNetworkPriority
 import app.autplay.rememberArtistRanking
@@ -38,7 +42,7 @@ import kotlinx.coroutines.flow.update
 private val coverRequests = Semaphore(2)
 private val coverWrites = java.util.concurrent.atomic.AtomicInteger()
 
-private fun trimCoverFiles(directory: File) {
+private fun trimPortraitFiles(directory: File) {
     if (coverWrites.getAndIncrement() % 16 != 0) return
     val entries = directory.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") } ?: return
     var total = 0L
@@ -97,8 +101,8 @@ internal fun rememberCatalogBitmap(id: String?, portrait: Boolean = false, disco
             }
             withContext(Dispatchers.IO) {
                 val directory = File(context.cacheDir, "catalog-art").apply { mkdirs() }
-                val file = File(directory, name)
-                val missing = File(directory, file.name + ".missing")
+                val covers = ArtworkCache(context.filesDir, context.cacheDir)
+                val missing = File(directory, "$name.missing")
                 try {
                     fun showCachedOrMissing(): Boolean {
                         val cached = decodedImages.get(cacheKey)
@@ -106,6 +110,7 @@ internal fun rememberCatalogBitmap(id: String?, portrait: Boolean = false, disco
                             value = cached.bitmap
                             return true
                         }
+                        val file = covers.catalogFile(name)
                         if (file.isFile && file.length() in 1..1_048_576) {
                             val image = cached?.takeIf { it.savedAt == file.lastModified() }?.bitmap
                                 ?: decodeCover(file.readBytes())
@@ -115,11 +120,11 @@ internal fun rememberCatalogBitmap(id: String?, portrait: Boolean = false, disco
                                 if (System.currentTimeMillis() - file.lastModified() in 0 until COVER_TTL) return true
                             }
                         }
-                        return missing.isFile && System.currentTimeMillis() - missing.lastModified() in 0 until 43_200_000L
+                        return missing.isFile && System.currentTimeMillis() - missing.lastModified() in 0 until MISSING_COVER_TTL
                     }
                     if (showCachedOrMissing()) return@withContext
                     PlaybackNetworkPriority.current.awaitAudio()
-                    val lock = downloadLocks[(file.name.hashCode() and Int.MAX_VALUE) % downloadLocks.size]
+                    val lock = downloadLocks[(name.hashCode() and Int.MAX_VALUE) % downloadLocks.size]
                     lock.withLock {
                         if (showCachedOrMissing()) return@withLock
                         val api = AutPlayRuntime.serverFeatures(context, ClientEventBinding(user, device, profile))
@@ -130,15 +135,13 @@ internal fun rememberCatalogBitmap(id: String?, portrait: Boolean = false, disco
                             }
                         } ?: return@withLock
                         val image = decodeCover(bytes) ?: return@withLock
-                        val temp = File.createTempFile("cover-", ".tmp", directory)
-                        try { temp.writeBytes(bytes); temp.renameTo(file) } finally { temp.delete() }
+                        covers.storeCatalog(name, bytes)
                         decodedImages.put(cacheKey, CachedBitmap(image, System.currentTimeMillis()))
-                        missing.delete()
-                        trimCoverFiles(directory)
+                        ArtworkMaintenanceWorker.afterWrite(context)
                         value = image
                     }
                 } catch (cancelled: CancellationException) { throw cancelled } catch (error: Exception) {
-                    if (error.message == "SERVER_HTTP_404") runCatching { missing.writeText(""); trimCoverFiles(directory) }
+                    if (error.message == "SERVER_HTTP_404") runCatching { missing.writeText(""); ArtworkMaintenanceWorker.afterWrite(context) }
                 }
             }
         }
@@ -251,7 +254,7 @@ internal fun rememberChosenArtistPortrait(target: ArtistPortraitTarget?): Bitmap
                                 temp.delete()
                             }
                             decodedImages.put(cacheKey, CachedBitmap(bitmap, savedAt))
-                            trimCoverFiles(directory)
+                            trimPortraitFiles(directory)
                             value = bitmap
                         }
                         portraitChecks.put(cacheKey, PortraitCheck(revision, savedAt))
@@ -406,7 +409,7 @@ internal fun rememberMetadataBitmap(
                     val file = File(path)
                     val root = File(context.filesDir, "metadata-art").canonicalPath + File.separator
                     return if (file.canonicalPath.startsWith(root) && file.isFile && file.length() in 1..METADATA_COVER_MAX_BYTES)
-                        BitmapFactory.decodeFile(file.path) else null
+                        BitmapFactory.decodeFile(file.path)?.also { file.markArtworkUsed() } else null
                 }
                 try {
                     decodeCached(path ?: dao.artwork(profile, sha)?.filePath)?.let {

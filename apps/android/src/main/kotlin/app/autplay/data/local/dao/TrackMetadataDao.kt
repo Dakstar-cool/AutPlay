@@ -10,6 +10,54 @@ import app.autplay.data.local.entity.MetadataArtworkEntity
 import kotlinx.coroutines.flow.Flow
 
 data class CoverSource(val sha: String?, val ref: String?, val path: String?, val releaseMbid: String?)
+data class WaveCover(val track: String, val hasMetadata: Boolean, @Embedded val source: CoverSource)
+
+data class ArtworkReference(val profile: String, val sha: String?, val portrait: String?, val releaseMbid: String?)
+data class EmbeddedArtwork(val profile: String, val sha: String?)
+
+// A recording can be playable through another reference. Match LocalAudioDao.otherAudioForRecording,
+// including its conflict rule, without joining an entire library to itself.
+private const val OFFLINE_REFS = """
+    WITH sources AS (
+        SELECT u.server_profile_id, u.local_user_track_ref_id, u.server_recording_id, u.local_recording_id
+        FROM download_intent d JOIN user_track_ref u USING(local_user_track_ref_id)
+        WHERE COALESCE(d.server_profile_id,'legacy-unscoped')=u.server_profile_id
+          AND d.state NOT IN ('FAILED','CANCELLED','CANCELED')
+        UNION
+        SELECT u.server_profile_id, u.local_user_track_ref_id, u.server_recording_id, u.local_recording_id
+        FROM local_audio_state l JOIN user_track_ref u USING(local_user_track_ref_id)
+    ), offline AS (
+        SELECT server_profile_id, local_user_track_ref_id FROM sources
+        UNION
+        SELECT u.server_profile_id, u.local_user_track_ref_id FROM sources s
+        CROSS JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id
+          ON u.server_profile_id=s.server_profile_id AND u.server_recording_id=s.server_recording_id
+        WHERE u.deleted_at_ms IS NULL
+        UNION
+        SELECT u.server_profile_id, u.local_user_track_ref_id FROM sources s
+        CROSS JOIN user_track_ref u INDEXED BY index_user_track_ref_local_recording_id
+          ON u.server_profile_id=s.server_profile_id AND u.local_recording_id=s.local_recording_id
+        WHERE u.deleted_at_ms IS NULL AND (s.server_recording_id IS NULL OR u.server_recording_id IS NULL)
+    )
+"""
+
+private const val COVER_RELEASE = """
+    COALESCE(CASE WHEN json_valid(m.payload_json) THEN NULLIF(json_extract(m.payload_json,'$.fields.mb_release_id'), '') END, (
+        SELECT CASE WHEN COUNT(DISTINCT e.releaseMbid) = 1 THEN MIN(e.releaseMbid) END
+        FROM catalog_edition_track e
+        WHERE e.profile = u.server_profile_id AND e.recordingId = u.server_recording_id AND e.deleted = 0
+    ))
+"""
+
+// Ordinary browsing reads through the cache. Re-fetching the entire library after each
+// sync would immediately refill the space reclaimed by maintenance.
+private const val MISSING_ARTWORK = """
+    FROM offline o CROSS JOIN user_track_ref u USING(server_profile_id,local_user_track_ref_id)
+    CROSS JOIN track_metadata_projection m USING(server_profile_id,local_user_track_ref_id)
+    LEFT JOIN metadata_artwork_cache a ON a.server_profile_id=m.server_profile_id AND a.sha256=m.artwork_sha256
+    WHERE o.server_profile_id=:profile AND m.artwork_sha256>=:lowerSha AND m.artwork_sha256<:upperSha
+      AND a.sha256 IS NULL AND u.deleted_at_ms IS NULL AND u.server_user_track_ref_id IS NOT NULL
+"""
 
 data class LocalTagSource(val track: String, val uri: String)
 
@@ -105,15 +153,19 @@ interface TrackMetadataDao {
     fun portraitSources(profile: String, tracks: List<String>, artists: List<String>): Flow<List<ArtistPortraitSource>>
 
     @Query("""SELECT m.artwork_sha256 AS sha, u.server_user_track_ref_id AS ref, a.file_path AS path,
-            COALESCE(CASE WHEN json_valid(m.payload_json) THEN NULLIF(json_extract(m.payload_json,'$.fields.mb_release_id'), '') END, (
-                SELECT CASE WHEN COUNT(DISTINCT e.releaseMbid) = 1 THEN MIN(e.releaseMbid) END
-                FROM catalog_edition_track e
-                WHERE e.profile = u.server_profile_id AND e.recordingId = u.server_recording_id AND e.deleted = 0
-            )) AS releaseMbid
+            """ + COVER_RELEASE + """ AS releaseMbid
         FROM user_track_ref u LEFT JOIN track_metadata_projection m USING(server_profile_id,local_user_track_ref_id)
         LEFT JOIN metadata_artwork_cache a ON a.server_profile_id=m.server_profile_id AND a.sha256=m.artwork_sha256
         WHERE u.server_profile_id=:profile AND u.local_user_track_ref_id=:track AND u.deleted_at_ms IS NULL""")
     fun coverSource(profile: String, track: String): Flow<CoverSource?>
+
+    @Query("""SELECT u.local_user_track_ref_id AS track, m.local_user_track_ref_id IS NOT NULL AS hasMetadata,
+            m.artwork_sha256 AS sha, u.server_user_track_ref_id AS ref, a.file_path AS path,
+            """ + COVER_RELEASE + """ AS releaseMbid
+        FROM user_track_ref u LEFT JOIN track_metadata_projection m USING(server_profile_id,local_user_track_ref_id)
+        LEFT JOIN metadata_artwork_cache a ON a.server_profile_id=m.server_profile_id AND a.sha256=m.artwork_sha256
+        WHERE u.server_profile_id=:profile AND u.local_user_track_ref_id IN (:tracks) AND u.deleted_at_ms IS NULL""")
+    suspend fun waveCovers(profile: String, tracks: List<String>): List<WaveCover>
 
     @Upsert suspend fun upsert(row: TrackMetadataEntity)
     @Upsert suspend fun upsertArtwork(row: MetadataArtworkEntity)
@@ -182,8 +234,48 @@ interface TrackMetadataDao {
     suspend fun artwork(profile: String, sha: String): MetadataArtworkEntity?
     @Query("SELECT a.* FROM metadata_artwork_cache a JOIN track_metadata_projection m ON m.server_profile_id=a.server_profile_id AND m.artwork_sha256=a.sha256 WHERE m.server_profile_id=:profile AND m.local_user_track_ref_id=:track")
     fun observeArtwork(profile: String, track: String): Flow<MetadataArtworkEntity?>
-    @Query("SELECT m.* FROM track_metadata_projection m JOIN user_track_ref u ON u.local_user_track_ref_id=m.local_user_track_ref_id AND u.server_profile_id=m.server_profile_id LEFT JOIN metadata_artwork_cache a ON a.server_profile_id=m.server_profile_id AND a.sha256=m.artwork_sha256 WHERE m.server_profile_id=:profile AND m.artwork_sha256>=:lowerSha AND m.artwork_sha256<:upperSha AND a.sha256 IS NULL AND u.deleted_at_ms IS NULL AND EXISTS (SELECT 1 FROM library_entry l WHERE l.server_profile_id=m.server_profile_id AND l.local_user_track_ref_id=m.local_user_track_ref_id AND l.removed_at_ms IS NULL) ORDER BY m.local_user_track_ref_id ASC LIMIT :limit OFFSET :offset")
+    @Query(OFFLINE_REFS + " SELECT m.* " + MISSING_ARTWORK + " ORDER BY m.local_user_track_ref_id ASC LIMIT :limit OFFSET :offset")
     suspend fun missingArtwork(profile: String, lowerSha: String, upperSha: String, limit: Int, offset: Int = 0): List<TrackMetadataEntity>
-    @Query("SELECT COUNT(*) FROM track_metadata_projection m JOIN user_track_ref u ON u.local_user_track_ref_id=m.local_user_track_ref_id AND u.server_profile_id=m.server_profile_id LEFT JOIN metadata_artwork_cache a ON a.server_profile_id=m.server_profile_id AND a.sha256=m.artwork_sha256 WHERE m.server_profile_id=:profile AND m.artwork_sha256>=:lowerSha AND m.artwork_sha256<:upperSha AND a.sha256 IS NULL AND u.deleted_at_ms IS NULL AND EXISTS (SELECT 1 FROM library_entry l WHERE l.server_profile_id=m.server_profile_id AND l.local_user_track_ref_id=m.local_user_track_ref_id AND l.removed_at_ms IS NULL)")
+    @Query(OFFLINE_REFS + " SELECT COUNT(*) " + MISSING_ARTWORK)
     suspend fun missingArtworkCount(profile: String, lowerSha: String, upperSha: String): Int
+
+    @Query(OFFLINE_REFS + """, protected_tracks AS (
+        SELECT * FROM offline
+        UNION
+        SELECT COALESCE(s.server_profile_id,'legacy-unscoped'), e.local_user_track_ref_id
+        FROM queue_snapshot s JOIN queue_entry e ON e.queue_snapshot_id=s.queue_snapshot_id AND e.queue_entry_id=s.current_entry_id
+        WHERE s.active_slot='ACTIVE'
+    )
+    SELECT u.server_profile_id AS profile, m.artwork_sha256 AS sha,
+        CASE WHEN json_valid(m.payload_json) THEN json_extract(m.payload_json,'$.catalog_artist_image_v1.sha256') END AS portrait,
+        """ + COVER_RELEASE + """ AS releaseMbid
+    FROM protected_tracks p CROSS JOIN user_track_ref u USING(server_profile_id,local_user_track_ref_id)
+    LEFT JOIN track_metadata_projection m USING(server_profile_id,local_user_track_ref_id)""")
+    suspend fun protectedArtwork(): List<ArtworkReference>
+
+    // A selected edition can hide the original embedded picture without replacing it.
+    @Query("""SELECT server_profile_id AS profile, CASE WHEN json_valid(payload_json) THEN
+        COALESCE(json_extract(payload_json,'$.local_artwork_sha256'),
+            CASE WHEN json_extract(payload_json,'$.state')='LOCAL' THEN artwork_sha256 END)
+        END AS sha FROM track_metadata_projection
+        WHERE instr(payload_json,'local_artwork_sha256')>0 OR instr(payload_json,'"LOCAL"')>0""")
+    suspend fun embeddedArtwork(): List<EmbeddedArtwork>
+
+    @Query("""
+        SELECT DISTINCT u.local_user_track_ref_id FROM download_intent d CROSS JOIN user_track_ref u USING(local_user_track_ref_id)
+        LEFT JOIN track_metadata_projection m ON m.server_profile_id=u.server_profile_id AND m.local_user_track_ref_id=u.local_user_track_ref_id
+        LEFT JOIN metadata_artwork_cache a ON a.server_profile_id=m.server_profile_id AND a.sha256=m.artwork_sha256
+        WHERE COALESCE(d.server_profile_id,'legacy-unscoped')=:profile AND u.server_profile_id=:profile
+          AND d.state NOT IN ('FAILED','CANCELLED','CANCELED')
+          AND u.local_user_track_ref_id>:after AND u.deleted_at_ms IS NULL
+          AND a.sha256 IS NULL AND (m.local_user_track_ref_id IS NULL AND u.server_user_track_ref_id IS NOT NULL
+              OR (""" + COVER_RELEASE + """) IS NOT NULL)
+        ORDER BY u.local_user_track_ref_id LIMIT :limit""")
+    suspend fun offlineCoverTargets(profile: String, after: String, limit: Int): List<String>
+
+    @Query("SELECT * FROM metadata_artwork_cache")
+    suspend fun artworkIndex(): List<MetadataArtworkEntity>
+
+    @Query("DELETE FROM metadata_artwork_cache WHERE server_profile_id=:profile AND sha256 IN (:hashes)")
+    suspend fun forgetArtwork(profile: String, hashes: List<String>): Int
 }

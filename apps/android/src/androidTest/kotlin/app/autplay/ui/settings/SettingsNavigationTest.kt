@@ -20,6 +20,8 @@ import androidx.compose.ui.unit.dp
 import app.autplay.CheckForAndroidUpdate
 import app.autplay.LocalCheckForAndroidUpdate
 import app.autplay.R
+import app.autplay.application.storage.StorageResult
+import app.autplay.application.storage.StorageUsage
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.ui.AutPlayTheme
 import app.autplay.ui.AutPlayNavigationState
@@ -214,7 +216,42 @@ class SettingsNavigationTest {
         compose.onNodeWithTag("settings-row-settings-diagnostics").performScrollTo().assertIsDisplayed()
     }
 
-    @Test fun profileAndSixSectionsNavigateAndLocalAudioActionIsDirect() {
+    @Test fun storageConfirmsOnceReportsActualResultAndSupportsLargeText() {
+        val before = StorageUsage(4000, 100, 200, 300, 0, 1000, 0, 200, 10, 0)
+        val finished = CompletableDeferred<StorageResult>()
+        var clears = 0
+        compose.setContent {
+            AutPlayTheme {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                    Column(Modifier.width(320.dp).verticalScroll(rememberScrollState())) {
+                        StoragePage { clear ->
+                            if (!clear) StorageResult(before) else {
+                                clears++
+                                finished.await()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val clear = compose.onNodeWithTag("storage-clear")
+        clear.performScrollTo().assertIsEnabled().performClick()
+        compose.onNodeWithTag("storage-cancel").performClick()
+        compose.runOnIdle { assertEquals(0, clears) }
+        clear.performClick()
+        compose.onNodeWithTag("storage-confirm").performClick()
+        clear.assertIsNotEnabled()
+        compose.onNodeWithTag("storage-refresh").assertIsNotEnabled()
+        compose.runOnIdle {
+            assertEquals(1, clears)
+            finished.complete(StorageResult(before.copy(streams = 0, covers = 0), freed = 210L))
+        }
+        compose.onNodeWithTag("storage-status").performScrollTo().assertIsDisplayed()
+        clear.assertIsNotEnabled()
+        compose.onNodeWithTag("storage-refresh").assertIsEnabled()
+    }
+
+    @Test fun profileAndSevenSectionsNavigateAndLocalAudioActionIsDirect() {
         val page = mutableStateOf<UiDestination>(UiDestination.Settings)
         var audioRequests = 0
         compose.setContent {
@@ -228,7 +265,8 @@ class SettingsNavigationTest {
         compose.onNodeWithTag("settings-row-settings-downloads").assertDoesNotExist()
         compose.onNodeWithTag("settings-row-profile").performClick()
         compose.runOnIdle { assertEquals(UiDestination.Profile, page.value) }
-        assertEquals(6, UiDestination.settingsNavigation.size)
+        assertEquals(7, UiDestination.settingsNavigation.size)
+        assertEquals(UiDestination.SettingsStorage, UiDestination.fromRoute("settings-storage"))
         UiDestination.settingsNavigation.forEach { destination ->
             compose.runOnIdle { page.value = UiDestination.Settings }
             compose.onNodeWithTag("settings-row-${destination.route}").performScrollTo().performClick()

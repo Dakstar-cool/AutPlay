@@ -17,6 +17,7 @@ import app.autplay.application.server.ServerFeatureRepository
 import androidx.room3.withWriteTransaction
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.MetadataArtworkEntity
+import app.autplay.work.ArtworkMaintenanceWorker
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -24,6 +25,8 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
@@ -52,7 +55,9 @@ class TrackMetadataRepository(
         val artwork = dao.artwork(profile, sha)
         val usable = artwork != null && withContext(Dispatchers.IO) {
             val file = File(artwork.filePath)
-            file.isFile && artwork.byteSize in 1..2_097_152 && file.length() == artwork.byteSize
+            if (!file.isFile || artwork.byteSize !in 1..2_097_152 || file.length() != artwork.byteSize) return@withContext false
+            file.markArtworkUsed()
+            true
         }
         if (!usable) storeArtwork(profile, getArtwork(serverId, sha), sha)
     }
@@ -62,6 +67,51 @@ class TrackMetadataRepository(
             check(database.projectMetadata(profile, track, root)) { "METADATA_INVALID" }
             database.refreshTrackSearch(track)
         }
+    }
+
+    /** A download may precede metadata sync, or be represented solely by a release. */
+    internal suspend fun fetchDownloadCovers(profile: String, api: ServerFeatureRepository, after: String): String? =
+        withContext(Dispatchers.IO) {
+            val dao = database.trackMetadataDao()
+            val tracks = dao.offlineCoverTargets(profile, after, 40)
+            val covers = ArtworkCache(context.filesDir, context.cacheDir)
+            for (track in tracks) {
+                if (dao.get(profile, track) == null) {
+                    try {
+                        loadForPlayback(profile, track, api::trackMetadata, api::metadataArtwork)
+                    } catch (error: Exception) {
+                        if (error is kotlinx.coroutines.CancellationException || error.message != "SERVER_HTTP_404") throw error
+                    }
+                }
+                val source = dao.coverSource(profile, track).first() ?: continue
+                if (source.path != null) continue
+                source.releaseMbid?.let { fetchReleaseCover(api, covers, it, offline = true) }
+            }
+            tracks.lastOrNull()?.takeIf { tracks.size == 40 }
+        }
+
+    internal suspend fun fetchReleaseCover(
+        api: ServerFeatureRepository, covers: ArtworkCache, id: String, offline: Boolean,
+    ): Int {
+        if (runCatching { java.util.UUID.fromString(id).toString() }.getOrNull() != id) return 0
+        val cached = if (offline) covers.hasOfflineRelease(id) else covers.catalogFile(id).isFile
+        if (cached) return 0
+        val missing = File(context.cacheDir, "catalog-art/$id.missing")
+        if (missing.isFile && System.currentTimeMillis() - missing.lastModified() in 0 until MISSING_COVER_TTL) return 0
+        val bytes = try { api.catalogCover(id) } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException || error.message != "SERVER_HTTP_404") throw error
+            missing.parentFile?.mkdirs()
+            missing.writeText("")
+            ArtworkMaintenanceWorker.afterWrite(context)
+            return 0
+        }
+        if (bytes.size !in 1..1_048_576) return 0
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth !in 1..2048 || bounds.outHeight !in 1..2048) return 0
+        covers.storeCatalog(id, bytes, offline)
+        ArtworkMaintenanceWorker.afterWrite(context)
+        return bytes.size
     }
 
     suspend fun fetchArtwork(profile: String, api: ServerFeatureRepository, shard: ArtworkShard, offset: Int = 0): ArtworkBatchResult = withContext(Dispatchers.IO) {
@@ -98,12 +148,18 @@ class TrackMetadataRepository(
     }
 
     suspend fun storeArtwork(profile: String, bytes: ByteArray, sha: String = digest(bytes)): String = withContext(Dispatchers.IO) {
+        artworkPublication.withLock { writeArtwork(profile, bytes, sha) }
+        ArtworkMaintenanceWorker.afterWrite(context)
+        sha
+    }
+
+    private suspend fun writeArtwork(profile: String, bytes: ByteArray, sha: String) {
         require(bytes.size in 1..2_097_152 && sha.matches(Regex("[a-f0-9]{64}")))
         require(digest(bytes) == sha)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         require(bounds.outWidth in 1..500 && bounds.outHeight in 1..500 && bounds.outMimeType == "image/jpeg")
-        val directory = File(context.filesDir, "metadata-art/${digest(profile.toByteArray())}").apply { mkdirs() }
+        val directory = File(context.filesDir, "metadata-art/${artworkDirectory(profile)}").apply { mkdirs() }
         val target = File(directory, "$sha.jpg")
         val temporary = File.createTempFile("art-", ".part", directory)
         try {
@@ -111,7 +167,6 @@ class TrackMetadataRepository(
             Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             database.trackMetadataDao().upsertArtwork(MetadataArtworkEntity(profile, sha, target.absolutePath, bytes.size.toLong()))
         } finally { temporary.delete() }
-        sha
     }
 
     /** Read only the user-selected local media; never retag or replace its bytes. */
@@ -149,8 +204,7 @@ class TrackMetadataRepository(
             val artwork = if (reuseArtwork) null else reader.embeddedPicture?.takeIf { it.size <= 4_194_304 && digest(it) != MUZMO_PLACEHOLDER_ARTWORK_SHA256 }
                 ?.let { normalizeArtwork(it) }
                 ?: mediaStoreArtwork(uri)
-            val sha = if (reuseArtwork) previousArtwork else artwork?.takeUnless { digest(it) == MUZMO_PLACEHOLDER_ARTWORK_SHA256 }
-                ?.let { storeArtwork(ref.serverProfileId, it) }
+            val sha = if (reuseArtwork) previousArtwork else artwork?.let(::digest)?.takeUnless { it == MUZMO_PLACEHOLDER_ARTWORK_SHA256 }
             val root = buildJsonObject {
                 put("revision", 0); put("state", "LOCAL"); put("fields", values); put("local_reader_version", LOCAL_READER_VERSION)
                 put("provenance", buildJsonObject { values.keys.forEach { field -> put(field, buildJsonObject {
@@ -158,7 +212,12 @@ class TrackMetadataRepository(
                 }) } })
                 put("candidates", JsonArray(emptyList())); sha?.let { put("artwork_sha256", it) }
             }
-            project(ref.serverProfileId, track, root)
+            if (artwork != null && sha != null) {
+                artworkPublication.withLock {
+                    writeArtwork(ref.serverProfileId, artwork, sha)
+                    project(ref.serverProfileId, track, root)
+                }
+            } else project(ref.serverProfileId, track, root)
         } finally {
             reader.release()
         }

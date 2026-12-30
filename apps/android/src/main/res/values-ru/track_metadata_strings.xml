@@ -27,5 +27,5 @@
     <string name="metadata_edit">Изменить сведения</string>
     <string name="metadata_choose">Выбрать это издание</string>
     <string name="metadata_edit_hint">Изменённые поля сохранятся при обновлении. Даты: ГГГГ, ГГГГ-ММ или ГГГГ-ММ-ДД.</string>
-    <string name="metadata_backfill">Загрузить сведения и обложки музыки</string>
+    <string name="metadata_backfill">Загрузить сведения о музыке и обложки для офлайна</string>
 </resources>

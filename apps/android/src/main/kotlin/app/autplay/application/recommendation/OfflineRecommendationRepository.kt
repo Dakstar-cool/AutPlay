@@ -259,8 +259,19 @@ class OfflineRecommendationRepository(
             // Library and History rows. A profile cannot be silently reused by another user.
             resolveLineage(binding, nowMs)
             database.recommendationPackDao().upsert(entity)
+            pruneExpiredPacks(binding, nowMs)
         }
         return decoded
+    }
+
+    // Home may still present a pack exactly 24 hours after expiry. Bound the work on an
+    // upgraded database and let later Home visits and successful refreshes drain the backlog.
+    private suspend fun pruneExpiredPacks(binding: ClientEventBinding, nowMs: Long) {
+        if (nowMs <= HOME_STALE_FALLBACK_MS) return
+        database.recommendationPackDao().deleteExpiredPackBatch(
+            binding.serverProfileId.value, binding.userId.value, binding.deviceId.value,
+            binding.journalEpoch?.value, nowMs - HOME_STALE_FALLBACK_MS, PACK_CLEANUP_BATCH_SIZE,
+        )
     }
 
     /**
@@ -269,6 +280,7 @@ class OfflineRecommendationRepository(
      */
     suspend fun loadHomeFeed(binding: ClientEventBinding, nowMs: Long): HomeFeed = database.withWriteTransaction {
         val dao = database.recommendationPackDao()
+        pruneExpiredPacks(binding, nowMs)
         val stored = dao.latest(binding.serverProfileId.value, binding.userId.value, MAX_PACK_CANDIDATES)
         val fresh = stored.firstNotNullOfOrNull { entity -> decodeOrNull(entity, binding, nowMs, OfflinePackExpiryPolicy.FreshOnly) }
         val decoded = fresh ?: stored.firstNotNullOfOrNull { entity ->
@@ -634,7 +646,7 @@ class OfflineRecommendationRepository(
         nowMs: Long,
     ): List<HomeRecommendationItem> {
         val dao = database.recommendationPackDao()
-        dao.deleteExpiredDeltas(nowMs)
+        dao.deleteExpiredDeltas(binding.serverProfileId.value, binding.userId.value, binding.deviceId.value, nowMs)
         val stored = dao.delta(
             binding.serverProfileId.value,
             binding.userId.value,
@@ -892,6 +904,7 @@ class OfflineRecommendationRepository(
     )
 
     private companion object {
+        const val PACK_CLEANUP_BATCH_SIZE = 16
         const val MAX_PACK_CANDIDATES = 5
         const val HOME_STALE_FALLBACK_MS = 24L * 60 * 60 * 1000
     }
