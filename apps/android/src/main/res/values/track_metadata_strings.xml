@@ -27,5 +27,5 @@
     <string name="metadata_edit">Edit information</string>
     <string name="metadata_choose">Use this edition</string>
     <string name="metadata_edit_hint">Edited fields will be preserved during refresh. Dates: YYYY, YYYY-MM or YYYY-MM-DD.</string>
-    <string name="metadata_backfill">Load music information and covers</string>
+    <string name="metadata_backfill">Load music information and offline covers</string>
 </resources>

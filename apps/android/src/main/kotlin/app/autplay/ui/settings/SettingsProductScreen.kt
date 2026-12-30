@@ -71,6 +71,7 @@ internal fun SettingsProductScreen(
         UiDestination.SettingsAppearance -> AppearanceSettings(settings, onUpdate, onAppLanguageChange)
         UiDestination.SettingsPlayback -> PlaybackSettings(settings, onUpdate)
         UiDestination.SettingsMusic -> PhoneMusicTools(settings, onChooseAudio, onChooseLibraryRoot, onRescanLibraryRoot)
+        UiDestination.SettingsStorage -> StorageSettings()
         UiDestination.SettingsDownloads -> SettingsPageSurface {
             MeteredDownloadsSwitch(settings.downloadOnMeteredNetwork) { enabled ->
                 onUpdate { it.copy(downloadOnMeteredNetwork = enabled) }

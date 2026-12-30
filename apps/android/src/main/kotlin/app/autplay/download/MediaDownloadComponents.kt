@@ -15,9 +15,12 @@ import androidx.media3.exoplayer.offline.DownloaderFactory
 import androidx.media3.exoplayer.offline.DownloadManager
 import androidx.media3.exoplayer.offline.Download
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import app.autplay.playback.VaultPlaybackDataSource
+import app.autplay.playback.streamCacheDirectory
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +44,34 @@ object MediaDownloadComponents {
         state ?: create(context.applicationContext).also { state = it }
     }
 
+    /** Serialize cold removal with first use. Opening DownloadManager here could resume transfers. */
+    internal fun clearStreams(context: Context, clearOpen: (SimpleCache) -> Unit) {
+        val cache = synchronized(lock) {
+            val current = state
+            if (current == null) {
+                val directory = streamCacheDirectory(context)
+                if (!directory.exists()) return
+                if (Files.isSymbolicLink(context.cacheDir.toPath()) || SimpleCache.isCacheFolderLocked(directory))
+                    throw IOException("Stream cache is in use")
+                // Only cold removal is recursive. Do not follow a link to another store.
+                Files.walk(directory.toPath()).use { paths ->
+                    if (paths.anyMatch { Files.isSymbolicLink(it) }) throw IOException("Unexpected stream cache link")
+                }
+                val provider = StandaloneDatabaseProvider(context)
+                try {
+                    SimpleCache.delete(directory, provider)
+                } finally {
+                    provider.close()
+                }
+                if (directory.exists()) throw IOException("Stream cache could not be removed")
+                return
+            }
+            if (current.streamCache === current.downloadCache) throw IOException("Caches are not separate")
+            current.streamCache
+        }
+        clearOpen(cache)
+    }
+
     /** Instrumentation seam for exercising the real DownloadService with deterministic bytes. */
     internal fun replaceForTests(replacement: State?): State? = synchronized(lock) {
         state.also { state = replacement }
@@ -54,7 +85,7 @@ object MediaDownloadComponents {
             provider,
         )
         val streamCache = SimpleCache(
-            File(context.cacheDir, "media3-stream-cache"),
+            streamCacheDirectory(context),
             LeastRecentlyUsedCacheEvictor(STREAM_CACHE_BYTES),
             provider,
         )

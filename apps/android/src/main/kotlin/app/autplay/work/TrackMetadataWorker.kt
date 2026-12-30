@@ -21,10 +21,12 @@ class TrackMetadataWorker(context: Context, parameters: WorkerParameters) : Coro
         val settings = applicationNonSecretSettingsStore(applicationContext).settings.first()
         if (settings.activeServerProfileId?.value != profile) return Result.failure()
         val shardIndex = inputData.getInt("artworkShard", -1)
-        if (shardIndex == -1 && !inputData.getBoolean("backfill", false) && inputData.getString("track") == null) {
+        val after = inputData.getString("downloadAfter")
+        if (shardIndex == -1 && after == null && !inputData.getBoolean("backfill", false) && inputData.getString("track") == null) {
             // Old unsharded work already in WorkManager becomes a dispatcher after upgrade.
             return try {
                 TrackMetadataWork.startShards(applicationContext, profile)
+                TrackMetadataWork.downloadPage(applicationContext, profile, null)
                 Result.success()
             } catch (error: CancellationException) { throw error
             } catch (_: Exception) { Result.retry() }
@@ -34,6 +36,12 @@ class TrackMetadataWorker(context: Context, parameters: WorkerParameters) : Coro
         return try {
             val api = AutPlayRuntime.serverFeatures(applicationContext, binding)
             val repository = TrackMetadataRepository(applicationContext)
+            if (after != null) {
+                repository.fetchDownloadCovers(profile, api, after)?.let {
+                    TrackMetadataWork.downloadPage(applicationContext, profile, it)
+                }
+                return Result.success()
+            }
             val trackId = inputData.getString("track")
             val body = inputData.getString("command")
             if (inputData.getBoolean("backfill", false)) {
@@ -101,6 +109,18 @@ object TrackMetadataWork {
     fun artwork(context: Context, profile: String) {
         WorkManager.getInstance(context).enqueueUniqueWork("metadata-art-$profile", ExistingWorkPolicy.KEEP,
             request(profile).setInitialDelay(30, TimeUnit.SECONDS).build())
+    }
+    internal fun downloadChanged(context: Context, profile: String?) {
+        ArtworkMaintenanceWorker.afterWrite(context)
+        if (profile == null) return
+        WorkManager.getInstance(context).enqueueUniqueWork("metadata-download-$profile", ExistingWorkPolicy.KEEP,
+            request(profile).build())
+    }
+
+    internal suspend fun downloadPage(context: Context, profile: String, after: String?) {
+        val policy = if (after == null) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.APPEND_OR_REPLACE
+        WorkManager.getInstance(context).enqueueUniqueWork("metadata-release-$profile", policy,
+            request(profile).setInputData(workDataOf("profile" to profile, "downloadAfter" to after.orEmpty())).build()).await()
     }
     suspend fun startShards(context: Context, profile: String) {
         val manager = WorkManager.getInstance(context)

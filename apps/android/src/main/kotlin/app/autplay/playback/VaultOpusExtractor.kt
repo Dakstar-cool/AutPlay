@@ -276,7 +276,7 @@ internal fun cachedOpusSeekPosition(
     val start = estimate + prefix + gap
     val length = cache.getCachedLength(key, start, MAX_PAGE_SIZE.toLong())
     if (length < HEADER_SIZE) return estimate
-    val source = CacheDataSource(cache, null)
+    val source = protectedStreamReader(CacheDataSource(cache, null))
     val bytes = try {
         try {
             source.open(DataSpec.Builder().setUri(uri).setPosition(start).setLength(length).build())

@@ -293,6 +293,7 @@ class MainActivity : ComponentActivity() {
 
     private fun startAutPlay(savedInstanceState: Bundle?) {
         val database = AutPlayRuntime.database(applicationContext)
+        app.autplay.work.ArtworkMaintenanceWorker.start(applicationContext)
         val settingsStore = applicationNonSecretSettingsStore(applicationContext)
         val syncScheduler = AutPlayRuntime.syncScheduler(applicationContext)
         val playbackRepository = PlaybackPersistenceRepository(
@@ -3072,7 +3073,7 @@ private fun legacyView(destination: UiDestination): String = when (destination) 
     UiDestination.Statistics -> "Statistics"
     UiDestination.SettingsAccount -> "SettingsAccount"
     UiDestination.Settings, UiDestination.PrivacyAndData, UiDestination.SettingsPlayback,
-    UiDestination.SettingsMusic, UiDestination.SettingsDownloads, UiDestination.SettingsAppearance,
+    UiDestination.SettingsMusic, UiDestination.SettingsDownloads, UiDestination.SettingsStorage, UiDestination.SettingsAppearance,
     UiDestination.SettingsAbout, UiDestination.SettingsDiagnostics -> "Settings"
 }
 

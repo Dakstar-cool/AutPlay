@@ -3,6 +3,7 @@ package app.autplay.playback
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import app.autplay.application.library.markArtworkUsed
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -20,6 +21,7 @@ internal class PlaybackArtwork(private val directory: File) {
             if (!file.toPath().startsWith(directory.canonicalFile.toPath()) || !file.isFile ||
                 file.length() !in 1..2_097_152) return null
             // Metadata artwork filenames are immutable content hashes.
+            file.markArtworkUsed()
             thumbnails.get(file.path) ?: decodeThumbnail(file)?.also { thumbnails.put(file.path, it) }
         } catch (_: IOException) {
             null

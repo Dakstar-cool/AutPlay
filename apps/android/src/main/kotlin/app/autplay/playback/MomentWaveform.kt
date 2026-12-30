@@ -95,7 +95,8 @@ private suspend fun vaultAudio(context: Context, audio: ResolvedPlaybackSource):
         }
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
         val reader = if (cached != null) {
-            CacheDataSource.Factory().setCache(cached).createDataSource()
+            val source = CacheDataSource.Factory().setCache(cached).createDataSource()
+            if (cached === components.streamCache) protectedStreamReader(source) else source
         } else {
             if (audio.source != SelectedAudioSource.VAULT_STREAM || settings.streamQuality != StreamQuality.ORIGINAL ||
                 connectivity.waveConnection() != WaveConnection.FAST

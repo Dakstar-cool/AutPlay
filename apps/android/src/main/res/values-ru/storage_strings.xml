@@ -1,0 +1,29 @@
+<resources>
+    <string name="settings_storage">Хранилище</string>
+    <string name="storage_used">Занято на устройстве</string>
+    <string name="storage_cache_total">Кэш · %1$s</string>
+    <string name="storage_scope">Посчитаны файлы AutPlay для всех профилей на этом устройстве. Музыка из папок телефона сюда не входит.</string>
+    <string name="storage_measuring">Подсчитываем размер файлов…</string>
+    <string name="storage_clearing">Очищаем кэш…</string>
+    <string name="storage_error">Не удалось проверить хранилище. Обновите данные и повторите попытку.</string>
+    <string name="storage_partial">Освобождено %1$s. Часть файлов осталась. Они могут использоваться плеером.</string>
+    <string name="storage_freed">Освобождено %1$s</string>
+    <string name="storage_empty">Кэш пуст</string>
+    <string name="storage_clear">Очистить кэш</string>
+    <string name="storage_temporary">Временные файлы</string>
+    <string name="storage_streams">Потоковое аудио</string>
+    <string name="storage_covers">Обложки</string>
+    <string name="storage_portraits">Фото исполнителей</string>
+    <string name="storage_temporary_hint">Кэш снова появится при прослушивании и просмотре музыки. Занятые файлы плеера останутся до следующей очистки.</string>
+    <string name="storage_kept">Останется после очистки</string>
+    <string name="storage_music">Скачанная музыка и предзагрузки</string>
+    <string name="storage_saved_covers">Сохранённые обложки и фото</string>
+    <string name="storage_databases">Базы данных и журналы</string>
+    <string name="storage_voice">Голосовое управление</string>
+    <string name="storage_updates">Установщики обновлений</string>
+    <string name="storage_apk">Пакет приложения</string>
+    <string name="storage_other">Прочие данные</string>
+    <string name="storage_kept_hint">В базах хранятся медиатека, история, очереди и рекомендации. Размер файлов может отличаться от расчёта Android.</string>
+    <string name="storage_confirm_title">Очистить кэш?</string>
+    <string name="storage_confirm_body">Можно освободить до %1$s. Удалим временное аудио, обложки и фото исполнителей во всех профилях. Скачанная музыка и её обложки останутся доступны без сети.</string>
+</resources>

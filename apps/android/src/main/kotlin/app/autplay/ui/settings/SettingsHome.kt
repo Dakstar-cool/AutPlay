@@ -93,6 +93,7 @@ internal fun SettingsHome(
                         else R.string.settings_mobile_disabled),
                     title = stringResource(R.string.settings_downloads_network),
                 )
+                SettingsNavigationRow(UiDestination.SettingsStorage, onNavigate)
             }
         }
         PreferenceSurface {
