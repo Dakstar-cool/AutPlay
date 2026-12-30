@@ -1272,7 +1272,7 @@ def personal_release_watcher(backend, state: Path, mode: str):
     from autplay.adapters.postgresql.personal_release_queue import PersonalReleaseQueue
     from autplay.application.personal_release_watcher import PersonalReleaseWatcher
 
-    if mode not in {"metadata", "vault"} or not backend.personal_releases_enabled or (
+    if mode not in {"metadata", "library", "vault"} or not backend.personal_releases_enabled or (
         mode == "vault" and backend.agent is None
     ):
         raise ReceiptError("personal_release_settings_incomplete")
@@ -1280,6 +1280,7 @@ def personal_release_watcher(backend, state: Path, mode: str):
         PersonalReleaseQueue(backend.sessions, backend.owner),
         state / "personal-releases" / "report.json", backend.authorize,
         agent=backend.agent if mode == "vault" else None,
+        local_vault=mode == "library",
         jamendo_client_id=backend.release_jamendo_id,
         yandex_enabled=backend.release_yandex_enabled,
     )
@@ -1298,7 +1299,7 @@ def main() -> int:
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--max-active", type=int, default=16, choices=range(1, 65))
     parser.add_argument("--popular-releases-config", type=Path)
-    parser.add_argument("--personal-releases", choices=("off", "metadata", "vault"), default="off")
+    parser.add_argument("--personal-releases", choices=("off", "metadata", "library", "vault"), default="off")
     args = parser.parse_args()
     if args.popular_releases_config is not None:
         from autplay.application.popular_releases import read_release_settings

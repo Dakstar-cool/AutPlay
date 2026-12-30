@@ -64,7 +64,9 @@ def test_direct_heart_needs_no_play_and_does_not_subscribe(db: Session) -> None:
     db.connection().exec_driver_sql("PRAGMA query_only=ON")
     assert favorite_release_artists(db, OWNER, NOW) == ({ARTIST: _START}, set())
     assert favorite_release_artists(db, OTHER, NOW) == ({NAMESAKE: _START}, {ARTIST})
-    member = ReleaseAudienceMember(ARTIST, listening_audience_id(OWNER, ARTIST), _START, False)
+    member = ReleaseAudienceMember(
+        ARTIST, listening_audience_id(OWNER, ARTIST), _START, False, favorite=True
+    )
     assert personal_release_audience(db, OWNER, NOW) == (member,)
     assert release_audience_member(db, OWNER, ARTIST, NOW) == member
     assert release_audience_member(db, OWNER, NAMESAKE, NOW) is None
@@ -75,6 +77,22 @@ def test_artist_exclusion_is_independent_of_likes_and_removals(db: Session) -> N
     _exclude(db, ARTIST, True)
     _exclude(db, NAMESAKE, True)
     assert favorite_release_artists(db, OWNER, NOW) == ({}, {ARTIST, NAMESAKE})
+
+
+def test_artist_heart_and_subscription_keep_independent_flags(db: Session) -> None:
+    follow = UUID(int=28)
+    run = db.connection().exec_driver_sql
+    run(
+        "INSERT INTO discovery.artist_subscription VALUES (?,?,?,?)",
+        (OWNER.hex, ARTIST.hex, follow.hex, NOW.isoformat(" ")),
+    )
+    _heart(db, _KEY)
+    for favorite in (True, False):
+        if not favorite:
+            _heart(db, _KEY, liked=False, changed=_WHEN + 1)
+        member = ReleaseAudienceMember(ARTIST, follow, NOW, True, favorite=favorite)
+        assert personal_release_audience(db, OWNER, NOW) == (member,)
+        assert release_audience_member(db, OWNER, ARTIST, NOW) == member
 
 
 def test_exclusion_vetoes_implicit_sources_but_preserves_an_explicit_follow(db: Session) -> None:

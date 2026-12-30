@@ -38,11 +38,18 @@ class PersonalTrack:
     item: AgentRecording
 
 
-def eligible_day(value: object, member: ReleaseAudienceMember, today: date) -> date | None:
+def eligible_day(
+    value: object, member: ReleaseAudienceMember, today: date, *, local_library: bool = False
+) -> date | None:
     day = precise_date(value)
     if not day or not today - timedelta(days=6) <= day <= today:
         return None
-    if day < member.subscribed_at.astimezone(UTC).date():
+    # An active favorite covers the whole display week for the owner's own
+    # library. The original timestamp and other source grants stay intact.
+    if (
+        not (local_library and member.favorite)
+        and day < member.subscribed_at.astimezone(UTC).date()
+    ):
         return None
     return day
 

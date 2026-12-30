@@ -85,6 +85,8 @@ def cache_weekly_releases(
     http: PublicReleaseHttp,
     members: Iterable[ReleaseAudienceMember],
     now: datetime,
+    *,
+    observed: dict[UUID, dict[str, str]] | None = None,
 ) -> int:
     """Fetch one public week and return the number of newly published metadata cards."""
     if now.utcoffset() is None:
@@ -106,6 +108,9 @@ def cache_weekly_releases(
         if len(labels) != 1:
             continue
         (name,) = labels
+        if observed is not None:
+            # Keep exact IDs even when the artist's overview already has cards.
+            observed[artist] = {row.release_id: row.date for row in releases}
         items = _supplement(artist, name, releases, today)
         count += _publish(cache, artist, items, now)
     return count

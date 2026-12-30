@@ -1,7 +1,7 @@
 """Read-only release checks. Favorites and listening never create subscriptions."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 from typing import Any
@@ -35,6 +35,7 @@ class ReleaseAudienceMember:
     subscription_id: UUID
     subscribed_at: datetime
     explicit: bool
+    favorite: bool = False
 
 
 def listening_audience_id(owner: UUID, artist: UUID) -> UUID:
@@ -294,11 +295,9 @@ def _audience(
         mbid: ReleaseAudienceMember(mbid, identity, started, True)
         for mbid, identity, started in session.execute(explicit)
     }
-    if artist is not None and result:
-        return tuple(result.values())
     liked_artists, excluded = favorite_release_artists(session, owner, now)
     if artist in excluded:
-        return ()
+        return tuple(result.values())
     tracks, likes = _credits(session, owner, now, artist)
     for mbid, liked in liked_artists.items():
         if artist is None or artist == mbid:
@@ -348,12 +347,16 @@ def _audience(
                         mbid, listening_audience_id(owner, mbid), start + remaining * _MS, False
                     )
     for mbid, liked in likes.items():
-        if mbid in ignored:
+        if mbid in excluded:
             continue
         current = result.get(mbid)
-        if current is None or (not current.explicit and liked < current.subscribed_at):
+        # A current heart is independent of the earlier listening threshold
+        # and of the generation and start date of an explicit subscription.
+        if current is not None and (current.explicit or current.subscribed_at <= liked):
+            result[mbid] = replace(current, favorite=True)
+        else:
             result[mbid] = ReleaseAudienceMember(
-                mbid, listening_audience_id(owner, mbid), liked, False
+                mbid, listening_audience_id(owner, mbid), liked, False, favorite=True
             )
     return tuple(result[key] for key in sorted(result))
 

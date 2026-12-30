@@ -125,8 +125,12 @@ def _favorite(
     return recording, entry, preference
 
 
-def _implicit(artist: UUID = ARTIST, since: datetime = LIKED) -> ReleaseAudienceMember:
-    return ReleaseAudienceMember(artist, listening_audience_id(OWNER, artist), since, False)
+def _implicit(
+    artist: UUID = ARTIST, since: datetime = LIKED, *, favorite: bool = True
+) -> ReleaseAudienceMember:
+    return ReleaseAudienceMember(
+        artist, listening_audience_id(OWNER, artist), since, False, favorite=favorite
+    )
 
 
 def _check(db: Session, *expected: ReleaseAudienceMember) -> None:
@@ -151,7 +155,7 @@ def test_explicit_follow_wins_then_unlike_removes_the_implicit_audience(db: Sess
     _, _, pref = _favorite(db, _credit(db, (_artist(db, ARTIST), "PRIMARY")), legacy=True)
     _check(db, _implicit(since=LIKED + timedelta(days=1)))
     follow = _save(db, ArtistSubscriptionRow(user_id=OWNER, artist_mbid=ARTIST, subscribed_at=NOW))
-    _check(db, ReleaseAudienceMember(ARTIST, follow.subscription_id, NOW, True))
+    _check(db, ReleaseAudienceMember(ARTIST, follow.subscription_id, NOW, True, favorite=True))
     db.delete(follow)
     _check(db, _implicit(since=LIKED + timedelta(days=1)))
     pref.preference = "NEUTRAL"
@@ -210,7 +214,7 @@ def test_hour_survives_removal_of_the_earlier_favorite_from_the_library(db: Sess
     )
     _check(db, _implicit())
     entry.removed_at = NOW
-    _check(db, _implicit(since=NOW - timedelta(hours=1)))
+    _check(db, _implicit(since=NOW - timedelta(hours=1), favorite=False))
 
 
 def test_multiple_artist_ids_for_one_credit_cannot_be_resolved_by_the_target(db: Session) -> None:

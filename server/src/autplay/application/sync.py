@@ -215,6 +215,65 @@ class CatalogArtistSyncPublisher:
             recording_scope = None
         projections = _catalog_artist_projections(session, owner_user_id, recording_scope)
         projections.extend(_edition_tracks(session, owner_user_id, recording_scope))
+        return self._publish_projections(session, owner_user_id, projections, candidates)
+
+    def publish_edition(self, session: Session, owner_user_id: UUID, release_id: UUID) -> int:
+        """Publish one local edition for existing owner references, without retagging them."""
+        _acquire_sync_owner_publish_lock(session, owner_user_id)
+        # Derive the entire proof from the same owner visibility as _edition_tracks.
+        # A newly added position can change the proof of an already known release.
+        scope = tuple(
+            session.scalars(
+                select(ReleaseTrackRow.recording_id)
+                .join(MediumRow, MediumRow.medium_id == ReleaseTrackRow.medium_id)
+                .join(UserTrackRefRow, UserTrackRefRow.recording_id == ReleaseTrackRow.recording_id)
+                .where(
+                    MediumRow.release_id == release_id,
+                    UserTrackRefRow.user_id == owner_user_id,
+                    UserTrackRefRow.deleted_at.is_(None),
+                )
+                .distinct()
+            )
+        )
+        if not scope:
+            return 0
+        # These recordings may appear on other releases. Their owner proofs would
+        # be incomplete at this scope, so retain only the requested release's links.
+        related = _catalog_artist_projections(session, owner_user_id, scope)
+        links = [
+            row
+            for row in related
+            if row.aggregate_type == "RECORDING_ARTIST_CREDIT"
+            or (row.aggregate_type == "RELEASE_ARTIST_CREDIT" and row.aggregate_id == release_id)
+        ]
+        credit_ids = {row.payload["artist_credit_id"] for row in links}
+        credits = [
+            row
+            for row in related
+            if row.aggregate_type == "ARTIST_CREDIT" and str(row.aggregate_id) in credit_ids
+        ]
+        artists = {name["artist_id"] for credit in credits for name in credit.payload["names"]}
+        projections = [
+            row
+            for row in related
+            if row.aggregate_type == "ARTIST" and str(row.aggregate_id) in artists
+        ]
+        projections.extend(credits)
+        projections.extend(links)
+        projections.extend(
+            row
+            for row in _edition_tracks(session, owner_user_id, scope)
+            if row.payload["release_id"] == str(release_id)
+        )
+        return self._publish_projections(session, owner_user_id, projections, [])
+
+    @staticmethod
+    def _publish_projections(
+        session: Session,
+        owner_user_id: UUID,
+        projections: Sequence[CatalogArtistProjection],
+        candidates: list[dict[str, Any]],
+    ) -> int:
         for projection in projections:
             # A release's source row_version can stay unchanged while this owner's
             # reachable recording closure changes.  Bind event identity to the full

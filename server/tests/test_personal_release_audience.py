@@ -150,6 +150,33 @@ def test_hour_uses_credited_mbid_across_tracks_without_namesakes_or_repeat_credi
     assert member.subscription_id != listening_audience_id(OWNER, NAMESAKE)
 
 
+def test_later_favorite_preserves_the_hour_and_only_marks_active_membership(db: Session) -> None:
+    _track(db, 10)
+    _track(db, 11)
+    _play(db, 100, 10, 3_600_000)
+    run = db.connection().exec_driver_sql
+    run(
+        "INSERT INTO library.user_track_preference (user_track_ref_id,preference,liked_at_ms) "
+        "VALUES (?,'LIKED',?)",
+        (UUID(int=11).hex, int(NOW.timestamp()) * 1000),
+    )
+    for favorite in (True, False):
+        if not favorite:
+            run(
+                "UPDATE library.library_entry SET removed_at=? WHERE user_track_ref_id=?",
+                (NOW.isoformat(), UUID(int=11).hex),
+            )
+        member = ReleaseAudienceMember(
+            ARTIST,
+            listening_audience_id(OWNER, ARTIST),
+            START + timedelta(hours=1),
+            False,
+            favorite=favorite,
+        )
+        assert personal_release_audience(db, OWNER, NOW) == (member,)
+        assert release_audience_member(db, OWNER, ARTIST, NOW) == member
+
+
 def test_explicit_follow_preserves_its_generation_and_date(db: Session) -> None:
     _track(db, 10)
     _play(db, 100, 10, 3_600_000)

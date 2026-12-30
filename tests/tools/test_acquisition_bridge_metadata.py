@@ -155,6 +155,9 @@ def test_personal_watch_requires_owner_settings_and_separates_metadata(tmp_path)
     backend.agent = Mock()
     metadata = bridge.personal_release_watcher(backend, tmp_path, "metadata")
     assert metadata.agent is None
+    assert not metadata.local_vault
+    local = bridge.personal_release_watcher(backend, tmp_path, "library")
+    assert local.local_vault and local.agent is None
     watcher = bridge.personal_release_watcher(backend, tmp_path, "vault")
     assert watcher.queue.owner == backend.owner
     assert watcher.agent is backend.agent

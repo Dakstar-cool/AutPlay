@@ -79,6 +79,7 @@ class PersonalReleaseWatcher:
         *,
         agent: SharedAcquisition | None,
         jamendo_client_id: str | None,
+        local_vault: bool = False,
         yandex_enabled: bool = True,
         clock: Callable[[], datetime] = _now,
     ) -> None:
@@ -86,6 +87,9 @@ class PersonalReleaseWatcher:
         self.report = report
         self.authorize = authorize
         self.agent = agent
+        if local_vault and agent is not None:
+            raise ValueError("local_vault_requires_no_external_agent")
+        self.local_vault = local_vault
         self.clock = clock
         self.catalog = PersonalCatalog(
             queue.cache,
@@ -101,18 +105,57 @@ class PersonalReleaseWatcher:
         self.queue.authorize(actor, self.clock())
         return actor
 
-    def _due(self, now: datetime) -> bool:
+    def _deadline(self, path: Path, now: datetime) -> datetime | None:
         try:
-            with self.report.open("rb") as stream:
+            with path.open("rb") as stream:
                 report = json.loads(stream.read(4097))
         except FileNotFoundError, ValueError:
-            return True
+            return None
         if not isinstance(report, dict) or report.get("owner") != str(self.queue.owner):
-            return True
+            return None
         if report.get("vault") != (self.agent is not None):
-            return True
+            return None
         deadline = _retry_at(report.get("next_scan_at"))
-        return not deadline or not now < deadline <= now + INTERVAL
+        return deadline if deadline and now < deadline <= now + INTERVAL else None
+
+    def _due(self, now: datetime) -> bool:
+        return self._deadline(self.report, now) is None
+
+    def scan_library(self, stop: Event) -> None:
+        if not self.local_vault or stop.is_set():
+            return
+        from autplay.application.local_vault_releases import check_library
+
+        now = self.clock()
+        path = self.report.with_name("local-vault.json")
+        if self._deadline(path, now):
+            return
+        self._owner()
+        members = self.queue.audience(now)
+        http = PublicReleaseHttp(max_requests=150, stop=stop.is_set, use_metadata_proxy=True)
+        try:
+            result = check_library(self.queue, members, http, stop, self._owner, self.clock)
+        finally:
+            http.close()
+        if stop.is_set():
+            return
+        self._owner()
+        # A first local pass can happen between scheduled artist checks. Keep
+        # the previous deadline, then follow the regular six-hour cadence.
+        deadline = self._deadline(self.report, now) or now + INTERVAL
+        if result["errors"]:
+            deadline = min(deadline, now + timedelta(minutes=15))
+        _replace_json(
+            path,
+            {
+                "owner": str(self.queue.owner),
+                "vault": False,
+                "local_vault": True,
+                "scanned_at": now.isoformat(),
+                "next_scan_at": deadline.isoformat(),
+                **result,
+            },
+        )
 
     def scan(self, stop: Event) -> int | None:
         now = self.clock()
@@ -223,6 +266,11 @@ class PersonalReleaseWatcher:
 
     def run(self, stop: Event) -> None:
         while not stop.is_set():
+            if self.local_vault:
+                try:
+                    self.scan_library(stop)
+                except Exception:
+                    _LOG.warning("Local release check could not finish")
             try:
                 self.scan(stop)
             except Exception:
