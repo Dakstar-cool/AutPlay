@@ -84,25 +84,25 @@ internal fun AccountSignInScreen(
         Modifier.fillMaxSize().systemBarsPadding().imePadding().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text(stringResource(R.string.account_sign_in_offline), style = MaterialTheme.typography.headlineMedium)
-        Text("@$publicId")
+        app.autplay.ui.AccountEntryHeading(R.string.account_sign_in_offline)
+        Text("@$publicId", style = MaterialTheme.typography.titleMedium)
         AccountPasswordField(
-            password, { password = it.take(256); failed = false }, R.string.portable_account_password,
+            password, { password = it; failed = false }, R.string.portable_account_password,
             modifier = Modifier.fillMaxWidth(), enabled = !busy, isError = failed,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { submit() }),
         )
         if (failed) Text(stringResource(R.string.account_offline_password_invalid), color = MaterialTheme.colorScheme.error,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        Button(
+            enabled = !busy && password.isNotEmpty(), modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
+            onClick = { submit() },
+        ) { Text(stringResource(R.string.account_sign_in)) }
         if (onForgotPassword != null) {
-            TextButton(onClick = { leave(onForgotPassword) }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
+            TextButton(onClick = { leave(onForgotPassword) }, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                 Text(stringResource(R.string.account_start_forgot))
             }
         }
-        Button(
-            enabled = !busy && password.isNotEmpty(), modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            onClick = { submit() },
-        ) { Text(stringResource(R.string.account_sign_in)) }
         if (onBackToServer != null) {
             TextButton(onClick = { leave(onBackToServer) }, enabled = !busy) { Text(stringResource(R.string.account_sign_in_server)) }
         }
@@ -182,7 +182,7 @@ internal fun AccountSignOutDialog(
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 ) { Text(stringResource(R.string.account_sign_out_defer)) }
                 if (needsPassword) AccountPasswordField(
-                    value = password, onValueChange = { password = it.take(256); failed = false },
+                    value = password, onValueChange = { password = it; failed = false },
                     label = R.string.portable_account_password, enabled = !busy, modifier = Modifier.fillMaxWidth(),
                     supportingText = { Text("@$publicId") },
                 )

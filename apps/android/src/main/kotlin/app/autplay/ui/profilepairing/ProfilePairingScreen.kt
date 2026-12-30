@@ -956,7 +956,7 @@ private fun ProfileActionConfirmation(
                     singleLine = true, enabled = enabled, modifier = Modifier.fillMaxWidth(),
                 )
                 AccountPasswordField(
-                    value = password, onValueChange = { password = it.take(256); failed = false },
+                    value = password, onValueChange = { password = it; failed = false },
                     label = R.string.portable_account_password, enabled = enabled, modifier = Modifier.fillMaxWidth(),
                 )
                 if (failed) Text(

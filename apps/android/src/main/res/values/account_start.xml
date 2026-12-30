@@ -1,17 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="account_start_choice">Connect to Sona to access your server library, or listen to music on this phone.</string>
+    <string name="onboarding_sona_title">Sona account</string>
+    <string name="onboarding_register_mode">Register</string>
+    <string name="onboarding_login_submit">Sign in</string>
+    <string name="account_start_server_detail">Sign in or create a server account</string>
+    <string name="account_start_local_detail">Play music stored on this phone</string>
+    <string name="account_start_second_detail">Scan a QR code from your first phone</string>
     <string name="account_start_existing">Already have an account?</string>
     <string name="account_start_second_phone">Connect a second phone</string>
     <string name="account_start_recover">Recover account</string>
     <string name="account_start_forgot">Forgot password?</string>
-    <string name="account_start_saved">Saved on this phone · @%1$s</string>
+    <string name="account_start_saved">Your profile · @%1$s</string>
     <string name="account_start_sign_in_sona">Sign in to Sona</string>
     <string name="account_start_use_password">Sign in with a password</string>
-    <string name="account_start_local_id">Use this ID to sign in to your profile on this phone. You can set it up offline. The ID is not yet registered on Sona.</string>
+    <string name="account_start_local_id">This profile stays on your phone. You can connect to Sona later.</string>
     <string name="account_start_id_rules">3–24 characters. Use letters A–Z, numbers and _</string>
-    <string name="account_start_password_rules">7–128 characters, including a symbol such as ! or _</string>
-    <string name="account_start_password_invalid">Use 7–128 characters with a symbol. Avoid repeated characters. Spaces do not count as symbols.</string>
     <string name="account_start_account_server">Account server · %1$s</string>
     <string name="account_start_music_server">Music server · %1$s</string>
     <string name="account_start_keep_address">Keep previous address</string>

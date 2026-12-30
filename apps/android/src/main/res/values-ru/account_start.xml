@@ -1,17 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="account_start_choice">Подключите Sona для доступа к музыке на сервере или слушайте музыку с телефона.</string>
+    <string name="onboarding_sona_title">Аккаунт Sona</string>
+    <string name="onboarding_register_mode">Регистрация</string>
+    <string name="onboarding_login_submit">Войти</string>
+    <string name="account_start_server_detail">Войти или зарегистрироваться на сервере</string>
+    <string name="account_start_local_detail">Музыка с этого телефона</string>
+    <string name="account_start_second_detail">По QR-коду с первого телефона</string>
     <string name="account_start_existing">Уже есть аккаунт?</string>
     <string name="account_start_second_phone">Подключить второй телефон</string>
     <string name="account_start_recover">Восстановить аккаунт</string>
     <string name="account_start_forgot">Забыли пароль?</string>
-    <string name="account_start_saved">На этом телефоне сохранён @%1$s</string>
+    <string name="account_start_saved">Ваш профиль · @%1$s</string>
     <string name="account_start_sign_in_sona">Войти на Sona</string>
     <string name="account_start_use_password">Войти по паролю</string>
-    <string name="account_start_local_id">ID понадобится для входа в ваш профиль на телефоне. Интернет не нужен. Этот ID пока не зарегистрирован на Sona.</string>
+    <string name="account_start_local_id">Профиль сохранится на этом телефоне. Sona можно подключить позже.</string>
     <string name="account_start_id_rules">3–24 символа. Латинские буквы, цифры и _</string>
-    <string name="account_start_password_rules">7–128 символов, включая спецсимвол, например ! или _</string>
-    <string name="account_start_password_invalid">Нужны 7–128 символов и спецсимвол. Избегайте повторов. Пробел не считается спецсимволом.</string>
     <string name="account_start_account_server">Сервер аккаунта · %1$s</string>
     <string name="account_start_music_server">Сервер музыки · %1$s</string>
     <string name="account_start_keep_address">Оставить прежний адрес</string>

@@ -1119,20 +1119,23 @@ class ProfilePairingScreenTest {
     @Test
     fun approvedAdmissionRequiresExplicitAccountConfirmation() {
         val confirmations = AtomicInteger(0)
+        val account = AdmissionAccount(UserId("66666666-6666-4666-8666-666666666666"), "Owner")
         render(
             ProfilePairingUiState(
                 pairing = connectedState(),
                 admission = AdmissionUiState(
                     AdmissionState.Approved(
                         approvedCheckpoint(),
-                        AdmissionAccount(UserId("66666666-6666-4666-8666-666666666666"), "Owner"),
+                        account,
                     ),
                 ),
             ),
             ProfilePairingActions(admission = AdmissionActions(confirmAccount = confirmations::incrementAndGet)),
         )
-        compose.onNodeWithText("Approved for Owner (66666666-6666-4666-8666-666666666666). Confirm this account before connecting.").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("Confirm account").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText(context.getString(R.string.admission_approved_account, account.label, account.userId.value))
+            .performScrollTo().assertIsDisplayed()
+        compose.runOnIdle { assertEquals(0, confirmations.get()) }
+        label(R.string.admission_confirm_account).performScrollTo().assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(1, confirmations.get()) }
     }
 

@@ -237,10 +237,10 @@ internal fun AccountRestoreForm(
 
     if (online && origin != null && destination != null) Text(stringResource(R.string.account_restore_scope, origin))
     if (destination != null && (useCode || file.publicId != null)) {
-        AccountPasswordField(password, { password = it.take(256); error = null }, R.string.portable_account_new_password,
-            enabled = !busy, modifier = Modifier.fillMaxWidth())
-        Text(stringResource(R.string.portable_account_password_rules), style = MaterialTheme.typography.bodySmall)
-        AccountPasswordField(repeated, { repeated = it.take(256); error = null }, R.string.portable_account_password_repeat,
+        AccountPasswordField(password, { password = it; error = null }, R.string.portable_account_new_password,
+            enabled = !busy, modifier = Modifier.fillMaxWidth(), isError = password.isNotEmpty() && !validPassword)
+        if (password.isNotEmpty() && !validPassword) RestoreMessage(R.string.portable_account_password_rules)
+        AccountPasswordField(repeated, { repeated = it; error = null }, R.string.portable_account_password_repeat,
             enabled = !busy, modifier = Modifier.fillMaxWidth(), isError = repeated.isNotEmpty() && repeated != password)
         if (repeated.isNotEmpty() && repeated != password) RestoreMessage(R.string.account_restore_mismatch)
         val ready = !busy && !status.pendingEnrollment && publicId != null && validPassword && password == repeated &&

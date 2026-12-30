@@ -8,10 +8,14 @@ import androidx.activity.result.ActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.core.app.ActivityOptionsCompat
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -41,7 +45,41 @@ import org.junit.Test
 class WelcomeOnboardingScreenTest {
     @get:Rule val composeRule = createComposeRule()
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
-    private val phrase = "first-users-test-phrase"
+    private val phrase = "abcdefgh"
+
+    @Test
+    fun largeTextKeepsBothModesReachableAndPasswordsSeparate() {
+        composeRule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale = 2f)) {
+                AutPlayTheme {
+                    WelcomeOnboardingScreen(
+                        onComplete = { _, _ -> true },
+                        existingAccount = { _, _, _ -> true },
+                        newServerAccount = { _, _, _ -> true },
+                    )
+                }
+            }
+        }
+        field(R.string.onboarding_connect_sona).performScrollTo().performClick()
+        field(R.string.onboarding_sign_in_mode).assertIsSelected()
+        field(R.string.onboarding_register_mode).assertIsNotSelected().performScrollTo().assertIsDisplayed().performClick()
+        field(R.string.onboarding_register_mode).assertIsSelected()
+        field(R.string.account_start_id_rules).assertDoesNotExist()
+        field(R.string.portable_account_password_rules).assertDoesNotExist()
+        field(R.string.profile_server_origin).performScrollTo().performTextInput("https://sona.example")
+        field(R.string.portable_account_login).performScrollTo().performTextInput("listener")
+        field(R.string.portable_account_password).performScrollTo().performTextInput(phrase)
+        field(R.string.account_start_id_rules).assertDoesNotExist()
+        field(R.string.portable_account_password_rules).assertDoesNotExist()
+        field(R.string.portable_account_password_repeat).performScrollTo().performTextInput(phrase)
+        field(R.string.onboarding_create_on_server).performScrollTo().assertIsDisplayed().assertIsEnabled()
+        field(R.string.onboarding_sign_in_mode).performScrollTo().performClick()
+        field(R.string.onboarding_sign_in_mode).assertIsSelected()
+        field(R.string.profile_server_origin).assertTextContains("https://sona.example")
+        field(R.string.portable_account_login).assertTextContains("listener")
+        field(R.string.portable_account_password_repeat).assertDoesNotExist()
+        field(R.string.onboarding_login_submit).performScrollTo().assertIsNotEnabled()
+    }
 
     @Test
     fun createsAccountOnceAndOpensHomeWithoutIntermediateSteps() {
@@ -82,10 +120,10 @@ class WelcomeOnboardingScreenTest {
                 WelcomeOnboardingScreen(createAccount = { _, _ -> true }, onComplete = { _, _ -> true })
             }
         }
-        field(R.string.ui_friends_refresh_public_id_label).performTextInput("local_listener")
-        field(R.string.portable_account_password).performScrollTo().performTextInput("short")
+        field(R.string.portable_account_login).performTextInput("local_listener")
+        field(R.string.portable_account_password).performScrollTo().performTextInput("abcdef!")
         field(R.string.portable_account_password_repeat).performScrollTo().performTextInput("different")
-        composeRule.onNodeWithText(context.getString(R.string.account_start_password_invalid))
+        composeRule.onNodeWithText(context.getString(R.string.portable_account_password_rules))
             .performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText(context.getString(R.string.onboarding_password_mismatch))
             .performScrollTo().assertIsDisplayed()
@@ -111,7 +149,7 @@ class WelcomeOnboardingScreenTest {
         submit().performScrollTo().performClick()
         composeRule.onNodeWithText(context.getString(R.string.onboarding_save_failed))
             .performScrollTo().assertIsDisplayed()
-        field(R.string.ui_friends_refresh_public_id_label).assertTextContains("@Local_Listener")
+        field(R.string.portable_account_login).assertTextContains("@Local_Listener")
         submit().performScrollTo().assertIsEnabled().performClick()
         composeRule.waitUntil(5_000) { completions == 1 }
         composeRule.runOnIdle { assertEquals(2, creates) }
@@ -132,9 +170,9 @@ class WelcomeOnboardingScreenTest {
         field(R.string.onboarding_listen_offline).assertIsDisplayed()
         field(R.string.onboarding_connect_sona).assertIsEnabled().performScrollTo().performClick()
         field(R.string.profile_server_origin).performTextInput("https://music.example")
-        field(R.string.ui_friends_refresh_public_id_label).performTextInput("@Local_Listener")
+        field(R.string.portable_account_login).performTextInput("@Local_Listener")
         field(R.string.portable_account_password).performScrollTo().performTextInput(phrase)
-        composeRule.onNodeWithText(context.getString(R.string.portable_account_sign_in)).performScrollTo().performClick()
+        composeRule.onNodeWithText(context.getString(R.string.onboarding_login_submit)).performScrollTo().performClick()
         composeRule.waitUntil(5_000) { chosenId != null }
         composeRule.runOnIdle { assertEquals("local_listener", chosenId) }
     }
@@ -196,17 +234,17 @@ class WelcomeOnboardingScreenTest {
         }
         field(R.string.onboarding_connect_sona).performScrollTo().performClick()
         field(R.string.profile_scan_server_qr).performScrollTo().performClick()
-        field(R.string.portable_account_create).performScrollTo().performClick()
+        field(R.string.onboarding_register_mode).performScrollTo().performClick()
         field(R.string.profile_server_origin).assertTextContains(origin)
-        field(R.string.ui_friends_refresh_public_id_label).performScrollTo().performTextInput("@Local_Listener")
+        field(R.string.portable_account_login).performScrollTo().performTextInput("@Local_Listener")
         field(R.string.portable_account_password).performScrollTo().performTextInput(phrase)
         field(R.string.portable_account_password_repeat).performScrollTo().performTextInput("wrong")
         field(R.string.onboarding_create_on_server).assertIsNotEnabled()
         field(R.string.onboarding_sign_in_mode).performScrollTo().performClick()
         field(R.string.portable_account_password_repeat).assertDoesNotExist()
-        field(R.string.portable_account_sign_in).assertIsNotEnabled()
-        field(R.string.portable_account_create).performScrollTo().performClick()
-        field(R.string.ui_friends_refresh_public_id_label).assertTextContains("@Local_Listener")
+        field(R.string.onboarding_login_submit).assertIsNotEnabled()
+        field(R.string.onboarding_register_mode).performScrollTo().performClick()
+        field(R.string.portable_account_login).assertTextContains("@Local_Listener")
         field(R.string.portable_account_password).performScrollTo().performTextReplacement(phrase)
         field(R.string.portable_account_password_repeat).performScrollTo().performTextReplacement(phrase)
         field(R.string.onboarding_create_on_server).performScrollTo().assertIsEnabled().performClick()
@@ -247,13 +285,13 @@ class WelcomeOnboardingScreenTest {
         composeRule.onNodeWithText("@${target.publicId}").assertIsDisplayed()
         field(R.string.profile_server_origin).assertDoesNotExist()
         field(R.string.profile_scan_server_qr).assertDoesNotExist()
-        field(R.string.ui_friends_refresh_public_id_label).assertDoesNotExist()
+        field(R.string.portable_account_login).assertDoesNotExist()
         field(R.string.portable_account_password).assertDoesNotExist()
         field(R.string.onboarding_listen_offline).assertDoesNotExist()
         field(R.string.account_start_recover).assertDoesNotExist()
         field(R.string.account_start_forgot).assertDoesNotExist()
         field(R.string.account_start_second_phone).assertDoesNotExist()
-        field(R.string.portable_account_create).assertDoesNotExist()
+        field(R.string.onboarding_register_mode).assertDoesNotExist()
         field(R.string.onboarding_check_connection).assertIsNotEnabled()
         composeRule.runOnIdle { checking.value = false }
         field(R.string.onboarding_check_connection).performScrollTo().assertIsEnabled().performClick()
@@ -372,9 +410,9 @@ class WelcomeOnboardingScreenTest {
         field(R.string.onboarding_check_connection).performScrollTo().performClick()
         composeRule.onNodeWithText(context.getString(R.string.onboarding_saved_profile, target.publicId)).assertIsDisplayed()
         field(R.string.profile_server_origin).assertTextContains(target.apiOrigin)
-        field(R.string.ui_friends_refresh_public_id_label).assertDoesNotExist()
+        field(R.string.portable_account_login).assertDoesNotExist()
         field(R.string.portable_account_password_repeat).assertDoesNotExist()
-        field(R.string.portable_account_create).assertDoesNotExist()
+        field(R.string.onboarding_register_mode).assertDoesNotExist()
         field(R.string.onboarding_continue_connection).assertIsNotEnabled()
         field(R.string.account_sign_in_offline).assertIsNotEnabled()
         field(R.string.portable_account_password).performScrollTo().performTextInput("wrong")
@@ -413,9 +451,9 @@ class WelcomeOnboardingScreenTest {
         }
         field(R.string.profile_scan_server_qr).performScrollTo().assertIsDisplayed().performClick()
         field(R.string.profile_server_origin).assertTextContains(qrAddress)
-        field(R.string.portable_account_create).assertDoesNotExist()
+        field(R.string.onboarding_register_mode).assertDoesNotExist()
         field(R.string.account_sign_in_offline).performScrollTo().assertIsDisplayed()
-        field(R.string.ui_friends_refresh_public_id_label).assertDoesNotExist()
+        field(R.string.portable_account_login).assertDoesNotExist()
         composeRule.onNodeWithText(context.getString(R.string.account_start_saved, "previous_user"))
             .performScrollTo().assertIsDisplayed()
         field(R.string.account_start_forgot).assertDoesNotExist()
@@ -447,13 +485,13 @@ class WelcomeOnboardingScreenTest {
         field(R.string.account_start_recover).performScrollTo().performClick()
         field(R.string.onboarding_connect_sona).performScrollTo().performClick()
         field(R.string.profile_server_origin).performTextInput("Music.Example:8443")
-        field(R.string.portable_account_create).performScrollTo().performClick()
+        field(R.string.onboarding_register_mode).performScrollTo().performClick()
         fillValidForm()
         field(R.string.account_start_forgot).assertDoesNotExist()
         field(R.string.onboarding_sign_in_mode).performScrollTo().performClick()
         field(R.string.portable_account_password).performScrollTo().performTextInput(phrase)
         field(R.string.account_start_forgot).performScrollTo().performClick()
-        field(R.string.portable_account_sign_in).assertIsNotEnabled()
+        field(R.string.onboarding_login_submit).assertIsNotEnabled()
         field(R.string.profile_server_origin).performScrollTo().performTextReplacement("https://name:secret@music.example")
         field(R.string.account_start_forgot).performScrollTo().performClick()
         composeRule.runOnIdle {
@@ -495,7 +533,7 @@ class WelcomeOnboardingScreenTest {
             }
         }
         field(R.string.onboarding_connect_sona).performClick()
-        field(R.string.portable_account_create).performScrollTo().performClick()
+        field(R.string.onboarding_register_mode).performScrollTo().performClick()
         fillValidForm()
         field(R.string.onboarding_create_on_server).assertIsEnabled()
         field(R.string.profile_scan_server_qr).performScrollTo().performClick()
@@ -579,7 +617,7 @@ class WelcomeOnboardingScreenTest {
         field(R.string.account_start_use_password).performScrollTo().performClick()
         field(R.string.profile_server_origin).performScrollTo().assertIsDisplayed()
         field(R.string.portable_account_password_repeat).assertDoesNotExist()
-        field(R.string.portable_account_sign_in).assertIsNotEnabled()
+        field(R.string.onboarding_login_submit).assertIsNotEnabled()
     }
 
     @Test
@@ -611,11 +649,13 @@ class WelcomeOnboardingScreenTest {
     }
 
     private fun fillValidForm() {
-        field(R.string.ui_friends_refresh_public_id_label).performScrollTo().performTextInput("@Local_Listener")
+        field(R.string.portable_account_login).performScrollTo().performTextInput("@Local_Listener")
         field(R.string.portable_account_password).performScrollTo().performTextInput(phrase)
         field(R.string.portable_account_password_repeat).performScrollTo().performTextInput(phrase)
     }
 
-    private fun field(label: Int) = composeRule.onNodeWithText(context.getString(label))
+    private fun field(label: Int) = if (label == R.string.profile_scan_server_qr) {
+        composeRule.onNodeWithContentDescription(context.getString(label))
+    } else composeRule.onNodeWithText(context.getString(label))
     private fun submit() = field(R.string.onboarding_continue_local)
 }

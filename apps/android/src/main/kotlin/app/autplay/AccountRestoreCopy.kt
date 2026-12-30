@@ -87,7 +87,7 @@ internal fun AccountRestoreCopy(account: MainPortableAccountUi, page: RestorePag
         }
         canSave -> {
             Text(stringResource(if (page.code) R.string.account_restore_code_unlock else R.string.account_restore_save_help))
-            AccountPasswordField(password, { password = it.take(256); error = null }, R.string.portable_account_password,
+            AccountPasswordField(password, { password = it; error = null }, R.string.portable_account_password,
                 enabled = !busy, modifier = Modifier.fillMaxWidth())
             Button(enabled = !busy && !status.pendingEnrollment && password.isNotEmpty() && publicId != null,
                 modifier = restoreButton, onClick = {

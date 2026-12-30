@@ -6,6 +6,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -17,13 +21,14 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.res.painterResource
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -38,12 +43,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -202,6 +207,8 @@ public fun WelcomeOnboardingScreen(
     var password by remember(owner) { mutableStateOf("") }
     var passwordConfirmation by remember(owner) { mutableStateOf("") }
     val publicId = normalizeSocialPublicId(owner ?: publicIdInput)
+    var editingId by remember { mutableStateOf(false) }
+    val invalidId = !editingId && publicIdInput.isNotEmpty() && publicId == null
     val passwordValid = !creating || remember(password) {
         val material = password.toCharArray()
         try { PortableAccountCrypto.validPassword(material) } finally { material.fill('\u0000') }
@@ -301,191 +308,181 @@ public fun WelcomeOnboardingScreen(
         modifier = modifier.fillMaxSize().systemBarsPadding().imePadding()
             .verticalScroll(key(step) { rememberScrollState() })
             .padding(horizontal = AutPlayTokens.dimensions.screenPadding, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text(stringResource(when {
-            choosingConnection -> R.string.onboarding_welcome_title
-            startWithSignIn -> R.string.onboarding_sign_in_title
-            usesServer -> R.string.onboarding_connect_sona
-            else -> R.string.onboarding_local_title
-        }), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold,
-            modifier = Modifier.semantics { heading() })
-        if (choosingConnection) {
-            Text(stringResource(R.string.account_start_choice), style = MaterialTheme.typography.bodyLarge)
-            val action = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            Button(onClick = { changeStep(OnboardingStep.SignIn) }, modifier = action) {
-                Text(stringResource(R.string.onboarding_connect_sona))
-            }
-            OutlinedButton(onClick = { changeStep(OnboardingStep.Local) }, modifier = action) {
-                Text(stringResource(R.string.onboarding_listen_offline))
-            }
-            if (onConnectPhone != null || onRecoverAccount != null) {
-                Text(stringResource(R.string.account_start_existing), style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(top = 12.dp))
-            }
-            if (onConnectPhone != null) {
-                TextButton(onClick = { leaveForm(); onConnectPhone() }, modifier = action) {
-                    QrActionLabel(R.string.account_start_second_phone)
-                }
-            }
-            if (onRecoverAccount != null) {
-                TextButton(onClick = { recover() }, modifier = action) {
-                    Text(stringResource(R.string.account_start_recover))
-                }
-            }
-            return@Column
-        }
-        if (usesServer) {
-            if (savedPublicId != null) {
-                Text(stringResource(R.string.onboarding_saved_profile, savedPublicId), style = MaterialTheme.typography.bodyMedium)
-            } else if (signedOutId != null) {
-                Text(stringResource(R.string.account_start_saved, signedOutId), style = MaterialTheme.typography.titleMedium)
-                Text(stringResource(R.string.account_sign_in_hint), style = MaterialTheme.typography.bodyMedium)
-            } else {
-                Text(stringResource(if (canRegister) R.string.onboarding_server_hint else R.string.account_sign_in_hint),
-                    style = MaterialTheme.typography.bodyMedium)
-            }
-            OutlinedButton(
-                onClick = {
-                    keyboard?.hide()
-                    qrScanner.launch(EnrollmentQrScannerActivity.intent(context, QrScanPurpose.Server))
+        Column(Modifier.widthIn(max = 480.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) form@{
+            AccountEntryHeading(
+                title = when {
+                    choosingConnection -> R.string.onboarding_welcome_title
+                    startWithSignIn -> R.string.onboarding_sign_in_title
+                    usesServer -> R.string.onboarding_sona_title
+                    else -> R.string.onboarding_local_title
                 },
-                enabled = !saving, modifier = Modifier.fillMaxWidth(),
-            ) { QrActionLabel(R.string.profile_scan_server_qr) }
-            OutlinedTextField(
-                value = server,
-                onValueChange = { changeServer(it.take(2048)) },
-                label = { Text(stringResource(R.string.profile_server_origin)) }, enabled = !saving,
-                singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
-                modifier = Modifier.fillMaxWidth(),
+                onBack = if (canChooseConnection && !choosingConnection) {
+                    { changeStep(OnboardingStep.ChooseConnection) }
+                } else null,
+                enabled = !saving,
             )
-            serverQrError?.let { error ->
-                Text(stringResource(error), color = MaterialTheme.colorScheme.error,
+            if (choosingConnection) {
+                AccountEntryOption(R.string.onboarding_connect_sona, R.drawable.ic_autplay_server,
+                    { changeStep(OnboardingStep.SignIn) }, R.string.account_start_server_detail, primary = true)
+                AccountEntryOption(R.string.onboarding_listen_offline, R.drawable.ic_autplay_phone_audio,
+                    { changeStep(OnboardingStep.Local) }, R.string.account_start_local_detail)
+                if (onConnectPhone != null || onRecoverAccount != null) {
+                    Text(stringResource(R.string.account_start_existing), style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.padding(top = 12.dp))
+                }
+                if (onConnectPhone != null) AccountEntryOption(
+                    R.string.account_start_second_phone, R.drawable.ic_autplay_devices,
+                    { leaveForm(); onConnectPhone() }, R.string.account_start_second_detail,
+                )
+                if (onRecoverAccount != null) AccountEntryOption(
+                    R.string.account_start_recover, R.drawable.ic_autplay_lock, ::recover,
+                )
+                return@form
+            }
+            if (usesServer) {
+                if (canRegister) AccountEntryModes(signingIn, enabled = !saving) { login ->
+                    changeStep(if (login) OnboardingStep.SignIn else OnboardingStep.Register)
+                }
+                if (savedPublicId != null) {
+                    Text(stringResource(R.string.onboarding_saved_profile, savedPublicId), style = MaterialTheme.typography.bodyMedium)
+                } else if (signedOutId != null) {
+                    Text(stringResource(R.string.account_start_saved, signedOutId), style = MaterialTheme.typography.titleMedium)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = server,
+                        onValueChange = { changeServer(it.take(2048)) },
+                        label = { Text(stringResource(R.string.profile_server_origin)) }, enabled = !saving,
+                        singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+                        shape = RoundedCornerShape(16.dp), modifier = Modifier.weight(1f),
+                    )
+                    FilledTonalIconButton(
+                        onClick = {
+                            keyboard?.hide()
+                            qrScanner.launch(EnrollmentQrScannerActivity.intent(context, QrScanPurpose.Server))
+                        },
+                        enabled = !saving, shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.padding(top = 6.dp).size(54.dp),
+                    ) {
+                        Icon(painterResource(R.drawable.ic_account_qr), stringResource(R.string.profile_scan_server_qr),
+                            Modifier.size(26.dp))
+                    }
+                }
+                serverQrError?.let { error ->
+                    Text(stringResource(error), color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    if (server.isNotBlank()) TextButton(
+                        onClick = { serverQrError = null }, enabled = !saving,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) { Text(stringResource(R.string.account_start_keep_address)) }
+                }
+            } else Text(stringResource(R.string.account_start_local_id), style = MaterialTheme.typography.bodyMedium)
+            if (owner == null) OutlinedTextField(
+                value = publicIdInput,
+                onValueChange = { publicIdInput = it.take(64); saveFailed = false },
+                label = { Text(stringResource(R.string.portable_account_login)) },
+                shape = RoundedCornerShape(16.dp),
+                supportingText = if (invalidId) {
+                    { Text(stringResource(R.string.account_start_id_rules)) }
+                } else null,
+                isError = invalidId,
+                enabled = !saving, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next),
+                keyboardActions = KeyboardActions(onNext = { focus.moveFocus(FocusDirection.Down) }),
+                modifier = Modifier.fillMaxWidth().onFocusChanged { editingId = it.isFocused },
+            )
+            if (creating || signingIn) key(step, owner) {
+                AccountPasswordField(
+                    value = password,
+                    onValueChange = { password = it; saveFailed = false },
+                    label = R.string.portable_account_password,
+                    supportingText = if (!signingIn && password.isNotEmpty() && !passwordValid) {
+                        { Text(stringResource(R.string.portable_account_password_rules)) }
+                    } else null,
+                    isError = !signingIn && password.isNotEmpty() && !passwordValid,
+                    enabled = !saving,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password,
+                        imeAction = if (signingIn) ImeAction.Done else ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { focus.moveFocus(FocusDirection.Down) }, onDone = { submit() }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (!signingIn) AccountPasswordField(
+                    value = passwordConfirmation,
+                    onValueChange = { passwordConfirmation = it; saveFailed = false },
+                    label = R.string.portable_account_password_repeat,
+                    supportingText = if (passwordConfirmation.isNotEmpty() && !passwordsMatch) {
+                        { Text(stringResource(R.string.onboarding_password_mismatch)) }
+                    } else null,
+                    isError = passwordConfirmation.isNotEmpty() && !passwordsMatch,
+                    enabled = !saving,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { keyboard?.hide(); focus.clearFocus() }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (saving) {
+                if (rememberInterfaceAnimationsEnabled()) LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text(stringResource(R.string.onboarding_saving), style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                if (server.isNotBlank()) TextButton(
-                    onClick = { serverQrError = null }, enabled = !saving,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                ) { Text(stringResource(R.string.account_start_keep_address)) }
             }
-            if (canRegister) {
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                    SegmentedButton(
-                        selected = signingIn, onClick = { changeStep(OnboardingStep.SignIn) },
-                        shape = SegmentedButtonDefaults.itemShape(0, 2), enabled = !saving,
-                    ) { Text(stringResource(R.string.onboarding_sign_in_mode)) }
-                    SegmentedButton(
-                        selected = !signingIn, onClick = { changeStep(OnboardingStep.Register) },
-                        shape = SegmentedButtonDefaults.itemShape(1, 2), enabled = !saving,
-                    ) { Text(stringResource(R.string.portable_account_create)) }
+            if (saveFailed) {
+                val message = if (!usesServer) R.string.onboarding_save_failed else when (serverSignInError()) {
+                    "ACCOUNT_CHALLENGE_EXPIRED", "ACCOUNT_RECEIPT_EXPIRED" ->
+                        if (continuing) R.string.onboarding_saved_expired else R.string.portable_account_expired
+                    "ACCOUNT_LIMIT_REACHED" -> if (continuing) R.string.onboarding_saved_limit else R.string.onboarding_account_limit
+                    "PUBLIC_ID_UNAVAILABLE" -> if (continuing) R.string.onboarding_saved_conflict else R.string.onboarding_id_taken
+                    "ACCOUNT_IDENTITY_CONFLICT", "ACCOUNT_ALREADY_EXISTS" ->
+                        if (continuing) R.string.onboarding_saved_conflict else R.string.account_sign_in_mismatch
+                    "ACCOUNT_SAVED_PASSWORD_INVALID", "ACCOUNT_AUTHENTICATION_FAILED" ->
+                        if (continuing) R.string.account_offline_password_invalid else R.string.account_sign_in_check_credentials
+                    "ACCOUNT_DEVICE_LIMIT_REACHED" -> R.string.self_pairing_limit
+                    "FIRST_BIND_CEREMONY_BUSY", "ACCOUNT_CONNECTION_OUTCOME_PENDING" -> R.string.self_pairing_busy
+                    "ACCOUNT_SERVER_IDENTITY_CHANGED" -> R.string.admission_identity_changed
+                    "REGISTRATION_CLOSED" -> R.string.onboarding_registration_closed
+                    else -> R.string.portable_account_operation_failed
+                }
+                val diagnostic = serverConnectionIssue().takeIf { usesServer && message == R.string.portable_account_operation_failed }
+                if (diagnostic == null) Text(stringResource(message), color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                else app.autplay.ui.profilepairing.PairingConnectionDiagnostic(diagnostic)
+                if (message == R.string.self_pairing_limit) Text(stringResource(R.string.account_start_quota_help))
+            }
+            Button(onClick = { submit() }, enabled = !saving && ready, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)) {
+                Text(stringResource(when {
+                    continuing -> R.string.onboarding_continue_connection
+                    startWithSignIn -> R.string.account_start_sign_in_sona
+                    signingIn -> R.string.onboarding_login_submit
+                    usesServer -> R.string.onboarding_create_on_server
+                    else -> R.string.onboarding_continue_local
+                }))
+            }
+            if (signingIn && onRecoverAccount != null) {
+                TextButton(onClick = { recover() }, enabled = !saving, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text(stringResource(R.string.account_start_forgot))
                 }
             }
-        } else Text(stringResource(R.string.account_start_local_id), style = MaterialTheme.typography.bodyMedium)
-        if (owner == null) OutlinedTextField(
-            value = publicIdInput,
-            onValueChange = { publicIdInput = it.take(64); saveFailed = false },
-            label = { Text(stringResource(R.string.ui_friends_refresh_public_id_label)) },
-            supportingText = { Text(stringResource(R.string.account_start_id_rules)) },
-            isError = publicIdInput.isNotBlank() && publicId == null,
-            enabled = !saving, singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next),
-            keyboardActions = KeyboardActions(onNext = { focus.moveFocus(FocusDirection.Down) }),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        if (creating || signingIn) key(step, owner) {
-            AccountPasswordField(
-                value = password,
-                onValueChange = { password = it.take(256); saveFailed = false },
-                label = R.string.portable_account_password,
-                supportingText = {
-                    if (!signingIn) Text(stringResource(if (password.isNotEmpty() && !passwordValid)
-                        R.string.account_start_password_invalid else R.string.account_start_password_rules))
-                },
-                isError = !signingIn && password.isNotEmpty() && !passwordValid,
-                enabled = !saving,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password,
-                    imeAction = if (signingIn) ImeAction.Done else ImeAction.Next),
-                keyboardActions = KeyboardActions(onNext = { focus.moveFocus(FocusDirection.Down) }, onDone = { submit() }),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            if (!signingIn) AccountPasswordField(
-                value = passwordConfirmation,
-                onValueChange = { passwordConfirmation = it.take(256); saveFailed = false },
-                label = R.string.portable_account_password_repeat,
-                supportingText = {
-                    if (passwordConfirmation.isNotEmpty() && !passwordsMatch)
-                        Text(stringResource(R.string.onboarding_password_mismatch))
-                },
-                isError = passwordConfirmation.isNotEmpty() && !passwordsMatch,
-                enabled = !saving,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { keyboard?.hide(); focus.clearFocus() }),
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-        if (signingIn && onRecoverAccount != null) {
-            TextButton(onClick = { recover() }, enabled = !saving, modifier = Modifier.heightIn(min = 48.dp)) {
-                Text(stringResource(R.string.account_start_forgot))
-            }
-        }
-        if (saving) {
-            if (rememberInterfaceAnimationsEnabled()) LinearProgressIndicator(Modifier.fillMaxWidth())
-            Text(stringResource(R.string.onboarding_saving), style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-        }
-        if (saveFailed) {
-            val message = if (!usesServer) R.string.onboarding_save_failed else when (serverSignInError()) {
-                "ACCOUNT_CHALLENGE_EXPIRED", "ACCOUNT_RECEIPT_EXPIRED" ->
-                    if (continuing) R.string.onboarding_saved_expired else R.string.portable_account_expired
-                "ACCOUNT_LIMIT_REACHED" -> if (continuing) R.string.onboarding_saved_limit else R.string.onboarding_account_limit
-                "PUBLIC_ID_UNAVAILABLE" -> if (continuing) R.string.onboarding_saved_conflict else R.string.onboarding_id_taken
-                "ACCOUNT_IDENTITY_CONFLICT", "ACCOUNT_ALREADY_EXISTS" ->
-                    if (continuing) R.string.onboarding_saved_conflict else R.string.account_sign_in_mismatch
-                "ACCOUNT_SAVED_PASSWORD_INVALID", "ACCOUNT_AUTHENTICATION_FAILED" ->
-                    if (continuing) R.string.account_offline_password_invalid else R.string.account_sign_in_check_credentials
-                "ACCOUNT_DEVICE_LIMIT_REACHED" -> R.string.self_pairing_limit
-                "FIRST_BIND_CEREMONY_BUSY", "ACCOUNT_CONNECTION_OUTCOME_PENDING" -> R.string.self_pairing_busy
-                "ACCOUNT_SERVER_IDENTITY_CHANGED" -> R.string.admission_identity_changed
-                "REGISTRATION_CLOSED" -> R.string.onboarding_registration_closed
-                else -> R.string.portable_account_operation_failed
-            }
-            val diagnostic = serverConnectionIssue().takeIf { usesServer && message == R.string.portable_account_operation_failed }
-            if (diagnostic == null) Text(stringResource(message), color = MaterialTheme.colorScheme.error,
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            else app.autplay.ui.profilepairing.PairingConnectionDiagnostic(diagnostic)
-            if (message == R.string.self_pairing_limit) Text(stringResource(R.string.account_start_quota_help))
-        }
-        Button(onClick = { submit() }, enabled = !saving && ready, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-            Text(stringResource(when {
-                continuing -> R.string.onboarding_continue_connection
-                startWithSignIn -> R.string.account_start_sign_in_sona
-                signingIn -> R.string.portable_account_sign_in
-                usesServer -> R.string.onboarding_create_on_server
-                else -> R.string.onboarding_continue_local
-            }))
-        }
-        if (continuing) {
-            OutlinedButton(onClick = { submit(offline = true) }, enabled = !saving && offlineReady,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                Text(stringResource(R.string.account_sign_in_offline))
-            }
-        } else if (signingIn) {
-            if (onOfflineSignIn != null) {
-                OutlinedButton(
-                    onClick = { leaveForm(); onOfflineSignIn() },
-                    enabled = !saving, modifier = Modifier.fillMaxWidth(),
-                ) { Text(stringResource(R.string.account_sign_in_offline)) }
-            }
-            if (startWithSignIn && onConnectPhone != null) {
-                TextButton(onClick = { leaveForm(); onConnectPhone() }, enabled = !saving,
+            if (continuing) {
+                OutlinedButton(onClick = { submit(offline = true) }, enabled = !saving && offlineReady,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                    QrActionLabel(R.string.account_start_second_phone)
+                    Text(stringResource(R.string.account_sign_in_offline))
                 }
-            }
-            if (!saving) signInFooter()
-        }
-        if (canChooseConnection) {
-            OutlinedButton(onClick = { changeStep(OnboardingStep.ChooseConnection) }, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.onboarding_change_connection))
+            } else if (signingIn) {
+                if (onOfflineSignIn != null) {
+                    OutlinedButton(
+                        onClick = { leaveForm(); onOfflineSignIn() },
+                        enabled = !saving, modifier = Modifier.fillMaxWidth(),
+                    ) { Text(stringResource(R.string.account_sign_in_offline)) }
+                }
+                if (startWithSignIn && onConnectPhone != null) {
+                    TextButton(onClick = { leaveForm(); onConnectPhone() }, enabled = !saving,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                        QrActionLabel(R.string.account_start_second_phone)
+                    }
+                }
+                if (!saving) signInFooter()
             }
         }
     }

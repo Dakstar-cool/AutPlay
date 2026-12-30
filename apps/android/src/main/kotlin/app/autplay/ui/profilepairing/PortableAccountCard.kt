@@ -160,12 +160,14 @@ internal fun PortableAccountCard(
                 if (setupServerPassword) Text(stringResource(R.string.account_setup_sign_in_hint))
                 OutlinedTextField(value = login, onValueChange = { login = it.take(24) }, enabled = !working && knownLogin == null,
                     label = { Text(stringResource(R.string.portable_account_login)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                AccountPasswordField(value = password, onValueChange = { password = it.take(256) },
+                AccountPasswordField(value = password, onValueChange = { password = it },
                     label = R.string.portable_account_password, enabled = !working, modifier = Modifier.fillMaxWidth())
                 if (!hasAccount) {
-                    Text(stringResource(R.string.portable_account_password_rules), style = MaterialTheme.typography.bodySmall,
-                        color = app.autplay.ui.AutPlayTokens.colors.mutedText)
-                    AccountPasswordField(value = repeated, onValueChange = { repeated = it.take(256) },
+                    if (password.isNotEmpty() && !validRestorePassword(password)) {
+                        Text(stringResource(R.string.portable_account_password_rules), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error)
+                    }
+                    AccountPasswordField(value = repeated, onValueChange = { repeated = it },
                         label = R.string.portable_account_password_repeat, enabled = !working, modifier = Modifier.fillMaxWidth())
                 }
                 fun submit(connect: Boolean, register: Boolean) {

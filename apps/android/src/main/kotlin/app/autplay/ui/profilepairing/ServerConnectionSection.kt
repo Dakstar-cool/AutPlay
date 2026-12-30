@@ -193,7 +193,7 @@ private fun ServerChangeDialog(
                             else -> Text(stringResource(R.string.server_change_explanation))
                         }
                         AccountPasswordField(
-                            value = password, onValueChange = { password = it.take(256); failure = null },
+                            value = password, onValueChange = { password = it; failure = null },
                             label = R.string.portable_account_password, enabled = enabled, modifier = Modifier.fillMaxWidth(),
                             supportingText = { Text("@$login") },
                         )
