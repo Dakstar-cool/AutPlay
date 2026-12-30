@@ -25,6 +25,7 @@ from autplay.application.personal_releases import (
 )
 from autplay.application.popular_releases import _replace_json, _retry_at
 from autplay.application.shared_acquisition import AgentRecording, SharedAcquisition
+from autplay.application.weekly_release_metadata import cache_weekly_releases
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.jobs import JobLease, RetryableJobError, TerminalJobError
 from autplay.ports.track_metadata import MetadataProviderError
@@ -99,7 +100,12 @@ class PersonalReleaseWatcher:
 
         # One bounded metadata client per round. Keep per-host cooldowns between
         # artists, but discard response bodies as soon as the artist is done.
-        http = PublicReleaseHttp(max_requests=max(500, len(members) * 40), stop=stop.is_set)
+        http = PublicReleaseHttp(
+            max_requests=max(500, len(members) * 40),
+            stop=stop.is_set,
+            use_metadata_proxy=True,
+        )
+        weekly_cards = 0
         try:
             next_artist = 0.0
             for member in members:
@@ -131,6 +137,22 @@ class PersonalReleaseWatcher:
                     errors += 1
                 finally:
                     http.cache.clear()
+            # Fill gaps only after the normal lookups. A display-only page must
+            # never prevent the first attempt at a complete artist overview.
+            if self.agent is None and members and not stop.is_set():
+                self._owner()
+                try:
+                    weekly_cards = cache_weekly_releases(
+                        self.queue.cache, http, members, self.clock()
+                    )
+                except (
+                    ReleaseSourceError,
+                    MetadataProviderError,
+                    SQLAlchemyError,
+                    ValueError,
+                    OSError,
+                ):
+                    _LOG.warning("Weekly release metadata temporarily unavailable")
         finally:
             http.close()
         if stop.is_set():
@@ -146,6 +168,7 @@ class PersonalReleaseWatcher:
                 "next_scan_at": (now + delay).isoformat(),
                 "checked": checked,
                 "queued": queued,
+                "weekly_cards": weekly_cards,
                 "errors": errors,
             },
         )

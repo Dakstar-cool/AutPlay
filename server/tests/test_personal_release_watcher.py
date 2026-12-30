@@ -419,6 +419,59 @@ def test_bridge_refreshes_d01_then_hands_only_verified_metadata_to_queue(
         queue.enqueue.assert_not_called()
 
 
+@patch("autplay.application.personal_release_watcher.PublicReleaseHttp")
+@patch("autplay.application.personal_release_watcher.cache_weekly_releases")
+@pytest.mark.parametrize("outcome", ["weekly", "offline", "stopped"])
+def test_metadata_scan_uses_configured_route_and_never_queues_weekly_cards(
+    fallback: Mock, transport: Mock, tmp_path: Path, outcome: str
+) -> None:
+    from autplay.adapters.release_source_http import ReleaseSourceError
+
+    watcher, queue, agent = make_watcher(tmp_path)
+    watcher.agent = None
+    watcher.catalog = Mock()
+    stop = Event()
+    if outcome == "stopped":
+        watcher.catalog.check.side_effect = lambda *_: stop.set()
+    elif outcome == "weekly":
+        watcher.catalog.check.side_effect = ReleaseSourceError("temporarily_unavailable")
+        fallback.return_value = 2
+    else:
+        fallback.side_effect = ReleaseSourceError("network_unavailable")
+    assert watcher.scan(stop) == (None if outcome == "stopped" else 0)
+    assert transport.call_args.kwargs["use_metadata_proxy"] is True
+    transport.return_value.close.assert_called_once()
+    queue.enqueue.assert_not_called()
+    agent.available.assert_not_called()
+    assert watcher.catalog.check.call_args.args[3] is None
+    if outcome == "stopped":
+        fallback.assert_not_called()
+        assert not watcher.report.exists()
+        return
+    fallback.assert_called_once_with(queue.cache, transport.return_value, (MEMBER,), NOW)
+    report = json.loads(watcher.report.read_text())
+    assert report["weekly_cards"] == (2 if outcome == "weekly" else 0)
+    assert report["checked"] == int(outcome == "offline")
+    assert report["queued"] == 0 and not report["vault"]
+
+
+@patch("autplay.adapters.release_source_http.httpx2.Client")
+@patch("autplay.adapters.release_source_http.load_api_settings")
+def test_proxy_only_applies_to_the_personal_metadata_client(settings: Mock, client: Mock) -> None:
+    from autplay.adapters.release_source_http import PublicReleaseHttp
+
+    route = "http://catalogue.test:8080"
+    settings.return_value.metadata_proxy.get_secret_value.return_value = route
+    PublicReleaseHttp().close()
+    settings.assert_not_called()
+    assert client.call_args.kwargs["proxy"] is None
+    PublicReleaseHttp(use_metadata_proxy=True).close()
+    settings.assert_called_once_with()
+    assert client.call_args.kwargs["proxy"] == route
+    assert client.call_args.kwargs["trust_env"] is False
+    assert client.call_args.kwargs["follow_redirects"] is False
+
+
 def test_read_recent_editions_beyond_the_visible_strip() -> None:
     extra = uuid4()
     assert recent_editions(
