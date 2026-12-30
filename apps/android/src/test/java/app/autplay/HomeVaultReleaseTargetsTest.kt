@@ -4,6 +4,7 @@ import app.autplay.application.library.CoreReleaseSummary
 import app.autplay.application.library.editionTargetId
 import java.time.LocalDate
 import app.autplay.data.local.dao.HomeVaultReleaseRow
+import app.autplay.ui.HomeReleaseStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -36,14 +37,26 @@ class HomeVaultReleaseTargetsTest {
         assertTrue(!visible.catalogueOnly && visible.fromSubscription)
     }
 
+    @Test fun noVaultMatchesPreserveTheCatalogueStatusEvenBeforeTheFirstArtistArrives() {
+        val missing = CoreReleaseSummary("pending", "North", "Amber Ridge", "2026-12", mbid = mbid, catalogueOnly = true)
+        for (candidates in listOf(emptyList(), listOf(missing))) {
+            for (status in HomeReleaseStatus.entries) {
+                val result = deliveredHomeReleases(candidates, candidates, emptyMap(), emptyList(), emptyList(), status)
+                assertEquals(if (status == HomeReleaseStatus.Ready) HomeReleaseStatus.Empty else status, result.status)
+                assertTrue(result.cards.isEmpty() && result.lastRelease == null)
+            }
+        }
+    }
+
     @Test fun latestPlayableFallbackSkipsUnavailableNewerReleases() {
         val card = CoreReleaseSummary(mbid, "North", "Amber Ridge", "2026-11", mbid = mbid, catalogueOnly = true)
         val newer = card.copy(stableId = "pending", releaseDateText = "2026-12-01", mbid = "elsewhere")
         val latest = newer.copy(stableId = "latest", releaseDateText = "2026-12-29")
         val feed = releaseFeedOn(listOf(latest, newer, card), LocalDate.parse("2026-12-29"), 6)
         val result = deliveredHomeReleases(feed.editions, feed.previous,
-            verifiedVaultTargets(listOf(edition)), emptyList(), emptyList())
+            verifiedVaultTargets(listOf(edition)), emptyList(), emptyList(), HomeReleaseStatus.Updating)
         assertTrue(result.cards.isEmpty())
+        assertEquals(HomeReleaseStatus.Ready, result.status)
         assertEquals("2026-11", result.lastRelease?.releaseDateText)
         assertEquals(editionTargetId("edition"), result.lastRelease?.stableId)
     }

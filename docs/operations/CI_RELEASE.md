@@ -198,6 +198,57 @@ approval. The audit sub-package also retains its evidence-only boundary and neve
 deployment. No caller may rewrite either boundary into `PRODUCTION_RELEASE` merely because the
 local finalizer passed.
 
+<a id="upgrade-1112"></a>
+
+## Upgrading from 1.1.11 to 1.1.12
+
+The [release notes](../release/RELEASE_NOTES_1.1.12.md) cover Android build 61
+and Sona for Linux x86-64. Both databases keep their existing schemas. Record
+the [deployment decision](DEPLOYMENT.md) and acceptance results for the exact
+artifacts. A development APK, an emulator run and a synthetic performance test
+each cover only their own inputs.
+
+1. Verify the approved commit and tree for `v1.1.12`, the applicable workflows
+   and their test steps. Check the delivery archive, production signature,
+   audit inputs and expiry, image digest and operator components against the same
+   revision. Keep the 1.1.11 images, configuration and installation available.
+2. Rehearse on an isolated copy. Pause intake, drain writers and record the
+   account, library, queue, diagnostic history and Vault baseline. Identify the
+   recovery generation for PostgreSQL and Vault and check the
+   [restore evidence](BACKUP_RESTORE.md#isolated-restore). Verify that the
+   installed revision and the single [Alembic head](../../server/migrations/README.md)
+   both equal `0100_diagnostic_history`. Stop on any mismatch. No migration
+   or reinitialization is required.
+3. Switch the API, Web Admin, Stream and workers together. Check readiness,
+   schema, baseline counts, sync, authorized byte ranges and denial to a
+   different account. If [shared acquisition](SHARED_ACQUISITION.md#перед-обновлением)
+   is enabled, verify its components from the release commit and preserve the
+   control directory, queue, receipts, source permissions and bandwidth budget.
+   Verify one agent, a fresh heartbeat, game mode acknowledgement and a test job.
+4. With the previous client, test a large library. Record the first and repeated
+   [My Wave requests](SONA_OWNER_RECOMMENDATIONS.md#large-libraries-in-1112)
+   and a simultaneous pack refresh. Record HTTP status, server duration,
+   client wait and time to first sound separately. Confirm history is retained
+   only with valid consent. On an isolated fixture, check concurrent Web Admin
+   login, second-device sync, session limits and withdrawal during ranking.
+   Do not change a live listener's consent for a test.
+5. Test the same-signer upgrade of `app.autplay` from build 60 to 61 under the
+   agreed device conditions. Keep the existing installation and data on the
+   Galaxy M52. Room stays at 37. Compare the profile, library, downloads,
+   queue order, Wave paths, current track and position before and after the
+   update. Check background playback, restart, return from a room, offline
+   playback and sync. Check the 4-second ordinary request budget, the
+   15-second Unfamiliar first page and refill, and the wheel, new releases
+   and artist pages. Use a separate test profile for interrupted registration.
+   Record clean installation and other devices separately, including any
+   untested paths and approved exceptions.
+
+On failure, pause writes and retain the current data and evidence. Restore the
+previous processes and matching operator configuration only after confirming
+compatibility with the current schema and writes. Otherwise use a compatible
+forward fix. Never downgrade a live database or clear Android data. Reopen
+intake in stages after target acceptance and operator approval.
+
 <a id="upgrade-1111"></a>
 
 ## Upgrading to 1.1.11
@@ -417,7 +468,9 @@ client. This guard only covers those data formats. It does not certify a rollbac
 
 Publish an approved draft with `scripts/github_release.py`. The public production downloads
 are the signed Android APK and one Sona server package for Linux x86-64. The Mac Community DMG
-accompanies versions released on macOS. For `v1.1.11`, upload exactly
+accompanies versions released on macOS. For `v1.1.12`, upload exactly
+`autplay-1.1.12-production.apk` and `autplay-server-v1.1.12.docker.tar.gz`.
+The corresponding `v1.1.11` downloads remain
 `autplay-1.1.11-production.apk` and `autplay-server-v1.1.11.docker.tar.gz`.
 On hosts running shared acquisition, include the [acquisition agent, launcher and image
 in the same rollout](SHARED_ACQUISITION.md#перед-обновлением). Build them from the same

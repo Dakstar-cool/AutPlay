@@ -1302,6 +1302,29 @@ interface QueueDao {
         ORDER BY updated_at_ms ASC LIMIT :limit
     """)
     suspend fun inactiveSnapshotsWithActiveSessions(limit: Int, liveEventId: String? = null): List<QueueSnapshotEntity>
+
+    // activateQueue retires the previous snapshot at the new queue's creation time. Keep that
+    // boundary for selection rollback and unsent waves. Room snapshots can be reactivated by ID.
+    // Recheck the restored queue in the DELETE itself. Only its retired peer's entries cascade.
+    @Query("""
+        DELETE FROM queue_snapshot WHERE queue_snapshot_id = (
+            SELECT retired.queue_snapshot_id
+            FROM queue_snapshot retired JOIN queue_snapshot playing
+                ON playing.queue_snapshot_id = :restoredId AND playing.active_slot = 'ACTIVE'
+                AND playing.is_active = 1 AND playing.server_profile_id IS retired.server_profile_id
+            WHERE retired.active_slot IS NULL AND retired.is_active = 0
+                AND retired.queue_type IN ('USER', 'LIBRARY', 'SEARCH', 'PLAYLIST')
+                AND retired.updated_at_ms < playing.created_at_ms
+                AND retired.active_listening_event_id IS NULL AND retired.active_session_started_at_ms IS NULL
+                AND retired.queue_snapshot_id NOT IN (
+                    SELECT room_return_snapshot_id FROM queue_snapshot WHERE room_return_snapshot_id IS NOT NULL
+                )
+                AND retired.queue_snapshot_id NOT IN (SELECT queue_snapshot_id FROM wave_question)
+            ORDER BY retired.updated_at_ms, retired.queue_snapshot_id LIMIT 1
+        )
+    """)
+    suspend fun deleteObsoleteQueue(restoredId: String): Int
+
     @Query("SELECT * FROM queue_snapshot WHERE queue_snapshot_id = :snapshotId") suspend fun snapshot(snapshotId: String): QueueSnapshotEntity?
     @Query("SELECT * FROM queue_entry WHERE queue_entry_id = :entryId") suspend fun entry(entryId: String): QueueEntryEntity?
     @Query("SELECT * FROM queue_entry WHERE queue_snapshot_id = :snapshotId ORDER BY position ASC LIMIT :limit") suspend fun entries(snapshotId: String, limit: Int): List<QueueEntryEntity>
@@ -2111,8 +2134,28 @@ interface RecommendationPackDao {
     @Query("SELECT * FROM recommendation_temporal_delta WHERE server_profile_id = :profileId AND owner_user_id = :userId AND device_id = :deviceId AND offline_pack_id = :packId AND recommendation_request_id = :requestId LIMIT 1")
     suspend fun delta(profileId: String, userId: String, deviceId: String, packId: String, requestId: String): RecommendationTemporalDeltaEntity?
 
-    @Query("DELETE FROM recommendation_temporal_delta WHERE expires_at_ms <= :nowMs")
-    suspend fun deleteExpiredDeltas(nowMs: Long): Int
+    // The parent FK cascades to its deltas only. Presentation identities and journal events survive.
+    @Query("""
+        DELETE FROM recommendation_pack WHERE offline_pack_id IN (
+            SELECT p.offline_pack_id FROM recommendation_pack p
+            JOIN sync_cursor sc ON sc.server_profile_id = p.server_profile_id
+            JOIN journal_lineage owner ON owner.lineage_id = sc.journal_lineage_id
+                AND owner.user_id = p.owner_user_id
+            WHERE p.server_profile_id = :profileId AND p.owner_user_id = :userId
+                AND sc.device_id = :deviceId AND (:journalEpoch IS NULL OR sc.journal_epoch = :journalEpoch)
+                AND p.expires_at_ms < :expiredBeforeMs
+            ORDER BY p.expires_at_ms LIMIT :batchSize
+        )
+    """)
+    suspend fun deleteExpiredPackBatch(
+        profileId: String, userId: String, deviceId: String, journalEpoch: String?,
+        expiredBeforeMs: Long, batchSize: Int,
+    ): Int
+
+    @Query("""DELETE FROM recommendation_temporal_delta
+        WHERE server_profile_id = :profileId AND owner_user_id = :userId
+            AND device_id = :deviceId AND expires_at_ms <= :nowMs""")
+    suspend fun deleteExpiredDeltas(profileId: String, userId: String, deviceId: String, nowMs: Long): Int
 
     @Query("DELETE FROM recommendation_presentation WHERE server_profile_id = :profileId")
     suspend fun deletePresentationsForProfile(profileId: String): Int

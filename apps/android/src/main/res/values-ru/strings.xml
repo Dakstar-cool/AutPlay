@@ -19,9 +19,21 @@
     <string name="action_back">Назад</string>
 
     <string name="onboarding_sign_in_title">Вход в аккаунт</string>
-    <string name="onboarding_welcome_title">Ваш локальный аккаунт</string>
+    <string name="onboarding_welcome_title">Добро пожаловать в AutPlay</string>
     <string name="onboarding_connection_choice">Подключи Sona, чтобы открыть музыку на сервере, или слушай свою музыку с устройства.</string>
     <string name="onboarding_connect_sona">Подключить Sona</string>
+    <string name="onboarding_server_hint">Отсканируйте QR-код или введите адрес Sona. Затем выберите вход или создание аккаунта.</string>
+    <string name="onboarding_sign_in_mode">Войти</string>
+    <string name="onboarding_create_on_server">Создать аккаунт и подключиться</string>
+    <string name="onboarding_check_connection">Проверить подключение</string>
+    <string name="onboarding_saved_profile">На телефоне сохранён аккаунт @%1$s. Введите его пароль. Проверим, есть ли этот аккаунт на выбранном сервере Sona. Если его нет, зарегистрируем там этот же аккаунт.</string>
+    <string name="onboarding_continue_connection">Продолжить подключение</string>
+    <string name="onboarding_saved_expired">Срок запроса истёк. Чтобы продолжить, проверьте адрес Sona и введите пароль сохранённого аккаунта.</string>
+    <string name="onboarding_saved_conflict">На этом сервере ID принадлежит другому аккаунту. Выберите другой сервер или откройте сохранённый аккаунт офлайн.</string>
+    <string name="onboarding_saved_limit">На сервере достигнут лимит аккаунтов. Повторите попытку позже или откройте сохранённый аккаунт офлайн.</string>
+    <string name="onboarding_registration_closed">На этом сервере регистрация закрыта.</string>
+    <string name="onboarding_account_limit">На сервере достигнут лимит аккаунтов. Войдите в существующий аккаунт или выберите другой сервер.</string>
+    <string name="onboarding_id_taken">Этот ID уже занят на сервере. Выберите другой или войдите в свой аккаунт.</string>
     <string name="onboarding_listen_offline">Слушать без сервера</string>
     <string name="onboarding_local_title">Настройка локального прослушивания</string>
     <string name="onboarding_change_connection">Выбрать другой способ</string>

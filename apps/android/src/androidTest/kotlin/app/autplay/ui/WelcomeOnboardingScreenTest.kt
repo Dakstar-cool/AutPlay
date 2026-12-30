@@ -7,6 +7,7 @@ import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.ActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.core.app.ActivityOptionsCompat
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -22,6 +23,7 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.EnrollmentQrScannerActivity
 import app.autplay.R
+import app.autplay.application.portableaccount.PendingAccountConnection
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -149,11 +151,8 @@ class WelcomeOnboardingScreenTest {
         field(R.string.self_pairing_limit).performScrollTo().assertIsDisplayed()
     }
 
-    @Test
-    fun signedOutScreenShowsServerQrPasswordToggleAndEditableLogin() {
-        var submitted: Pair<String, String>? = null
-        val qrAddress = "https://from-qr.example"
-        val registry = object : ActivityResultRegistry(), ActivityResultRegistryOwner {
+    private fun serverQr(qrAddress: String) =
+        object : ActivityResultRegistry(), ActivityResultRegistryOwner {
             override val activityResultRegistry: ActivityResultRegistry get() = this
             override fun <I, O> onLaunch(
                 requestCode: Int, contract: ActivityResultContract<I, O>, input: I, options: ActivityOptionsCompat?,
@@ -162,12 +161,191 @@ class WelcomeOnboardingScreenTest {
                     Intent().putExtra(EnrollmentQrScannerActivity.EXTRA_PAYLOAD, qrAddress))
             }
         }
+
+    @Test
+    fun firstRunCreatesAccountOnScannedServerAndKeepsAddressWhenSwitchingModes() {
+        val origin = "https://from-qr.example"
+        val registry = serverQr(origin)
+        var submitted: Pair<String, String>? = null
+        var material: CharArray? = null
+        composeRule.setContent {
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides registry) {
+                AutPlayTheme {
+                    WelcomeOnboardingScreen(
+                        createAccount = { _, _ -> error("Local creation cannot enroll a device") },
+                        existingAccount = { _, _, _ -> error("Registration must not attempt sign-in") },
+                        newServerAccount = { server, id, password ->
+                            assertEquals(phrase, password.concatToString())
+                            material = password
+                            submitted = server to id
+                            true
+                        },
+                        onComplete = { _, _ -> error("Wait for a confirmed binding") },
+                    )
+                }
+            }
+        }
+        field(R.string.onboarding_connect_sona).performScrollTo().performClick()
+        field(R.string.profile_scan_server_qr).performScrollTo().performClick()
+        field(R.string.portable_account_create).performScrollTo().performClick()
+        field(R.string.profile_server_origin).assertTextContains(origin)
+        field(R.string.ui_friends_refresh_public_id_label).performScrollTo().performTextInput("@Local_Listener")
+        field(R.string.portable_account_password).performScrollTo().performTextInput(phrase)
+        field(R.string.portable_account_password_repeat).performScrollTo().performTextInput("wrong")
+        field(R.string.onboarding_create_on_server).assertIsNotEnabled()
+        field(R.string.onboarding_sign_in_mode).performScrollTo().performClick()
+        field(R.string.portable_account_password_repeat).assertDoesNotExist()
+        field(R.string.portable_account_sign_in).assertIsNotEnabled()
+        field(R.string.portable_account_create).performScrollTo().performClick()
+        field(R.string.ui_friends_refresh_public_id_label).assertTextContains("@Local_Listener")
+        field(R.string.portable_account_password).performScrollTo().performTextReplacement(phrase)
+        field(R.string.portable_account_password_repeat).performScrollTo().performTextReplacement(phrase)
+        field(R.string.onboarding_create_on_server).performScrollTo().assertIsEnabled().performClick()
+        composeRule.waitUntil(5_000) { submitted != null }
+        composeRule.runOnIdle {
+            assertEquals(origin to "local_listener", submitted)
+            assertTrue(requireNotNull(material).all { it == '\u0000' })
+        }
+    }
+
+    @Test
+    fun pendingConnectionReplacesTheFormAndRetriesWithoutAPassword() {
+        val target = PendingAccountConnection("https://original.example", "original_user", "fixture-commit")
+        val checking = mutableStateOf(true)
+        var retried: PendingAccountConnection? = null
+        composeRule.setContent {
+            AutPlayTheme {
+                WelcomeOnboardingScreen(
+                    initialServer = "https://other.example",
+                    initialPublicId = "other_user",
+                    pendingEnrollment = true,
+                    pendingConnection = target,
+                    checkingConnection = checking.value,
+                    resumeConnection = { retried = it; false },
+                    existingAccount = { _, _, _ -> error("Must not start a sign-in") },
+                    newServerAccount = { _, _, _ -> error("Must not register again") },
+                    onComplete = { _, _ -> error("Unconfirmed connection") },
+                )
+            }
+        }
+        composeRule.onNodeWithText(target.apiOrigin).assertIsDisplayed()
+        composeRule.onNodeWithText("@${target.publicId}").assertIsDisplayed()
+        field(R.string.profile_server_origin).assertDoesNotExist()
+        field(R.string.profile_scan_server_qr).assertDoesNotExist()
+        field(R.string.ui_friends_refresh_public_id_label).assertDoesNotExist()
+        field(R.string.portable_account_password).assertDoesNotExist()
+        field(R.string.onboarding_listen_offline).assertDoesNotExist()
+        field(R.string.portable_account_create).assertDoesNotExist()
+        field(R.string.onboarding_check_connection).assertIsNotEnabled()
+        composeRule.runOnIdle { checking.value = false }
+        field(R.string.onboarding_check_connection).performScrollTo().assertIsEnabled().performClick()
+        composeRule.runOnIdle { assertEquals(target, retried) }
+        field(R.string.portable_account_pending).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun interruptedLocalSetupOnlyOffersOfflineUnlock() {
+        var completed: String? = null
+        composeRule.setContent {
+            AutPlayTheme {
+                WelcomeOnboardingScreen(
+                    savedPublicId = "local_listener",
+                    openSavedAccount = { id, material -> id == "local_listener" && material.concatToString() == phrase },
+                    existingAccount = { _, _, _ -> error("Local setup must stay offline") },
+                    newServerAccount = { _, _, _ -> error("Local setup must never register on Sona") },
+                    onComplete = { _, id -> completed = id; true },
+                )
+            }
+        }
+        composeRule.onNodeWithText("@local_listener").assertIsDisplayed()
+        field(R.string.profile_server_origin).assertDoesNotExist()
+        field(R.string.profile_scan_server_qr).assertDoesNotExist()
+        field(R.string.onboarding_continue_connection).assertDoesNotExist()
+        field(R.string.account_sign_in).assertIsNotEnabled()
+        field(R.string.portable_account_password).performScrollTo().performTextInput(phrase)
+        field(R.string.account_sign_in).performScrollTo().performClick()
+        composeRule.runOnIdle { assertEquals("local_listener", completed) }
+    }
+
+    @Test
+    fun retainedRegistrationRestoresOriginalServerWithoutAPendingScreen() {
+        val origin = "https://original.example"
+        val restored = mutableStateOf(false)
+        composeRule.setContent {
+            AutPlayTheme {
+                WelcomeOnboardingScreen(
+                    initialServer = if (restored.value) origin else "https://stale.example",
+                    savedPublicId = if (restored.value) "original_user" else null,
+                    continueServerAccount = { _, _, _ -> error("Restoring the address must not connect") },
+                    existingAccount = { _, _, _ -> error("No sign-in on restore") },
+                    onComplete = { _, _ -> error("Wait for explicit confirmation") },
+                )
+            }
+        }
+        composeRule.runOnIdle { restored.value = true }
+        field(R.string.profile_server_origin).assertTextContains(origin)
+        field(R.string.onboarding_continue_connection).assertIsNotEnabled()
+        field(R.string.onboarding_check_connection).assertDoesNotExist()
+    }
+
+    @Test
+    fun expiredRegistrationKeepsTheOriginalIdAndAllowsVerifiedOfflineAccess() {
+        val target = PendingAccountConnection("https://original.example", "original_user", "fixture-commit")
+        val pending = mutableStateOf(true)
+        var errorCode = "ACCOUNT_CHALLENGE_EXPIRED"
+        var completed: String? = null
+        composeRule.setContent {
+            AutPlayTheme {
+                WelcomeOnboardingScreen(
+                    initialPublicId = "other_user",
+                    pendingEnrollment = pending.value,
+                    pendingConnection = target.takeIf { pending.value },
+                    resumeConnection = { pending.value = false; false },
+                    savedPublicId = target.publicId.takeUnless { pending.value },
+                    continueServerAccount = { server, id, material ->
+                        assertEquals(target.apiOrigin, server)
+                        assertEquals(target.publicId, id)
+                        assertEquals(phrase, material.concatToString())
+                        errorCode = "ACCOUNT_LIMIT_REACHED"
+                        false
+                    },
+                    serverSignInError = { errorCode },
+                    openSavedAccount = { id, material -> id == target.publicId && material.concatToString() == phrase },
+                    existingAccount = { _, _, _ -> error("Use the saved account") },
+                    newServerAccount = { _, _, _ -> error("Never replace the saved account") },
+                    onComplete = { _, id -> completed = id; true },
+                )
+            }
+        }
+        field(R.string.onboarding_check_connection).performScrollTo().performClick()
+        composeRule.onNodeWithText(context.getString(R.string.onboarding_saved_profile, target.publicId)).assertIsDisplayed()
+        field(R.string.profile_server_origin).assertTextContains(target.apiOrigin)
+        field(R.string.ui_friends_refresh_public_id_label).assertDoesNotExist()
+        field(R.string.portable_account_password_repeat).assertDoesNotExist()
+        field(R.string.portable_account_create).assertDoesNotExist()
+        field(R.string.onboarding_continue_connection).assertIsNotEnabled()
+        field(R.string.account_sign_in_offline).assertIsNotEnabled()
+        field(R.string.portable_account_password).performScrollTo().performTextInput(phrase)
+        field(R.string.onboarding_continue_connection).performScrollTo().performClick()
+        field(R.string.onboarding_saved_limit).performScrollTo().assertIsDisplayed()
+        field(R.string.profile_server_origin).performScrollTo().performTextReplacement("")
+        field(R.string.onboarding_continue_connection).assertIsNotEnabled()
+        field(R.string.account_sign_in_offline).performScrollTo().assertIsEnabled().performClick()
+        composeRule.runOnIdle { assertEquals(target.publicId, completed) }
+    }
+
+    @Test
+    fun signedOutScreenShowsServerQrPasswordToggleAndEditableLogin() {
+        var submitted: Pair<String, String>? = null
+        val qrAddress = "https://from-qr.example"
+        val registry = serverQr(qrAddress)
         composeRule.setContent {
             CompositionLocalProvider(LocalActivityResultRegistryOwner provides registry) {
                 AutPlayTheme {
                     WelcomeOnboardingScreen(
                     startWithSignIn = true,
                     initialPublicId = "previous_user",
+                    newServerAccount = { _, _, _ -> error("Cannot replace a signed-out account") },
                     initialServer = "https://music.example",
                     onOfflineSignIn = {},
                     existingAccount = { origin, id, _ -> submitted = origin to id; true },
@@ -178,6 +356,7 @@ class WelcomeOnboardingScreenTest {
         }
         field(R.string.profile_scan_server_qr).performScrollTo().assertIsDisplayed().performClick()
         field(R.string.profile_server_origin).assertTextContains(qrAddress)
+        field(R.string.portable_account_create).assertDoesNotExist()
         field(R.string.account_sign_in_offline).performScrollTo().assertIsDisplayed()
         field(R.string.ui_friends_refresh_public_id_label).performScrollTo().performTextReplacement("remote_user")
         field(R.string.portable_account_password).performScrollTo().performTextInput(phrase)

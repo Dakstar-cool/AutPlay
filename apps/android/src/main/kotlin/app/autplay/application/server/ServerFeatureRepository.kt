@@ -12,6 +12,7 @@ import app.autplay.application.library.PlaylistImportFile
 import app.autplay.application.library.SharedPlaylist
 import app.autplay.application.recommendation.PersonalWaveFetch
 import app.autplay.application.recommendation.PersonalWaveSession
+import app.autplay.application.recommendation.WaveRequests
 import app.autplay.application.recommendation.SharedWave
 import app.autplay.application.recommendation.SharedWaveLink
 import app.autplay.application.recommendation.SharedWaveTrack
@@ -733,20 +734,28 @@ class ServerFeatureRepository(
         require(limit in 1..50 && offset in 0..1_000_000)
         val url = "$apiBaseUrl/music/discovery/$collection/$id/$resource".toHttpUrl().newBuilder()
             .addQueryParameter("limit", limit.toString()).addQueryParameter("offset", offset.toString()).build()
-        return discoveryPage(Request.Builder().url(url).get().build())
+        return discoveryPage(Request.Builder().url(url).get().build(), artistPage = collection == "artists")
     }
 
-    private suspend fun discoveryPage(request: Request): InternetMetadataDiscoveryPage {
+    private suspend fun discoveryPage(request: Request, artistPage: Boolean = false): InternetMetadataDiscoveryPage {
         var attempts = 0
         while (true) {
             try {
                 val body = authorizedRaw(request, expectBody = true).body ?: error("SERVER_RESPONSE_INVALID")
                 return InternetMetadataDiscoveryCodec.decode(body)
             } catch (failure: ServerFeatureHttpException) {
-                if (failure.retryable == false || failure.errorCode !in setOf("music_discovery_busy", "music_catalogue_busy") ||
-                    attempts >= 2) throw failure
+                val busy = failure.errorCode in setOf("music_discovery_busy", "music_catalogue_busy")
+                val transientArtistRead = artistPage && failure.status == 503 &&
+                    failure.errorCode == "music_discovery_unavailable" && failure.retryable == true
+                // OkHttp already retried a 503 with Retry-After: 0 inside this call.
+                if (artistPage && failure.retriedByClient) throw failure
+                if (failure.retryable == false || attempts >= 2 ||
+                    (!busy && !(transientArtistRead && attempts == 0))) throw failure
                 attempts++
-                kotlinx.coroutines.delay(attempts * 2_000L)
+                // Keep the existing backoff budget. A longer cooldown must not cause an early retry.
+                val wait = if (artistPage) failure.retryAfterMs ?: (attempts * 2_000L) else attempts * 2_000L
+                if (wait > 4_000L) throw failure
+                kotlinx.coroutines.delay(wait)
             }
         }
     }
@@ -1291,7 +1300,7 @@ class ServerFeatureRepository(
         limit: Int,
         wave: PersonalWaveSession?,
         excludedRecordingIds: List<String>? = null,
-    ): ServerRecommendationResult {
+    ): ServerRecommendationResult = WaveRequests.run(profileId) {
         require(limit in 1..100)
         // P11 has no wave_session capability. Keep the calendar on the device.
         val root = authorized(
@@ -1312,7 +1321,7 @@ class ServerFeatureRepository(
                 it.requiredString("recommendation_request_id", UUID_TEXT_LENGTH) == requestId
             }) { "SERVER_RESPONSE_INVALID" }
         }
-        return decodeRecommendationResult(root)
+        decodeRecommendationResult(root)
     }
 
     private fun recommendationBody(
@@ -1536,7 +1545,8 @@ class ServerFeatureRepository(
                 }
                 if (result.status == 401 || result.status == 403) throw SessionRequiredException()
                 if (result.status !in 200..299) throw ServerFeatureHttpException.from(result.status, result.body,
-                    result.headers.entries.firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }?.value)
+                    result.headers.entries.firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }?.value,
+                    retriedByClient = result.retriedByClient)
                 result
             } finally {
                 access.close()
@@ -1563,6 +1573,7 @@ class ServerFeatureRepository(
                     response.body.readBoundedUtf8(MAX_RESPONSE_BYTES) else null,
                 response.headers.toMap(),
                 if (expectBody && binary) response.body.readBoundedBytes(MAX_RESPONSE_BYTES) else null,
+                retriedByClient = response.priorResponse?.code == 503,
             )
         }
         // Cancel only the optional body transfer, never credential rotation or a mutating call.
@@ -1659,7 +1670,10 @@ class ServerFeatureRepository(
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 
-    private data class HttpResult(val status: Int, val body: String?, val headers: Map<String, String>, val bytes: ByteArray? = null)
+    private data class HttpResult(
+        val status: Int, val body: String?, val headers: Map<String, String>, val bytes: ByteArray? = null,
+        val retriedByClient: Boolean = false,
+    )
 
     private companion object {
         val REQUEST_TIMEOUT = Duration.ofSeconds(45)

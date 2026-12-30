@@ -4,10 +4,16 @@ from collections.abc import Iterator
 from uuid import UUID
 
 import pytest
+from autplay.adapters.postgresql import recommendations as queries
 from autplay.adapters.postgresql.qa167_vectors import install, publish_vectors
 from autplay.adapters.postgresql.recommendation_audio import audio_scores
 from autplay.adapters.postgresql.recommendations import SqlAlchemyRecommendationRuntime
-from autplay.domain.recommendations import RecommendationQuery, RecommendationSurface
+from autplay.domain.recommendations import (
+    FAVORITES_PLAYBACK_SOURCE,
+    SHORT_TERM_EXPIRY_MS,
+    RecommendationQuery,
+    RecommendationSurface,
+)
 from autplay.entrypoints.composition import build_recommendation_service
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -28,6 +34,59 @@ def engine(database_url: str) -> Iterator[Engine]:
 @pytest.fixture
 def sessions(engine: Engine) -> sessionmaker[Session]:
     return sessionmaker(engine)
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_shared_inputs_match_separate_page_and_owner_evidence(
+    sessions: sessionmaker[Session], offline: bool
+) -> None:
+    user = owner(sessions)
+    tracks = [_audio(sessions, user, [1, 0]) for _ in range(5)]
+    recordings = [UUID(t["recording_id"]) for t in tracks]
+    with sessions.begin() as s:
+        s.execute(
+            text("""
+                INSERT INTO library.user_track_preference
+                    (user_track_ref_id, preference, excluded_from_taste, updated_at)
+                SELECT user_track_ref_id, 'LIKED', false, now() FROM library.user_track_ref
+                WHERE user_id=:owner AND recording_id=ANY(CAST(:ids AS uuid[]))
+            """),
+            {"owner": user.user_id, "ids": recordings[:3]},
+        )
+        s.execute(
+            text("""
+                UPDATE library.library_entry entry SET availability_status='EXTERNAL'
+                FROM library.user_track_ref ref
+                WHERE ref.user_track_ref_id=entry.user_track_ref_id
+                  AND ref.user_id=:owner AND ref.recording_id=:external
+            """),
+            {"owner": user.user_id, "external": recordings[0]},
+        )
+        # A two-track probe cannot contain all the likes. The offline filter and
+        # queue belong to the page and must never restrict the owner's signals.
+        params = dict(
+            user_id=user.user_id,
+            limit=1,
+            seed=-5,
+            queued=recordings[:2],
+            offline_pack=offline,
+            favorites_source=FAVORITES_PLAYBACK_SOURCE,
+            expiry_ms=SHORT_TERM_EXPIRY_MS,
+        )
+        page = s.execute(text(queries._BALANCED_QUERIES["11"][0]), params).all()
+        evidence = s.execute(
+            text(queries._OWNER_SIGNALS_SQL),
+            dict(params, queued=[], offline_pack=False, expiry_ms=0),
+        ).all()
+        merged = s.execute(text(queries._PAGE_AND_SIGNALS_SQL), params).all()
+        assert len(page) == 2 and len(evidence) == 3
+        assert recordings[0] in {row.signal_id for row in merged}
+        if offline:
+            assert recordings[0] not in {row.recording_id for row in merged}
+        assert [row[:-5] for row in merged if row.recording_id] == page
+        assert sorted(tuple(row[-5:]) for row in merged if row.signal_id) == sorted(
+            tuple(row) for row in evidence
+        )
 
 
 def test_audio_snapshot_replays_after_vector_removal(
@@ -137,6 +196,34 @@ def test_audio_normalizes_each_seed_before_weighting_centres(
         }
         assert audio_scores(s, uid, {x}, {a, b}, set()) == {x: (1_000_000, PROFILE)}
         assert audio_scores(s, uid, {y}, set(), {c, d}) == {y: (1_000_000, PROFILE)}
+
+
+def test_audio_uses_global_coverage_before_scoring_overlapping_cohorts(
+    sessions: sessionmaker[Session],
+) -> None:
+    user = owner(sessions)
+    uid = user.user_id
+    records = [_audio(sessions, user, [1, 0]) for _ in range(4)]
+    a, b, target, _ = (UUID(row["recording_id"]) for row in records)
+    # Only an unrequested recording makes OTHER the wider live profile.
+    # Use large embeddings to exercise both ordered sums and leave-one-out.
+    wide = [
+        {**row, "profile_sha256": OTHER, "vector": [x] + [0.0] * 2046 + [y]}
+        for row, (x, y) in zip(records, [(2, 0), (0, 5), (3, 4), (1, 1)], strict=True)
+    ]
+    with sessions.begin() as s:
+        install(s)
+        assert publish_vectors(s, uid, records[:3], apply=True)["applied"] == 3
+        assert publish_vectors(s, uid, wide, apply=True)["applied"] == 4
+        s.execute(text("SET LOCAL plan_cache_mode = force_generic_plan"))
+        assert audio_scores(s, uid, {target}, {a, target}, {b, target}) == {
+            target: (670_000, OTHER)
+        }
+        # Once the coverage is tied, the lexically smaller profile wins.
+        assert publish_vectors(s, uid, records[3:], apply=True)["applied"] == 1
+        assert audio_scores(s, uid, {target}, {a, target}, {b, target}) == {
+            target: (1_000_000, PROFILE)
+        }
 
 
 def test_audio_chooses_one_owner_profile_and_rechecks_access(

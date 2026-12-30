@@ -186,9 +186,9 @@ def test_friend_statistics_read_and_relationship_revocation_do_not_deadlock(
 
     class CoordinatedCommand(SocialService):
         def _active_principal(
-            self, session: Session, principal: Principal, instant: datetime
+            self, s: Session, principal: Principal, now: datetime, *, shared: bool = False
         ) -> UserSessionRow:
-            result = super()._active_principal(session, principal, instant)
+            result = super()._active_principal(s, principal, now, shared=shared)
             command_reached_session_validation.set()
             return result
 

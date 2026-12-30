@@ -7,7 +7,7 @@
 # joining two grouped relations repeats the full edition scans per recording.
 # Look up the latest edition via ix_release_track_recording and only build
 # the owner's direct-download map once, on first use of the fallback.
-RELEASE_ROTATION_INPUTS = """
+_RELEASE_KEYS = """
 , download_items AS MATERIALIZED (
     SELECT item->>'operator_ref' AS ref, item->>'acquisition' AS acquisition,
            CASE WHEN op.document#>>'{scope,kind}'='release'
@@ -48,6 +48,8 @@ RELEASE_ROTATION_INPUTS = """
                 THEN 'mb:' || ((SELECT jsonb_object_agg(ref_id, mbid) FROM unambiguous)
                                ->> owned.user_track_ref_id::text) END) AS rotation_release
     FROM pool p
+"""
+_LATEST_EDITION = """
     LEFT JOIN LATERAL (
         SELECT rel.release_id
         FROM catalog.release_track rt
@@ -58,12 +60,30 @@ RELEASE_ROTATION_INPUTS = """
         ORDER BY rel.release_date DESC NULLS LAST, rel.release_id
         LIMIT 1
     ) ed ON true
+"""
+
+# For an owner-sized pool with known cardinality, joining the latest editions
+# as a set avoids probing the catalogue for every single recording.
+_POOL_EDITIONS = """
+    LEFT JOIN (
+        SELECT DISTINCT ON (rt.recording_id) rt.recording_id, rel.release_id
+        FROM catalog.release_track rt
+        JOIN catalog.medium medium ON medium.medium_id=rt.medium_id
+        JOIN catalog.release rel ON rel.release_id=medium.release_id
+        WHERE rt.deleted_at IS NULL AND medium.deleted_at IS NULL AND rel.deleted_at IS NULL
+          AND rt.recording_id IN (SELECT recording_id FROM pool)
+        ORDER BY rt.recording_id, rel.release_date DESC NULLS LAST, rel.release_id
+    ) ed ON ed.recording_id=p.recording_id
+"""
+_OWNER_METADATA = """
     LEFT JOIN library.user_track_ref owned ON owned.user_track_ref_id=p.user_track_ref_id
       AND owned.user_id=:user_id AND owned.deleted_at IS NULL
       AND owned.recording_id=p.recording_id AND owned.resolution_status='RESOLVED'
     LEFT JOIN library.track_metadata m ON m.user_track_ref_id=owned.user_track_ref_id
 )
 """
+RELEASE_ROTATION_INPUTS = _RELEASE_KEYS + _LATEST_EDITION + _OWNER_METADATA
+SHARED_ROTATION_INPUTS = _RELEASE_KEYS + _POOL_EDITIONS + _OWNER_METADATA
 
 # Preserve the probability of drawing an untagged song. Among tagged songs
 # give each release a turn, then rotate cuts inside it. All three orderings

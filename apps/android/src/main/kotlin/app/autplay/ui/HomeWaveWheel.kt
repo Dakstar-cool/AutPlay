@@ -17,6 +17,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.text.style.Hyphens
+import androidx.compose.ui.text.intl.LocaleList
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -25,11 +27,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import app.autplay.application.recommendation.HomeWheelTags
 import app.autplay.application.recommendation.PlaylistThemes
 import app.autplay.application.recommendation.NamedWaveMix
@@ -87,10 +93,47 @@ internal fun namedWaveSearchIndex(context: android.content.Context): Map<String,
 private val genreTints = cards.values.map(WaveChoice::tint)
 private const val WheelStart = Int.MAX_VALUE / 2
 
+/** A server action, never a genre or an ancestor of a local mix. */
+internal data class UnfamiliarWaveChoice(
+    val active: Boolean, val pending: Boolean, val enabled: Boolean, val toggle: () -> Unit,
+)
+
+private val compass = PulseSign("unfamiliar", "", Color(0xFF8853A3),
+    "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0zM16.5 7.5l-3 6-6 3 3-6z",
+    null, null, peaks = null)
+
+@Composable
+private fun UnfamiliarWaveChip(choice: UnfamiliarWaveChoice, unit: Dp, tint: Color, modifier: Modifier) {
+    val action = stringResource(if (choice.active) R.string.home_return_my_wave else R.string.home_unfamiliar_wave_start)
+    val enabled = choice.enabled && !choice.pending
+    Column(
+        modifier.testTag("home-unfamiliar-wave").semantics {
+            liveRegion = LiveRegionMode.Polite
+            if (enabled) onClick(label = action, action = null)
+        }.selectable(selected = choice.active, enabled = enabled, role = Role.Button,
+            onClick = { if (enabled) choice.toggle() })
+            .heightIn(min = 96.dp).padding(top = unit * 30, bottom = 22.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        val icon = Modifier.size(unit * 28)
+        if (choice.active) AutPlayPlatformIcon(AutPlayIcon.Check, null, icon, tint = tint)
+        else PulseSymbol(compass, tint, icon)
+        Spacer(Modifier.height(8.dp))
+        Text(stringResource(if (choice.pending) R.string.home_unfamiliar_wave_loading else R.string.home_unfamiliar_wave),
+            style = MaterialTheme.typography.titleSmall.copy(
+                hyphens = Hyphens.Auto,
+                localeList = LocaleList(androidx.compose.ui.platform.LocalResources.current.configuration.locales.toLanguageTags()),
+            ), fontSize = 14.sp,
+            fontWeight = if (choice.active) FontWeight.Bold else FontWeight.SemiBold,
+            textAlign = TextAlign.Center, color = if (enabled) tint else AutPlayTokens.colors.mutedText)
+    }
+}
+
 @Composable
 internal fun HomeWaveWheel(
     order: List<String>, mixes: Map<String, HomeWheelMix>, playbackAllowed: Boolean, playing: Boolean,
     playingGenre: String? = null,
+    unfamiliar: UnfamiliarWaveChoice? = null,
     onPlay: (HomeWheelMix) -> Unit,
 ) {
     // Keep the visible order as soon as the listener engages, including across lazy item disposal.
@@ -102,7 +145,7 @@ internal fun HomeWaveWheel(
         val playable = order.filter(available::containsKey)
         frozen?.let { previous -> previous.filter { it in playable } + playable.filterNot { it in previous } } ?: playable
     }
-    if (roots.isEmpty()) return
+    if (roots.isEmpty() && unfamiliar == null) return
     var trail by rememberSaveable { mutableStateOf(listOf<String>()) }
     var returnTo by rememberSaveable { mutableStateOf<String?>(null) }
     val path = trail.takeWhile(available::containsKey)
@@ -116,9 +159,12 @@ internal fun HomeWaveWheel(
         trail = path.dropLast(1)
     }
     BackHandler(enabled = parent != null) { up() }
-    key(parent, choices.size <= 2) {
+    val pinned = unfamiliar != null
+    val circular = choices.size >= if (pinned) 2 else 3
+    key(parent, circular, pinned) {
         val anchor = choices.indexOf(returnTo).coerceAtLeast(0)
-        WheelLevel(choices, available, playbackAllowed, playing, playingGenre, anchor, parent != null || returnTo != null,
+        WheelLevel(choices, available, playbackAllowed, playing, playingGenre, unfamiliar, circular,
+            anchor, parent != null || returnTo != null,
             freeze = { if (frozen == null) frozen = order.toList() },
             onPlay = { mix ->
                 // A three-tag chip can be reached through different parents.
@@ -137,10 +183,15 @@ internal fun HomeWaveWheel(
 @Composable
 private fun WheelLevel(
     choices: List<String>, mixes: Map<String, HomeWheelMix>, playbackAllowed: Boolean, playing: Boolean,
-    playingGenre: String?, anchor: Int, revealNeighbors: Boolean, freeze: () -> Unit,
+    playingGenre: String?, unfamiliar: UnfamiliarWaveChoice?, circular: Boolean,
+    anchor: Int, revealNeighbors: Boolean, freeze: () -> Unit,
     onPlay: (HomeWheelMix) -> Unit, descend: (HomeWheelMix) -> Unit,
 ) {
-    val start = if (choices.size <= 2) 0 else WheelStart
+    val start = if (circular) WheelStart else 0
+    val pinned = unfamiliar != null
+    // Both the selection and the scroll snap stay on the middle of the three slots.
+    fun middle(layout: androidx.compose.foundation.lazy.LazyListLayoutInfo) =
+        if (pinned) layout.viewportEndOffset / 4 else (layout.viewportStartOffset + layout.viewportEndOffset) / 2
     fun idAt(index: Int) = choices[Math.floorMod(index - start, choices.size)]
     val wheel = rememberLazyListState(initialFirstVisibleItemIndex = start + anchor)
     var centering by remember { mutableStateOf(false) }
@@ -156,7 +207,7 @@ private fun WheelLevel(
     val centerIndex by remember(wheel) {
         derivedStateOf {
             val layout = wheel.layoutInfo
-            val middle = (layout.viewportStartOffset + layout.viewportEndOffset) / 2
+            val middle = middle(layout)
             layout.visibleItemsInfo.minByOrNull { abs(it.offset + it.size / 2 - middle) }?.index
         }
     }
@@ -182,22 +233,31 @@ private fun WheelLevel(
         }
     }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        BoxWithConstraints(Modifier.widthIn(max = 510.dp).fillMaxWidth()) {
+        BoxWithConstraints(Modifier.widthIn(max = 510.dp).fillMaxWidth().testTag("home-wave-wheel")) {
             val width = maxWidth / 3
             val unit = width / 135
             val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-            PulseRibbon(colors, peaks, playing, Modifier.fillMaxWidth().height(unit * 100)
-                .graphicsLayer { scaleX = if (rtl) -1f else 1f }) {
+            val tint = compass.tint.wheelTone(dark)
+            val ribbon = Modifier.fillMaxWidth().height(unit * 100).graphicsLayer { scaleX = if (rtl) -1f else 1f }
+            if (choices.isEmpty()) {
+                PulseRibbon(listOf(tint), listOf(null), playing, ribbon) { 0f }
+                UnfamiliarWaveChip(requireNotNull(unfamiliar), unit, tint, Modifier.align(Alignment.TopCenter).width(width * 2))
+                return@BoxWithConstraints
+            }
+            PulseRibbon(colors, peaks, playing, ribbon, pinnedTint = tint.takeIf { pinned }) {
                 val stride = wheel.layoutInfo.visibleItemsInfo.firstOrNull()?.size ?: 1
                 Math.floorMod(wheel.firstVisibleItemIndex - start, choices.size) +
                     wheel.firstVisibleItemScrollOffset.toFloat() / stride.coerceAtLeast(1)
             }
+            if (unfamiliar != null) {
+                UnfamiliarWaveChip(unfamiliar, unit, tint, Modifier.width(width).padding(top = unit * 16))
+            }
             LazyRow(
                 state = wheel, flingBehavior = rememberSnapFlingBehavior(wheel),
-                modifier = Modifier.fillMaxWidth().testTag("home-wave-wheel"),
-                contentPadding = PaddingValues(horizontal = (maxWidth - width) / 2),
+                modifier = Modifier.fillMaxWidth().padding(start = if (pinned) width else 0.dp),
+                contentPadding = PaddingValues(start = if (pinned) 0.dp else width, end = width),
             ) {
-                items(if (choices.size <= 2) choices.size else Int.MAX_VALUE) { index ->
+                items(if (circular) Int.MAX_VALUE else choices.size) { index ->
                     val id = idAt(index)
                     val selected = index == centerIndex
                     val mix = mixes.getValue(id)
@@ -210,7 +270,7 @@ private fun WheelLevel(
                         Modifier.width(width).graphicsLayer {
                             val layout = wheel.layoutInfo
                             val cell = layout.visibleItemsInfo.firstOrNull { it.index == index }
-                            val middle = (layout.viewportStartOffset + layout.viewportEndOffset) * .5f
+                            val middle = middle(layout)
                             val d = if (cell == null) 0f else (cell.offset + cell.size * .5f - middle) / size.width
                             val side = .5f - .5f * cos(abs(d).coerceAtMost(1f) * Math.PI.toFloat())
                             rotationZ = d.coerceIn(-1f, 1f) * (if (rtl) -4f else 4f)

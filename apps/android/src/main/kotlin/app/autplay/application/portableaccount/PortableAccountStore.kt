@@ -63,7 +63,7 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
         settings.mutate { latest ->
             require(latest.portableAccountId == null || latest.portableAccountId == account) { "ACCOUNT_CONTEXT_CHANGED" }
             latest.copy(portableAccountId = null, portableAccountKeyThumbprint = null, pendingPublicId = null,
-                accountSignedOut = false)
+                onboardingRegistrationOrigin = null, accountSignedOut = false)
         }
         credentials.clear(CredentialJournalSlots.portableAccountRemoval)
     }
@@ -216,12 +216,15 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
         }
     }
 
-    private suspend fun publishIdentity(document: PortableAccountDocument) {
+    private suspend fun publishIdentity(document: PortableAccountDocument, registrationOrigin: String? = null) {
         settings.mutate { latest ->
             require(latest.portableAccountId == null || latest.portableAccountId == document.accountId) { "ACCOUNT_IDENTITY_CONFLICT" }
             require(latest.activeUserId == null || latest.activeUserId.value == document.accountId) { "ACCOUNT_IDENTITY_CONFLICT" }
+            if (registrationOrigin != null) {
+                require(!latest.accountSignedOut && latest.activeServerProfileId == null && latest.m5Binding == null) { "ACCOUNT_CONTEXT_CHANGED" }
+            }
             latest.copy(portableAccountId = document.accountId, portableAccountKeyThumbprint = document.keyThumbprint,
-                pendingPublicId = document.publicId)
+                pendingPublicId = document.publicId, onboardingRegistrationOrigin = registrationOrigin ?: latest.onboardingRegistrationOrigin)
         }
     }
 
@@ -259,6 +262,45 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
                 } finally { encoded.fill(0) }
             }
         }
+    }
+
+    /** The encrypted enrollment journal owns this root until the server confirms the registration. */
+    internal suspend fun stageRegistrationLocked(document: PortableAccountDocument, recovery: String) {
+        val current = settings.settings.first()
+        require(current.m5Binding == null && current.activeUserId == null && current.activeServerProfileId == null &&
+            (current.portableAccountId == null || current.portableAccountId == document.accountId)) { "ACCOUNT_CONTEXT_CHANGED" }
+        readEnvelope()?.let { saved ->
+            require(this.document(saved).fields == document.fields && saved.portableAccountRecoveryDocument == recovery) {
+                "ACCOUNT_IDENTITY_CONFLICT"
+            }
+            return
+        }
+        require(current.portableAccountId == null) { "ACCOUNT_SECRET_UNAVAILABLE" }
+        val encoded = document.encode()
+        try {
+            writeEnvelope(SessionCredentialEnvelope("portable-account", null, 0,
+                portableAccountDocument = encoded.toString(Charsets.UTF_8), portableAccountRecoveryDocument = recovery,
+                portableAccountStandaloneSinceMs = 0, portableAccountLineage = PortableAccountLineage(true, emptyList()).encode(document)))
+        } finally { encoded.fill(0) }
+        check(read()?.fields == document.fields) { "ACCOUNT_SAVE_FAILED" }
+    }
+
+    /** Persist the original verified destination with its owner before releasing the exact replay journal. */
+    internal suspend fun retainRegistrationLocked(document: PortableAccountDocument, apiOrigin: String) {
+        require(read()?.fields == document.fields) { "ACCOUNT_CONTEXT_CHANGED" }
+        publishIdentity(document, registrationOrigin = apiOrigin)
+    }
+
+    /** Only the matching fresh registration may be discarded, never an existing local account. */
+    internal suspend fun discardRejectedRegistrationLocked(document: PortableAccountDocument) {
+        require(read()?.fields == document.fields) { "ACCOUNT_CONTEXT_CHANGED" }
+        settings.mutate { current ->
+            require(current.activeServerProfileId == null && current.activeUserId == null && current.m5Binding == null &&
+                (current.portableAccountId == null || current.portableAccountId == document.accountId)) { "ACCOUNT_CONTEXT_CHANGED" }
+            if (current.portableAccountId == null) current else current.copy(
+                portableAccountId = null, portableAccountKeyThumbprint = null, pendingPublicId = null, onboardingRegistrationOrigin = null)
+        }
+        credentials.clear(slot)
     }
 
     suspend fun verify(login: String, password: CharArray): Boolean = withContext(Dispatchers.Default) {

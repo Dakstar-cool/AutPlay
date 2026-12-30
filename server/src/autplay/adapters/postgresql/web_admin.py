@@ -228,8 +228,12 @@ class SqlAlchemyWebAdminRepository:
         )
         if instance is None:
             return None
+        # The instance lock serializes both login methods and their session cap.
+        # Keep role/status stable without excluding concurrent device reads.
         account = self._session.scalar(
-            select(UserAccountRow).where(UserAccountRow.user_id == user_id).with_for_update()
+            select(UserAccountRow)
+            .where(UserAccountRow.user_id == user_id)
+            .with_for_update(read=True)
         )
         if (
             account is None

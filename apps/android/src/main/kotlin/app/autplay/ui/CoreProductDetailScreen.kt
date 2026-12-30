@@ -49,6 +49,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -56,6 +58,7 @@ import app.autplay.application.search.LibrarySearchKind
 import app.autplay.application.server.InternetMetadataBrowseTarget
 import app.autplay.application.server.InternetMetadataDiscoveryEntity
 import app.autplay.application.server.InternetMetadataDiscoveryCard
+import app.autplay.ArtistCatalogIssue
 import app.autplay.R
 import app.autplay.application.artist.ArtistAppearance
 import app.autplay.application.artist.ArtistCredit
@@ -94,10 +97,10 @@ public data class CoreProductDetailUiState(
     public val publicRecordings: List<InternetMetadataDiscoveryCard> = emptyList(),
     public val publicCounts: Map<String, Long> = emptyMap(),
     public val libraryRecordings: Map<String, String> = emptyMap(),
-    public val recordingsIncomplete: Boolean = false,
+    public val recordingIssue: ArtistCatalogIssue? = null,
     public val recordingsLoading: Boolean = false,
     public val albumsLoading: Boolean = false,
-    public val albumsIncomplete: Boolean = false,
+    public val albumIssue: ArtistCatalogIssue? = null,
     public val retryAlbums: () -> Unit = {},
     public val retryRecordings: () -> Unit = {},
     public val ranking: Map<String, Long> = emptyMap(),
@@ -114,7 +117,6 @@ public data class CoreProductDetailUiState(
     public val overviewLoading: Boolean = false,
     public val moreArtistAlbums: Boolean = false,
     public val moreArtistRecordings: Boolean = false,
-    public val expandArtistCatalog: () -> Unit = {},
     public val navigationDepth: Int = 0,
     public val albumTracklist: AlbumTracklistState? = null,
     public val albumFocusTrack: CoreAlbumTrackIdentity? = null,
@@ -205,14 +207,11 @@ public fun CoreProductDetailScreen(
                 ArtistAlbumCover(album, state.albumArtwork, Modifier.fillMaxWidth(), onOpenDetail)
             }
             if (state.albumsLoading) item(span = { GridItemSpan(maxLineSpan) }) { ArtistMetadataProgress(state) }
-            else if (albums.isEmpty() && !state.albumsIncomplete) item(span = { GridItemSpan(maxLineSpan) }) {
+            else if (albums.isEmpty() && state.albumIssue == null) item(span = { GridItemSpan(maxLineSpan) }) {
                 Text(stringResource(R.string.library_collection_empty))
             }
-            if (state.albumsIncomplete) item(span = { GridItemSpan(maxLineSpan) }) {
-                Column {
-                    CatalogueErrorText("music_catalogue_unavailable")
-                    OutlinedButton(onClick = state.retryAlbums) { Text(stringResource(R.string.music_retry)) }
-                }
+            if (state.albumIssue != null) item(span = { GridItemSpan(maxLineSpan) }) {
+                ArtistCatalogNotice(state.albumIssue, albums.isNotEmpty(), state.retryAlbums)
             }
         }
         return@SaveableStateProvider
@@ -233,15 +232,6 @@ public fun CoreProductDetailScreen(
     }
     val artistArtworkAlpha = {
         (1f - listState.firstVisibleItemScrollOffset / collapseDistance).coerceIn(0f, 1f)
-    }
-    if (state.target?.kind == DetailKind.Artist && state.artist != null && state.serverOverview == null && (state.moreArtistAlbums || state.moreArtistRecordings)) {
-        LaunchedEffect(listState) {
-            snapshotFlow {
-                listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0 ||
-                    (listState.layoutInfo.totalItemsCount > 0 && !listState.canScrollForward)
-            }.first { it }
-            state.expandArtistCatalog()
-        }
     }
     val edition = state.albumTracklist?.result?.edition
     val albumCover = rememberArtworkPainter(rememberCatalogBitmap(
@@ -591,9 +581,8 @@ public fun CoreProductDetailScreen(
                             Text(stringResource(R.string.music_catalogue_more))
                         }
                     }
-                    if (state.recordingsIncomplete) item {
-                        CatalogueErrorText("music_catalogue_unavailable")
-                        OutlinedButton(onClick = state.retryRecordings) { Text(stringResource(R.string.music_retry)) }
+                    if (state.recordingIssue != null) item {
+                        ArtistCatalogNotice(state.recordingIssue, tracks.isNotEmpty(), state.retryRecordings)
                     }
                     return@LazyColumn
                 }
@@ -606,7 +595,7 @@ public fun CoreProductDetailScreen(
                         }).distinct(),
                         artistKey = state.target?.stableId ?: detail.summary.key.artistId.value,
                         libraryArtistId = detail.summary.key.artistId.value,
-                        trackCount = tracks.size.takeUnless { state.recordingsLoading || state.recordingsIncomplete || state.moreArtistRecordings },
+                        trackCount = tracks.size.takeUnless { state.recordingsLoading || state.recordingIssue != null || state.moreArtistRecordings },
                         artworkAlpha = artistArtworkAlpha) {
                         ArtistPlaybackControls(state, detail.summary.key.artistId.value, detail.summary.name, detail.summary, state.artistMbid)
                     }
@@ -614,7 +603,7 @@ public fun CoreProductDetailScreen(
                 if (state.recordingsLoading && tracks.isEmpty()) {
                     item { AutPlayStateSurface(AutPlayStateKind.Loading, stringResource(R.string.detail_loading)) }
                 }
-                if (tracks.isNotEmpty() || state.recordingsIncomplete || state.moreArtistRecordings) {
+                if (tracks.isNotEmpty() || state.recordingIssue != null || state.moreArtistRecordings) {
                     item { CollectionListHeading(stringResource(R.string.catalog_popular_tracks)) { openList(DetailKind.ArtistTracks) } }
                     item {
                         TrackPreviewCarousel(tracks, ArtistRecording::displayKey, Modifier.testTag("artist-track-preview")) {
@@ -624,12 +613,12 @@ public fun CoreProductDetailScreen(
                 }
                 val today = java.time.LocalDate.now().toString()
                 albums.firstOrNull { it.date != null && it.date <= today }?.takeUnless {
-                    (state.moreArtistAlbums && state.serverOverview?.latestComplete != true) || state.albumsLoading || state.albumsIncomplete
+                    (state.moreArtistAlbums && state.serverOverview?.latestComplete != true) || state.albumsLoading || state.albumIssue != null
                 }?.let { latest ->
                     item { DetailSectionHeading(stringResource(R.string.catalog_latest_release)) }
                     item { ArtistAlbumCover(latest, state.albumArtwork, Modifier.width(ArtistAlbumPreviewWidth), onOpenDetail, "latest") }
                 }
-                if (albums.isNotEmpty() || state.albumsIncomplete || state.moreArtistAlbums) {
+                if (albums.isNotEmpty() || state.albumIssue != null || state.moreArtistAlbums) {
                     item { CollectionListHeading(stringResource(R.string.library_section_albums)) { openList(DetailKind.ArtistAlbums) } }
                     item {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -639,9 +628,8 @@ public fun CoreProductDetailScreen(
                         }
                     }
                 }
-                if (state.albumsIncomplete) item {
-                    CatalogueErrorText("music_catalogue_unavailable")
-                    OutlinedButton(onClick = state.retryAlbums) { Text(stringResource(R.string.music_retry)) }
+                if (state.albumIssue != null) item {
+                    ArtistCatalogNotice(state.albumIssue, albums.isNotEmpty(), state.retryAlbums)
                 }
                 if (personal.isNotEmpty()) {
                     item { DetailSectionHeading(stringResource(R.string.detail_artist_popular)) }
@@ -869,6 +857,25 @@ private fun availabilityLabel(availability: CoreTrackAvailability): String = str
         CoreTrackAvailability.NO_LOCAL_SOURCE -> R.string.detail_availability_metadata
     },
 )
+
+@Composable
+private fun ArtistCatalogNotice(issue: ArtistCatalogIssue, hasItems: Boolean, retry: () -> Unit) {
+    Column(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+        when (issue) {
+            ArtistCatalogIssue.Truncated -> Text(stringResource(R.string.music_catalogue_truncated))
+            is ArtistCatalogIssue.Failure -> {
+                if (hasItems && issue.code in setOf("UNAVAILABLE", "music_catalogue_unavailable", "music_discovery_unavailable")) {
+                    Text(stringResource(R.string.artist_catalogue_refresh_failed))
+                } else {
+                    CatalogueErrorText(issue.code)
+                }
+                OutlinedButton(onClick = retry, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(stringResource(R.string.music_retry))
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun ArtistMetadataProgress(state: CoreProductDetailUiState) {

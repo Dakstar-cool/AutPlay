@@ -138,6 +138,43 @@ class InternetMetadataTransportTest {
     }
 
     @Test
+    fun temporaryArtistReleaseFailureRetriesTheSamePageOnlyOnce() = runBlocking {
+        withRepository { server, repository ->
+            fun unavailable() = errorResponse(503, "music_discovery_unavailable", true)
+            server.enqueue(unavailable().setHeader("Retry-After", "1"))
+            server.enqueue(success(page(ALBUM_PAGE, limit = 25, offset = 25)))
+            val page = repository.discoveryArtistReleases(ARTIST, offset = 25)
+            assertEquals(RELEASE, page.items.single().releaseId)
+            val first = take(server)
+            assertGet(first, "/api/v1/music/discovery/artists/$ARTIST/releases")
+            assertQuery(first, mapOf("limit" to "25", "offset" to "25"))
+            assertEquals(first.path, take(server).path)
+
+            // The first retry is automatic in OkHttp. A new hint must not trigger a third request.
+            server.enqueue(unavailable().setHeader("Retry-After", "0"))
+            server.enqueue(unavailable())
+            server.enqueue(success(ALBUM_PAGE))
+            val failure = runCatching { repository.discoveryArtistReleases(ARTIST) }.exceptionOrNull()
+            assertTrue(failure is ServerFeatureHttpException && failure.retriedByClient)
+            assertEquals(4, server.requestCount)
+        }
+    }
+
+    @Test
+    fun artistPageDoesNotRetryPermanentErrorsOrIgnoreLongCooldowns() = runBlocking {
+        withRepository { server, repository ->
+            server.enqueue(errorResponse(503, "music_discovery_unavailable", false))
+            server.enqueue(errorResponse(503, "music_discovery_busy", true).setHeader("Retry-After", "60"))
+            server.enqueue(success(RECORDINGS_PAGE))
+            for (code in listOf("music_discovery_unavailable", "music_discovery_busy")) {
+                val failure = runCatching { repository.discoveryArtistTracks(ARTIST) }.exceptionOrNull()
+                assertEquals(code, (failure as? ServerFeatureHttpException)?.errorCode)
+            }
+            assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test
     fun returningToAnArtistRequestsOnlyTheReleaseUpdateForItsSavedBaseline() = runBlocking {
         withRepository { server, repository ->
             val full = buildJsonObject {

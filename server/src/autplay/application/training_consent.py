@@ -155,20 +155,37 @@ class TrainingConsentService:
             and row.policy_version == 1
         )
 
-    def capture_grant(self, session: Session, user_id: UUID) -> int | None:
-        """Prove current consent while holding the same owner lock as withdrawal."""
-        # FOR NO KEY UPDATE still serializes owner deletion/consent decisions,
-        # while allowing concurrent sync inserts to check their owner foreign key.
-        account = session.get(
-            UserAccountRow, user_id, with_for_update={"key_share": True}, populate_existing=True
-        )
+    def preview_capture_grant(self, session: Session, user_id: UUID) -> int | None:
+        """Check evidence in the serving snapshot before preparing any training data."""
+        account = session.get(UserAccountRow, user_id)
         if account is None or account.status != "ACTIVE" or account.deleted_at is not None:
             raise TrainingConsentError("training_consent_unavailable")
-        row = session.get(TrainingConsentRow, user_id, with_for_update=True)
+        row = session.get(TrainingConsentRow, user_id)
         if row is None or row.decision != "GRANTED":
             return None
         self._require_evidence(session, user_id, row, self._ledger.read())
         return row.revision
+
+    def lock_capture_grant(self, session: Session, user_id: UUID, revision: int | None) -> None:
+        """Fence publication against owner changes and withdrawal after preparation."""
+        # Match the INSERT trigger's NO KEY UPDATE from the outset for a capture.
+        # A request without a grant only needs to protect the active account.
+        account = session.get(
+            UserAccountRow,
+            user_id,
+            with_for_update={"read": True} if revision is None else {"key_share": True},
+            populate_existing=True,
+        )
+        if account is None or account.status != "ACTIVE" or account.deleted_at is not None:
+            raise TrainingConsentError("training_consent_unavailable")
+        if revision is None:
+            return
+        # REPEATABLE READ rejects a concurrent change to either locked row.
+        # The independent ledger is outside that snapshot, so prove it again.
+        row = session.get(TrainingConsentRow, user_id, with_for_update=True, populate_existing=True)
+        if row is None or row.decision != "GRANTED" or row.revision != revision:
+            raise TrainingConsentError("training_consent_unavailable")
+        self._require_evidence(session, user_id, row, self._ledger.read())
 
     def inspect_grant(
         self,

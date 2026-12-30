@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -257,7 +256,6 @@ public data class LibraryScreenUiState(
     public val monthlyTopArtists: List<LibraryOverviewArtistUiItem>? = null,
 )
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 public fun HomeProductScreen(
     state: HomeScreenUiState,
@@ -309,7 +307,7 @@ public fun HomeProductScreen(
         ?: heroState.waveGenre?.let { homeWaveGenreLabel(it) }
         ?: heroState.queueArtist?.let { stringResource(R.string.artist_popular_playing, it) }
     val returnToMyWave = onStartMyWave.takeIf { heroState.offersWaveReturn }
-    val unfamiliar = onStartUnfamiliarWave?.takeIf { !state.localMode && returnToMyWave == null }
+    val unfamiliar = onStartUnfamiliarWave?.takeUnless { state.localMode }
     // Room can already have replaced the queue while Media3 still displays the old item.
     val queue = playerState.context as? app.autplay.application.playback.ActiveQueueContext.Loaded
     val switching = queue != null && playerState.mediaId != null && queue.currentEntryId != playerState.mediaId
@@ -410,27 +408,10 @@ public fun HomeProductScreen(
                     }
                     val showStart = !heroState.isPersonalWave && returnToMyWave == null && !switching &&
                         (showArtwork || resumeActiveTrack || resumeSavedTrack)
-                    if (showStart || unfamiliar != null) {
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (showStart) {
-                                val width = if (unfamiliar == null) Modifier.fillMaxWidth() else Modifier
-                                OutlinedButton(onClick = onStartMyWave, enabled = canStart,
-                                    modifier = width.testTag(if (showArtwork) "home-my-wave" else "home-start-new-wave")) {
-                                    Text(myWaveTitle)
-                                }
-                            }
-                            if (unfamiliar != null) {
-                                UnfamiliarWaveChip(
-                                    active = heroState.unfamiliarOnly,
-                                    pending = unfamiliarWaveStarting,
-                                    enabled = canStart && !firstWaveSyncing,
-                                    onToggle = if (heroState.unfamiliarOnly) onStartMyWave else unfamiliar,
-                                )
-                            }
+                    if (showStart) {
+                        OutlinedButton(onClick = onStartMyWave, enabled = canStart,
+                            modifier = Modifier.fillMaxWidth().testTag(if (showArtwork) "home-my-wave" else "home-start-new-wave")) {
+                            Text(myWaveTitle)
                         }
                     }
                     if (showFirstTrack) {
@@ -445,8 +426,16 @@ public fun HomeProductScreen(
                 BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Box(Modifier.requiredWidth(maxWidth + 40.dp)) {
                         HomeWaveWheel(
-                            state.wheelOrder, state.wheelMixes, myWaveAllowed, playerState.isPlaying,
+                            state.wheelOrder, state.wheelMixes, canStart, playerState.isPlaying,
                             playingGenre = heroState.waveGenre, onPlay = onPlayWheelMix,
+                            unfamiliar = unfamiliar?.let { start ->
+                                UnfamiliarWaveChoice(
+                                    active = heroState.unfamiliarOnly,
+                                    pending = unfamiliarWaveStarting,
+                                    enabled = canStart && !firstWaveSyncing,
+                                    toggle = if (heroState.unfamiliarOnly) onStartMyWave else start,
+                                )
+                            },
                         )
                     }
                 }

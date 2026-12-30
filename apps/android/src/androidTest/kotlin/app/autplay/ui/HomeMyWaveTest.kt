@@ -1,9 +1,14 @@
 package app.autplay.ui
 
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertWidthIsAtLeast
@@ -33,6 +38,8 @@ import app.autplay.R
 import app.autplay.application.playback.ActiveQueueContext
 import app.autplay.application.playback.ArtistPlayback
 import app.autplay.application.recommendation.AlbumWave
+import app.autplay.application.recommendation.HomeWheelMix
+import app.autplay.application.recommendation.PlaylistThemes
 import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.playback.presentation.PlaybackControlGate
 import app.autplay.playback.presentation.PlaybackControlLockReason
@@ -252,6 +259,89 @@ class HomeMyWaveTest {
             chip.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
         chip.performClick()
         compose.runOnIdle { assertEquals(1, returns) }
+    }
+
+    @Test fun unfamiliarStaysInTheWheelThroughRefinementsAndSwipesWhileATopicPlays() {
+        val pair = "mue:aggressive+genre:rock"
+        val triple = "mue:aggressive+running+genre:rock"
+        val order = listOf("rock", "pop", "sleep")
+        val mixes = (order + pair + triple).associateWith {
+            HomeWheelMix(it, null, setOf("a", "b"), durationMs = 3_600_000L)
+        }
+        val played = mutableListOf<HomeWheelMix>()
+        var starts = 0
+        val player = mutableStateOf(PlaybackPresentationState())
+        compose.setContent {
+            AutPlayTheme(interfaceAnimationsEnabled = false) {
+                HomeProductScreen(
+                    HomeScreenUiState(false, false, false, emptyList(), emptyList(), wheelOrder = order,
+                        wheelMixes = mixes, releaseStatus = HomeReleaseStatus.Empty),
+                    PaddingValues(), playerState = player.value, onStartUnfamiliarWave = { starts++ },
+                    onPlayWheelMix = { mix ->
+                        played += mix
+                        val wave = PersonalWaveSession.start("GENERAL", genre = mix.genre)
+                        player.value = PlaybackPresentationState(mediaId = "entry", title = "Song",
+                            isPlaying = true, controls = PlaybackControlGate.Allowed,
+                            context = ActiveQueueContext.Loaded(wave.id.value, "entry", "USER", wave.queueContext(null)))
+                    },
+                )
+            }
+        }
+        val inWheel = hasAnyAncestor(hasTestTag("home-wave-wheel"))
+        val chip = compose.onNode(inWheel and hasTestTag("home-unfamiliar-wave"))
+        val list = compose.onNodeWithTag("home-product-list")
+        val russian = context.resources.configuration.locales[0].language == "ru"
+        for (id in listOf("rock", pair, triple)) {
+            list.performScrollToNode(hasTestTag("home-wave-wheel"))
+            chip.assertIsDisplayed().assertIsEnabled().assertIsNotSelected()
+            val label = if (id == "rock") context.getString(R.string.home_wheel_rock)
+                else requireNotNull(PlaylistThemes.label(id, russian))
+            compose.onNode(inWheel and hasText(label)).assertIsDisplayed().performClick()
+        }
+        compose.onNodeWithTag("home-return-my-wave").assertExists()
+        compose.onNodeWithTag("home-wave-wheel").performTouchInput { swipeLeft() }
+        chip.assertIsDisplayed().performClick()
+        compose.runOnIdle {
+            assertEquals(1, starts)
+            assertEquals(listOf("rock", pair, triple), played.map { it.genre })
+            assertEquals(listOf("rock", pair), played.last().ancestors)
+        }
+        list.performScrollToNode(hasTestTag("home-releases-section"))
+        compose.onNodeWithText(context.getString(R.string.home_release_feed_title)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.home_empty_releases)).assertIsDisplayed()
+    }
+
+    @Test fun pinnedChoiceKeepsItsOwnTouchTargetAtLargeFontSizes() {
+        val order = listOf("rock", "pop", "sleep")
+        val mixes = order.associateWith { HomeWheelMix(it, null, setOf("a", "b"), durationMs = 3_600_000L) }
+        val large = mutableStateOf(false)
+        val ru = app.autplay.localizedAppContext(context, AppLanguage.Russian)
+        compose.setContent {
+            CompositionLocalProvider(
+                LocalResources provides ru.resources, LocalConfiguration provides ru.resources.configuration,
+                LocalDensity provides Density(LocalDensity.current.density, if (large.value) 2f else 1f),
+            ) {
+                AutPlayTheme {
+                    Surface {
+                        HomeWaveWheel(order, mixes, true, false,
+                            unfamiliar = UnfamiliarWaveChoice(false, false, true) {}) {}
+                    }
+                }
+            }
+        }
+        for (scaled in listOf(false, true)) {
+            compose.runOnIdle { large.value = scaled }
+            val chip = compose.onNodeWithText(ru.getString(R.string.home_unfamiliar_wave))
+            val rock = compose.onNodeWithText(ru.getString(R.string.home_wheel_rock))
+            chip.assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+            assertTrue(chip.fetchSemanticsNode().boundsInRoot.right <= rock.assertIsSelected().fetchSemanticsNode().boundsInRoot.left)
+            if (InstrumentationRegistry.getArguments().getString("mixCapture") == "true") {
+                val bitmap = compose.onNodeWithTag("home-wave-wheel").captureToImage().asAndroidBitmap()
+                context.openFileOutput("home-wheel-$scaled.png", 0).use {
+                    check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                }
+            }
+        }
     }
 
     @Test fun unfamiliarWaveDistinguishesEmptyResultsFromFailedRequests() {

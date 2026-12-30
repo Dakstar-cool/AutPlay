@@ -49,7 +49,7 @@ import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
 import java.util.Locale
 
-public enum class HomeReleaseStatus { Ready, PartialDate, Updating, Delayed, Unavailable }
+public enum class HomeReleaseStatus { Ready, Empty, PartialDate, Updating, Delayed, Unavailable }
 
 internal fun HomeReleaseUiItem.detailTarget(): DetailTarget = if (catalogueOnly) {
     DetailTarget(DetailKind.CatalogRelease, id, title, artist, dateText)
@@ -57,6 +57,7 @@ internal fun HomeReleaseUiItem.detailTarget(): DetailTarget = if (catalogueOnly)
 
 internal fun HomeReleaseStatus.emptyMessage(): Int? = when (this) {
     HomeReleaseStatus.Ready -> null
+    HomeReleaseStatus.Empty -> R.string.home_empty_releases
     HomeReleaseStatus.PartialDate -> R.string.release_feed_partial_date
     HomeReleaseStatus.Updating -> R.string.release_feed_updating
     HomeReleaseStatus.Delayed -> R.string.release_feed_delayed
@@ -73,13 +74,15 @@ internal fun HomeReleaseSection(
     onOpenRelease: (String) -> Unit,
 ) {
     val message = status.emptyMessage()
+    // The sheet has its own Android window. Format its dates in the same language as Home.
+    val locale = LocalConfiguration.current.locales[0]
     val tiles = remember(releases) {
         releases.filterNot { it.catalogueOnly }.sortedByDescending { it.dateText }
     }
     val empty = tiles.isEmpty()
     if (empty && message == null) {
         val last = lastRelease?.takeUnless { it.catalogueOnly } ?: return
-        val date = releaseDateLabel(last.dateText, LocalConfiguration.current.locales[0]) ?: return
+        val date = releaseDateLabel(last.dateText, locale) ?: return
         LastRelease(last, date) { onOpenRelease(last.id) }
         return
     }
@@ -109,7 +112,7 @@ internal fun HomeReleaseSection(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 items(tiles, key = HomeReleaseUiItem::id) { release ->
-                    ReleaseCover(release, Modifier.width(coverWidth), onOpenRelease)
+                    ReleaseCover(release, locale, Modifier.width(coverWidth), onOpenRelease)
                 }
             }
         }
@@ -132,7 +135,7 @@ internal fun HomeReleaseSection(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     gridItems(tiles, key = HomeReleaseUiItem::id) { release ->
-                        ReleaseCover(release, Modifier.fillMaxWidth()) { id ->
+                        ReleaseCover(release, locale, Modifier.fillMaxWidth()) { id ->
                             showAll = false
                             onOpenRelease(id)
                         }
@@ -155,8 +158,10 @@ internal fun releaseDateLabel(date: String?, locale: Locale): String? = try {
 @Composable
 private fun LastRelease(release: HomeReleaseUiItem, date: String, onClick: () -> Unit) {
     Column(Modifier.testTag("home-releases-section"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(stringResource(R.string.release_feed_last), Modifier.semantics { heading() },
+        Text(stringResource(R.string.home_release_feed_title), Modifier.semantics { heading() },
             style = MaterialTheme.typography.titleLarge)
+        Text(stringResource(R.string.release_feed_last), style = MaterialTheme.typography.labelLarge,
+            color = AutPlayTokens.colors.mutedText)
         Row(Modifier.fillMaxWidth().testTag("home-release:${release.id}").clickable(role = Role.Button, onClick = onClick),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             AutPlayArtwork(release.title, size = 56.dp, trackId = release.artworkTrackId, catalogCoverId = release.releaseMbid)
@@ -171,8 +176,8 @@ private fun LastRelease(release: HomeReleaseUiItem, date: String, onClick: () ->
 }
 
 @Composable
-private fun ReleaseCover(release: HomeReleaseUiItem, modifier: Modifier, onOpenRelease: (String) -> Unit) {
-    val caption = releaseDateLabel(release.dateText, LocalConfiguration.current.locales[0])
+private fun ReleaseCover(release: HomeReleaseUiItem, locale: Locale, modifier: Modifier, onOpenRelease: (String) -> Unit) {
+    val caption = releaseDateLabel(release.dateText, locale)
     Column(modifier) {
         CollectionCoverTile(release.title, release.artworkTrackId, release.artist,
             Modifier.fillMaxWidth().testTag("home-release:${release.id}"),

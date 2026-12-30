@@ -1,6 +1,6 @@
 # AutPlay Sona-Lite training
 
-## Evaluating a candidate against Sona 1.1.11
+## Evaluating a candidate against Sona 1.1.12
 
 New My Wave requests use [CPU 10 with input schema 11](../../docs/operations/SONA_OWNER_RECOMMENDATIONS.md#personal-wave-in-1110).
 The training bundle retains its own frozen teacher identity. Keep it unchanged

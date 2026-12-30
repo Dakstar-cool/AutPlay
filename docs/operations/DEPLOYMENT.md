@@ -1,5 +1,22 @@
 # Production Deployment Boundary
 
+## Android and Sona 1.1.12
+
+Follow the [1.1.11 → 1.1.12 procedure](CI_RELEASE.md#upgrade-1112) and
+[release notes](../release/RELEASE_NOTES_1.1.12.md). Record the approval,
+recovery generation, immutable artifacts and acceptance results for each target.
+
+| Component | Update in place | Check before resuming use |
+| --- | --- | --- |
+| Sona 1.1.11 | Deploy the 1.1.12 Linux x86-64 CPU image for API, Web Admin, Stream and workers. Keep the single head `0100_diagnostic_history` without migration. | Verify readiness, retained data and history, sync, playback permissions and [shared acquisition](SHARED_ACQUISITION.md#перед-обновлением) if enabled. |
+| Android 1.1.11 | Install the signed `app.autplay` build 61 over build 60 with the same signer. Keep Room 37 and all application data. | Compare profile, library, downloads, playback position and queue. Check restart, offline access and sync. |
+
+Test the server first with the previous Android client. Compare first and
+repeat [Wave responses and concurrent packs](SONA_OWNER_RECOMMENDATIONS.md#large-libraries-in-1112)
+on the target library. Record any timeouts and HTTP 503 responses. The Linux
+test fixture does not establish a production latency bound. Retain the previous
+installation until the target checks and operator approval are complete.
+
 ## Android and Sona 1.1.11
 
 Follow the [upgrade and recovery procedure](CI_RELEASE.md#upgrade-1111) before

@@ -1,21 +1,22 @@
-# Sona 1.1.11 for AutPlay
+# Sona 1.1.12 for AutPlay
 
 Sona runs the API, Vault audio streaming and background jobs on Linux x86-64.
-The [release notes](../docs/release/RELEASE_NOTES_1.1.11.md) describe the Android
+The [release notes](../docs/release/RELEASE_NOTES_1.1.12.md) describe the Android
 features that use these services. For a persistent installation, follow the
 [deployment guide](../docs/operations/DEPLOYMENT.md).
 
-## Upgrading from 1.1.9 or 1.1.10
+## Upgrading Sona to 1.1.12
 
 Upgrade Sona before the Android app. Rehearse the
-[upgrade and recovery procedure](../docs/operations/CI_RELEASE.md#upgrade-1111)
+[upgrade and recovery procedure](../docs/operations/CI_RELEASE.md#upgrade-1112)
 on an isolated copy. For 1.1.9, the [migration](migrations/README.md) advances
-PostgreSQL from `0099_portable_kinds` to `0100_diagnostic_history`. For 1.1.10,
+PostgreSQL from `0099_portable_kinds` to `0100_diagnostic_history`. For 1.1.10 or 1.1.11,
 verify the existing 0100 head and retain its diagnostic data. Keep the existing
 server identity, the independent deletion and consent ledgers, and the matching
 database and Vault backup. Test playback and sync with the earlier client
 before updating Android. With a [large library](../docs/operations/SONA_OWNER_RECOMMENDATIONS.md#large-libraries-in-1111),
-check that My Wave returns recommendations within the configured timeout.
+check the first wave and a repeat alongside an offline pack. Record response
+times, HTTP statuses and the actual start of playback separately.
 
 ## Processes and checks
 

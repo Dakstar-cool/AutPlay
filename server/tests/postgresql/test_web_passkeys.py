@@ -9,11 +9,16 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
+from autplay.adapters.postgresql.session_authority import lock_active_session_generation
 from autplay.adapters.postgresql.web_admin_uow import SqlAlchemyWebAdminUnitOfWorkFactory
-from autplay.adapters.postgresql.web_passkeys import SqlAlchemyWebPasskeyUnitOfWorkFactory
+from autplay.adapters.postgresql.web_passkeys import (
+    SqlAlchemyWebPasskeyRepository,
+    SqlAlchemyWebPasskeyUnitOfWorkFactory,
+)
 from autplay.adapters.webauthn import DuoWebPasskeyVerifier
 from autplay.application.web_admin import WebAdminService
 from autplay.application.web_passkeys import PasskeyOptions, WebPasskeyService
@@ -21,11 +26,14 @@ from autplay.domain.web_admin import WebAdminError, WebSessionCredentials
 from autplay.entrypoints.admin import run_web_passkey_recovery
 from cryptography.hazmat.primitives.asymmetric import ec
 from psycopg import Connection
+from psycopg.errors import LockNotAvailable
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from test_webauthn import ORIGIN, _vector
 
+from .test_resource_admission_runtime import AdmissionHarness
+from .test_resource_admission_runtime import admission as admission
 from .test_web_admin_m6 import _seed_owner
 
 SECRET = b"passkey-tests-csrf-secret-distinct-and-long"
@@ -45,6 +53,13 @@ class Harness:
 def harness(database_url: str, database_connection: Connection[object]) -> Iterator[Harness]:
     user_id, _ = _seed_owner(database_connection)
     engine = create_engine(database_url, pool_pre_ping=True)
+    try:
+        yield web_harness(engine, user_id)
+    finally:
+        engine.dispose()
+
+
+def web_harness(engine: Engine, user_id: UUID) -> Harness:
     sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
     web = WebAdminService(SqlAlchemyWebAdminUnitOfWorkFactory(sessions), SECRET)
     invitation = web.issue_invitation(user_id)
@@ -54,10 +69,7 @@ def harness(database_url: str, database_connection: Connection[object]) -> Itera
         DuoWebPasskeyVerifier(ORIGIN),
         SECRET,
     )
-    try:
-        yield Harness(engine, web, passkeys, bootstrap)
-    finally:
-        engine.dispose()
+    return Harness(engine, web, passkeys, bootstrap)
 
 
 def _decode(value: str) -> bytes:
@@ -127,6 +139,80 @@ def test_passkey_login_uses_m6_csrf_rotation_and_bound_revocation(harness: Harne
     with pytest.raises(WebAdminError, match="authentication_required"):
         harness.web.authenticate(rotated.rotated_bearer, mutation=True)
     assert harness.web.authenticate(harness.bootstrap.bearer, mutation=True)
+
+
+def test_admin_logins_coexist_with_two_device_reads(
+    harness: Harness, admission: AdmissionHarness
+) -> None:
+    user_id = harness.bootstrap.actor.user_id
+    _, key, handle = _register(harness)
+    options, payload = _assertion(harness, key, handle)
+    invitation = harness.web.issue_invitation(user_id)
+    challenge = harness.web.begin_login()
+    first, second = admission.actor(user_id), admission.actor(user_id)
+    # Keep both mobile transactions open until the web session has committed.
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        admission.sessions() as left,
+        admission.sessions() as right,
+    ):
+        for session, actor in ((left, first), (right, second)):
+            generation = lock_active_session_generation(
+                session, user_id, actor.device_id, actor.session_id
+            )
+            assert generation is not None
+        token = pool.submit(_finish, harness, options, payload).result(timeout=3)
+        invited = pool.submit(harness.web.login, challenge, invitation.bearer, b"i" * 32).result(
+            timeout=3
+        )
+    assert harness.web.authenticate(token.bearer, mutation=True).actor.user_id == user_id
+    assert harness.web.authenticate(invited.bearer, mutation=True).actor.user_id == user_id
+
+
+def test_passkey_login_locks_authority_against_non_key_updates(
+    harness: Harness, database_connection: Connection[object]
+) -> None:
+    actor = harness.bootstrap.actor
+    with Session(harness.engine) as session:
+        repository = SqlAlchemyWebPasskeyRepository(session)
+        assert repository.lock_account(actor.server_instance_id, actor.user_id) == actor.role
+        with pytest.raises(LockNotAvailable), database_connection.transaction():
+            database_connection.execute(
+                "SELECT 1 FROM account.user_account WHERE user_id=%s FOR NO KEY UPDATE NOWAIT",
+                (actor.user_id,),
+            )
+
+
+def test_passkey_and_invitation_compete_for_last_browser_session(harness: Harness) -> None:
+    user_id = harness.bootstrap.actor.user_id
+    _, key, handle = _register(harness)
+    options, payload = _assertion(harness, key, handle)
+    for _ in range(6):
+        invitation = harness.web.issue_invitation(user_id)
+        harness.web.login(harness.web.begin_login(), invitation.bearer, b"i" * 32)
+    invitation = harness.web.issue_invitation(user_id)
+    challenge = harness.web.begin_login()
+    start = Barrier(2)
+
+    def login(by_passkey: bool) -> str:
+        start.wait(timeout=5)
+        try:
+            if by_passkey:
+                _finish(harness, options, payload)
+            else:
+                harness.web.login(challenge, invitation.bearer, b"i" * 32)
+            return "created"
+        except WebAdminError as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(login, (True, False)))
+    assert outcomes in (
+        ["created", "browser_invitation_unavailable"],
+        ["passkey_session_limit", "created"],
+    )
+    with harness.engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM account.web_session")) == 8
 
 
 def test_concurrent_login_and_replay_create_exactly_one_session(harness: Harness) -> None:

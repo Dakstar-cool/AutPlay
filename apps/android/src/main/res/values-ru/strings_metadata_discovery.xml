@@ -8,6 +8,7 @@
     <string name="music_catalogue_track">Трек %1$d</string>
     <string name="music_catalogue_more">Ещё результаты</string>
     <string name="music_catalogue_truncated">В каталоге есть другие записи за пределами доступных страниц.</string>
+    <string name="artist_catalogue_refresh_failed">Не удалось обновить список. Показаны доступные записи.</string>
     <string name="music_catalogue_disabled">Каталог отключён на этом сервере.</string>
     <string name="music_catalogue_busy">Каталог занят. Повторите попытку позже.</string>
     <string name="music_catalogue_expired">Выбор устарел. Выберите трек заново.</string>

@@ -78,6 +78,7 @@ internal fun deliveredHomeReleases(
     recent: List<CoreReleaseSummary>, previous: List<CoreReleaseSummary>,
     targets: Map<String, HomeVaultTarget>, library: List<CoreReleaseSummary>,
     weekly: List<RecentRelevantReleaseRow>,
+    status: HomeReleaseStatus = HomeReleaseStatus.Ready,
 ): HomeReleaseFeed {
     val ids = targets.mapValues { it.value.id }
     fun delivered(candidates: List<CoreReleaseSummary>): List<CoreReleaseSummary> {
@@ -92,8 +93,11 @@ internal fun deliveredHomeReleases(
         }
     }
     val cards = delivered(recent)
-    return if (cards.isEmpty()) HomeReleaseFeed(lastRelease = delivered(previous).firstOrNull())
-        else HomeReleaseFeed(cards)
+    if (cards.isNotEmpty()) return HomeReleaseFeed(cards)
+    val last = delivered(previous).firstOrNull()
+    // Keep an already playable fallback while the catalogue checks newer editions.
+    if (last != null) return HomeReleaseFeed(lastRelease = last)
+    return HomeReleaseFeed(status = if (status == HomeReleaseStatus.Ready) HomeReleaseStatus.Empty else status)
 }
 
 @Composable
@@ -108,15 +112,18 @@ internal fun rememberHomeReleaseFeed(
     val mbids = remember(recent, previous) {
         (recent + previous).mapNotNull { it.mbid }.distinct().sorted()
     }
-    if (mbids.isEmpty()) return HomeReleaseFeed()
-    val vault = key(binding, mbids) {
-        val flow = remember {
+    // A new artist adds IDs to the same owner's list. Keep the existing matches during
+    // that lookup. deliveredHomeReleases only uses IDs still present in the feed.
+    val vault = key(binding) {
+        val flow = remember(mbids) {
             homeVaultTargets(AutPlayRuntime.database(context).catalogProjectionDao(), binding.serverProfileId.value, mbids)
         }
-        flow.collectAsStateWithLifecycle(initialValue = emptyMap()).value
+        flow.collectAsStateWithLifecycle(initialValue = null).value
     }
-    return remember(recent, previous, window.visible, weekly, vault) {
-        deliveredHomeReleases(recent, previous, vault, window.visible, weekly)
+    return remember(recent, previous, window.visible, weekly, vault, personal.status) {
+        val status = if (vault == null && mbids.isNotEmpty() && personal.status == HomeReleaseStatus.Ready)
+            HomeReleaseStatus.Updating else personal.status
+        deliveredHomeReleases(recent, previous, vault.orEmpty(), window.visible, weekly, status)
     }
 }
 

@@ -5,7 +5,7 @@ and its tests for deployment settings, feature flags and implementation status.
 
 ## Deferred logout
 
-AutPlay 1.1.11 supports [`POST /api/v1/account/sessions/deferred-logout`](v1/autplay-deferred-logout.openapi.json).
+AutPlay 1.1.12 supports [`POST /api/v1/account/sessions/deferred-logout`](v1/autplay-deferred-logout.openapi.json).
 When the previous Sona server is unavailable, Android can keep a signed request
 for later delivery. The session may remain active until Sona confirms the operation.
 A new login starts a separate session family.
