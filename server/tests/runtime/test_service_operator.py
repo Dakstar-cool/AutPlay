@@ -79,11 +79,24 @@ class _Lab:
 def lab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Lab:
     checks = Mock(spec_set=HostChecks(_TARGETS.instance))
     checks.instance = _TARGETS.instance
+    checks.check.return_value = uuid4()
+    checks.active_owner.return_value = True
     checks.worker.return_value = Worker(uuid4(), True, False, 0, False)
     cleanup = Mock(spec_set=Cleanup)
     cleanup.preview.return_value = CleanupPlan(3, 12288, 7, "a" * 64)
     cleanup.apply.return_value = CleanupResult(2, 4096, 1)
-    docker = Mock(spec_set=["snapshot", "snapshot_with_gate", "start", "restart_worker", "reserve"])
+    docker = Mock(
+        spec_set=[
+            "snapshot",
+            "snapshot_with_gate",
+            "start",
+            "restart_worker",
+            "reserve",
+            "failures",
+            "recovery",
+        ]
+    )
+    docker.failures.return_value = {}
     docker.snapshot.return_value = dict.fromkeys(SERVICES, "healthy")
     docker.snapshot_with_gate.side_effect = lambda: (docker.snapshot(), True)
     gate = Mock()

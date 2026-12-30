@@ -116,12 +116,12 @@ class HostChecks:
             options="-c default_transaction_read_only=on -c statement_timeout=2500",
         )
 
-    def check(self, command: Command) -> None:
+    def check(self, command: Command) -> UUID:
         try:
             with self._connect() as conn:
                 row = conn.execute(
                     """
-                SELECT 1 FROM account.web_terminal_receipt r
+                SELECT r.user_id FROM account.web_terminal_receipt r
                 JOIN account.web_session w
                     USING (server_instance_id,user_id,web_session_id,token_generation)
                 JOIN account.user_account u USING (user_id)
@@ -143,8 +143,28 @@ class HostChecks:
                 ).fetchone()
         except psycopg.Error:
             raise ControlError("database") from None
-        if not row:
+        if not row or not isinstance(row[0], UUID):
             raise ControlError("forbidden")
+        return row[0]
+
+    def active_owner(self, owner: UUID) -> bool:
+        """A durable enrollment survives logout, never account suspension or demotion."""
+        try:
+            with self._connect() as conn:
+                return (
+                    conn.execute(
+                        """
+                    SELECT 1 FROM account.user_account u
+                    WHERE u.user_id=%s AND u.role='OWNER' AND u.status='ACTIVE'
+                      AND u.deleted_at IS NULL
+                      AND EXISTS (SELECT FROM account.server_instance WHERE server_instance_id=%s)
+                    """,
+                        (owner, self.instance),
+                    ).fetchone()
+                    is not None
+                )
+        except psycopg.Error:
+            raise ControlError("database") from None
 
     def worker(self) -> Worker:
         try:

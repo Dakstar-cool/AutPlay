@@ -1,16 +1,17 @@
-"""Private, socket-activated Docker helper. No shell, paths, IDs or arguments on the wire."""
+"""Private Docker helper. Only fixed actions, service names and state checks on the wire."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
 import socket
 import stat
 import sys
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from uuid import UUID
 
@@ -18,10 +19,13 @@ from pydantic import BaseModel, ConfigDict
 
 from autplay.runtime.service_docker import DockerServices, PostgresVolume, ServiceError
 from autplay.runtime.service_gate import GATE_FILE, GateError, restart_gate
+from autplay.runtime.service_permits import permitted_services
 
 _CONFIG = Path("/etc/autplay-control/targets.json")
 _SOCKET = "/run/autplay-control/docker.sock"
 _START = {b"start_" + key.encode(): key for key in ("postgres", "api", "admin", "stream", "worker")}
+_RECOVERY = ("api", "admin", "stream", "worker")
+_GENERATION = re.compile("[0-9a-f]{32}")
 
 
 class Targets(BaseModel):
@@ -69,6 +73,58 @@ def _line(conn: socket.socket, limit: int = 128) -> bytes:
     raise ServiceError("unavailable")
 
 
+def _validate_target(service: str, generation: object) -> str:
+    if (
+        service not in _RECOVERY
+        or not isinstance(generation, str)
+        or not _GENERATION.fullmatch(generation)
+    ):
+        raise ServiceError("unavailable")
+    return generation
+
+
+def _decode_failures(entries: list[tuple[str, object]]) -> dict[str, str]:
+    # The default JSON decoder silently keeps only the last repeated key.
+    failures: dict[str, str] = {}
+    for service, generation in entries:
+        if service in failures:
+            raise ServiceError("unavailable")
+        failures[service] = _validate_target(service, generation)
+    return failures
+
+
+def _failures(docker: DockerServices, targets: Targets) -> dict[str, str]:
+    failures = docker.failures()
+    for service, generation in failures.items():
+        if service not in targets.containers:
+            raise ServiceError("unavailable")
+        _validate_target(service, generation)
+    return failures
+
+
+def _recover(conn: socket.socket, targets: Targets, docker: DockerServices, action: bytes) -> None:
+    parts = action.split(b" ")
+    if len(parts) != 4 or parts[1] not in (b"manual", b"automatic"):
+        raise ServiceError("unavailable")
+    service, generation = (part.decode("ascii", "replace") for part in parts[2:])
+    _validate_target(service, generation)
+    if service not in targets.containers:
+        raise ServiceError("changed")
+    with restart_gate(GATE_FILE) if service == "worker" else nullcontext() as locked:
+        if _failures(docker, targets).get(service) != generation:
+            raise ServiceError("changed")
+        conn.sendall(b"locked\n")
+        conn.settimeout(20)
+        if _line(conn, 16) != b"restart":
+            raise ServiceError("changed")
+        # The owner checks or a worker preflight may have taken several seconds.
+        if _failures(docker, targets).get(service) != generation:
+            raise ServiceError("changed")
+        if parts[1] == b"automatic" and service not in permitted_services(targets.containers):
+            raise ServiceError("changed")
+        docker.restart_unhealthy(service, generation, expected_gate=locked)
+
+
 def handle(conn: socket.socket, targets: Targets) -> None:
     """One bounded exchange per accepted connection. Lock out new work before final checks."""
     conn.settimeout(3)
@@ -81,8 +137,13 @@ def handle(conn: socket.socket, targets: Targets) -> None:
             data = docker.snapshot_with_gate() if action == b"gated" else (docker.snapshot(), False)
             conn.sendall(json.dumps(data).encode() + b"\n")
             return
+        if action == b"failures":
+            conn.sendall(json.dumps(_failures(docker, targets)).encode() + b"\n")
+            return
         if action in _START:
             docker.start(_START[action])
+        elif action.startswith(b"recover "):
+            _recover(conn, targets, docker, action)
         elif action == b"reserve":
             with restart_gate(GATE_FILE) as locked:
                 conn.sendall(b"locked\n")
@@ -159,6 +220,49 @@ class Broker:
             except ValueError, TypeError:
                 pass
             raise ServiceError("unavailable")
+
+    def failures(self) -> dict[str, str]:
+        """Return only the current unhealthy generations, never a stale fallback."""
+        with self._open(b"failures") as conn:
+            data = _line(conn, 256)
+            if data == b"changed":
+                raise ServiceError("changed")
+            if data == b"timeout":
+                raise ServiceError("timeout")
+            try:
+                failures = json.loads(data, object_pairs_hook=_decode_failures)
+            except ValueError:
+                raise ServiceError("unavailable") from None
+            if not isinstance(failures, dict):
+                raise ServiceError("unavailable")
+            return failures
+
+    @contextmanager
+    def recovery(
+        self, service: str, generation: str, *, automatic: bool
+    ) -> Iterator[Callable[[], None]]:
+        """Reserve one verified generation. Closing without committing cancels it."""
+        _validate_target(service, generation)
+        if type(automatic) is not bool:
+            raise ServiceError("unavailable")
+        mode = "automatic" if automatic else "manual"
+        with self._open(f"recover {mode} {service} {generation}".encode()) as conn:
+            _expect(conn, b"locked")
+            active = True
+
+            def restart() -> None:
+                nonlocal active
+                if not active:
+                    raise ServiceError("changed")
+                active = False
+                conn.settimeout(85)
+                conn.sendall(b"restart\n")
+                _expect(conn, b"ok")
+
+            try:
+                yield restart
+            finally:
+                active = False
 
     def start(self, service: str) -> None:
         if service not in _START.values():

@@ -1,0 +1,61 @@
+{% set monitor = overview.recovery %}
+<section class="section-card" data-recovery aria-labelledby="recovery-title">
+  <div class="status-line">
+    <h2 id="recovery-title">{{ t('svc_auto') }}</h2>
+    {% if monitor.observed %}<span>{{ t('svc_checked') }} · {{ format_datetime(date_at(monitor.observed),true) }}</span>{% endif %}
+  </div>
+  <p>{{ t('svc_sampling') }}</p>
+  {% if monitor.stale %}<p role="status" class="notice">{{ t('svc_monitor') }}</p>{% endif %}
+  {% for key, row in monitor.rows.items() %}
+    {% set trial = 'recover_' ~ key %}
+    {% set toggle = ('disable_' if row.enabled else 'enable_') ~ key %}
+    {% set trial_plan = overview.plans.get(trial) %}
+    {% set toggle_plan = overview.plans.get(toggle) %}
+    {% set actionable = trial_plan and not trial_plan.reason and not blocked and not monitor.stale %}
+    {% set state = 'manual' if key=='postgres' else 'paused' if row.paused else 'held' if row.enabled and (not row.permitted or monitor.stale or row.waiting_until) else 'armed' if row.enabled else 'advice' %}
+    <article data-recovery-service="{{ key }}" id="recovery-{{ key }}">
+      <div>
+        <div class="recovery-heading">
+          <h3>{{ t('svc_name_' ~ key) }}</h3>
+          {{ badge(state, 'good' if state=='armed' else 'warn' if state in ('held','paused') else 'neutral') }}
+        </div>
+        {% if row.paused and row.pause_reason and row.paused_at %}
+        <p>{{ format_datetime(date_at(row.paused_at),true) }} · {{ t('svc_owner_lost' if row.pause_reason=='forbidden' else 'svc_' ~ row.pause_reason) }}</p>
+        {% endif %}
+        {% if row.active_since %}
+        <p class="health-warning" role="status">{{ t('svc_cause_' ~ row.cause) }} · {{ format_datetime(date_at(row.active_since),true) }}</p>
+        {% endif %}
+        {% if row.waiting_until and row.enabled %}
+        <p>{{ t('svc_wait') }} · {{ format_datetime(date_at(row.waiting_until),true) }}</p>
+        {% elif row.reason and row.reason!=row.pause_reason and not (row.reason=='monitor' and monitor.stale) and not (row.reason=='trial' and actionable) %}
+        <p>{{ t('svc_' ~ row.reason) }}</p>
+        {% endif %}
+        {% if row.incidents or row.manual or row.automatic %}
+        <details>
+          <summary>{{ t('svc_outages') }} · {{ format_count(row.incidents) }}</summary>
+          <dl>
+            {% if row.frequent %}<div><dt>{{ t('svc_frequent') }}</dt><dd>{{ t('svc_cause_' ~ row.frequent) }} · {{ format_count(row.frequency) }}</dd></div>{% endif %}
+            <div><dt>{{ t('svc_repeats') }}</dt><dd>{{ format_count(row.repeats) }}</dd></div>
+            <div><dt>{{ t('svc_average') }}</dt><dd>{{ format_count(row.average_seconds) if row.average_seconds is not none else '—' }}</dd></div>
+            {% if key != 'postgres' %}
+            <div><dt>{{ t('svc_manual_rate') }}</dt><dd>{{ format_count(row.manual_ok) }} / {{ format_count(row.manual) }}</dd></div>
+            <div><dt>{{ t('svc_auto_rate') }}</dt><dd>{{ format_count(row.automatic_ok) }} / {{ format_count(row.automatic) }}</dd></div>
+            {% endif %}
+          </dl>
+        </details>
+        {% endif %}
+      </div>
+      {% if key!='postgres' and not blocked %}
+      <div class="recovery-links">
+        {% if actionable %}
+        <a aria-label="{{ t('svc_try') }} · {{ t('svc_name_' ~ key) }}" data-service-plan="{{ trial }}" href="{{ home }}&amp;preview={{ trial }}">{{ t('svc_try') }}</a>
+        {% endif %}
+        {% if toggle_plan and not toggle_plan.reason and (row.enabled or not monitor.stale) %}
+        <a aria-label="{{ t('svc_turn_off' if row.enabled else 'svc_turn_on') }} · {{ t('svc_name_' ~ key) }}" data-service-plan="{{ toggle }}" href="{{ home }}&amp;preview={{ toggle }}">{{ t('svc_turn_off' if row.enabled else 'svc_turn_on') }}</a>
+        {% endif %}
+      </div>
+      {% endif %}
+    </article>
+  {% endfor %}
+  <p>{{ t('svc_limits') }}</p>
+</section>

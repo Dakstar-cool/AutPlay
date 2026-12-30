@@ -2,6 +2,8 @@
 Description=Sona private AdminWeb service agent
 After=systemd-tmpfiles-setup.service autplay-service-broker.socket
 Wants=autplay-service-broker.socket
+StartLimitIntervalSec=300
+StartLimitBurst=3
 
 [Service]
 Type=simple

@@ -48,7 +48,10 @@ database check fails, the page skips the remaining database views. If the API
 or session database is completely offline, use the private operator channel.
 For host installation, start and restart conditions, operation history and
 the temporary console, see [Service control and emergency recovery](ADMIN_WEB_RECOVERY.md).
-Service control is disabled by default.
+Service control is disabled by default. Once installed, the host agent observes
+service health without browser traffic. See [Automatic recovery](ADMIN_WEB_RECOVERY.md#automatic-recovery)
+for confirmed incidents, the manual trial, individual authorizations, attempt
+budgets and the independent host switch.
 
 The job queue covers the server. Replica and disk counters cover the server's
 Vault, while upload counters describe the signed-in owner's uploads. Worker and

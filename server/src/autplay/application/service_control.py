@@ -19,11 +19,28 @@ type Action = Literal[
     "start_stream",
     "restart_worker",
     "cleanup",
+    "recover_api",
+    "recover_admin",
+    "recover_worker",
+    "recover_stream",
+    "enable_api",
+    "enable_admin",
+    "enable_worker",
+    "enable_stream",
+    "disable_api",
+    "disable_admin",
+    "disable_worker",
+    "disable_stream",
 ]
 type Status = Literal[
     "blocked", "healthy", "running", "starting", "unhealthy", "stopped", "unavailable", "unknown"
 ]
 type Reason = Literal[
+    "monitor",
+    "trial",
+    "permit",
+    "limit",
+    "unstable",
     "cluster",
     "gate",
     "unavailable",
@@ -54,7 +71,29 @@ START: dict[Action, Service] = {
     "start_worker": "worker",
     "start_stream": "stream",
 }
+RECOVER: dict[Service, Action] = {
+    "api": "recover_api",
+    "admin": "recover_admin",
+    "worker": "recover_worker",
+    "stream": "recover_stream",
+}
+ENABLE: dict[Service, Action] = {
+    "api": "enable_api",
+    "admin": "enable_admin",
+    "worker": "enable_worker",
+    "stream": "enable_stream",
+}
+DISABLE: dict[Service, Action] = {
+    "api": "disable_api",
+    "admin": "disable_admin",
+    "worker": "disable_worker",
+    "stream": "disable_stream",
+}
+POLICY: dict[Action, Service] = {
+    action: service for table in (RECOVER, ENABLE, DISABLE) for service, action in table.items()
+}
 NORMAL: tuple[Action, ...] = (
+    *POLICY,
     "start_api",
     "start_stream",
     "start_worker",
@@ -97,6 +136,40 @@ class Result(Model):
     freed: Count = 0
     skipped: Count = 0
     rescue: bool = False
+    automatic: bool = False
+
+
+type Cause = Literal[
+    "unhealthy", "starting", "stopped", "blocked", "unknown", "unavailable", "stale", "database"
+]
+
+
+class RecoveryRow(Model):
+    enabled: bool = False
+    permitted: bool = False
+    verified: bool = False
+    paused: bool = False
+    pause_reason: Reason | None = None
+    paused_at: int | None = None
+    active_since: int | None = None
+    cause: Cause | None = None
+    incidents: Count = 0
+    repeats: Count = 0
+    manual: Count = 0
+    manual_ok: Count = 0
+    automatic: Count = 0
+    automatic_ok: Count = 0
+    average_seconds: Count | None = None
+    frequent: Cause | None = None
+    frequency: Count = 0
+    waiting_until: int | None = None
+    reason: Reason | None = None
+
+
+class RecoveryReport(Model):
+    observed: int | None
+    stale: bool
+    rows: dict[Service, RecoveryRow]
 
 
 class Overview(Model):
@@ -106,6 +179,7 @@ class Overview(Model):
     heartbeat: Literal["idle", "busy", "stale", "unknown"] = "unknown"
     recent: tuple[Result, ...] = ()
     selected: Result | None = None
+    recovery: RecoveryReport | None = None
 
 
 class Reply(Model):

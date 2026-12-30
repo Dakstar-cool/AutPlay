@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -438,3 +439,169 @@ def test_restart_existing_postgres_requires_verified_data_volume(
         assert not docker.changes
         if change != "wrong-cluster":
             verify.assert_not_called()
+
+
+def _batch(**changes: bytes) -> bytes:
+    return b"".join(changes.get(name, _row(cid=cid)) for name, cid in _IDS.items())
+
+
+def _generation(docker: _Docker, service: str) -> str:
+    failed = _row(health="unhealthy", cid=_IDS[service])
+    docker.inspections = [_batch(**{service: failed})]
+    return docker.services.failures()[service]
+
+
+def test_failures_expose_only_opaque_failed_process_generations(docker: _Docker) -> None:
+    failed = {name: _row(health="unhealthy", cid=cid) for name, cid in _IDS.items()}
+    docker.inspections = [
+        _batch(**failed),
+        b"".join(reversed(failed.values())),
+        _batch(
+            postgres=failed["postgres"],
+            worker=_row("exited", "unhealthy"),
+            admin=_row("restarting", "unhealthy", cid=_IDS["admin"]),
+            stream=_row(health="starting", cid=_IDS["stream"]),
+            api=_row(health="none", cid=_IDS["api"]),
+        ),
+    ]
+    initial = docker.services.failures()
+    assert set(initial) == {"api", "admin", "stream", "worker"}
+    assert len(set(initial.values())) == 4
+    assert all(re.fullmatch("[0-9a-f]{32}", value) for value in initial.values())
+    assert docker.services.failures() == initial
+    assert docker.services.failures() == {}
+    assert DockerServices({}).failures() == {}
+    assert all(".Config" not in template and ".Log" not in template for template in docker.formats)
+    assert not docker.changes
+
+
+def test_partial_snapshots_are_not_a_successful_recovery_probe(docker: _Docker) -> None:
+    docker.inspections = [_batch(api=b""), _batch()]
+    with pytest.raises(ServiceError, match="unavailable"):
+        docker.services.failures()
+    docker.failure = "inspect"
+    with pytest.raises(ServiceError, match="unavailable"):
+        docker.services.failures()
+    assert not docker.changes
+
+
+def test_invalid_recovery_targets_and_gate_combinations_fail_before_inspection(
+    docker: _Docker,
+) -> None:
+    generation = "a" * 32
+    for service, key, gate in (
+        ("postgres", generation, None),
+        ("--help", generation, None),
+        ("api", generation.upper(), None),
+        ("admin", "a" * 31, None),
+        ("stream", generation + "\n", None),
+        ("api", generation, docker.lock),
+        ("worker", generation, None),
+    ):
+        with pytest.raises(ServiceError, match="unavailable"):
+            docker.services.restart_unhealthy(service, key, expected_gate=gate)
+    with pytest.raises(ServiceError, match="unavailable"):
+        DockerServices(_IDS).restart_unhealthy("worker", generation, expected_gate=docker.lock)
+    with pytest.raises(ServiceError, match="unavailable"):
+        DockerServices({"api": _IDS["api"]}).restart_unhealthy("api", generation)
+    assert not docker.formats and not docker.changes
+
+
+@pytest.mark.parametrize("observation", [1, 2])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"api": _row(cid=_IDS["api"])},
+        {"api": _row("exited", "unhealthy", cid=_IDS["api"])},
+        {"api": _row("paused", "unhealthy", cid=_IDS["api"])},
+        {"api": _row(health="starting", cid=_IDS["api"])},
+        {"api": _row(health="unhealthy", cid=_IDS["api"], pid=555)},
+        {"api": _row(health="unhealthy", cid=_IDS["api"], started=_OLD[:-2] + "8Z")},
+        {"postgres": _row(health="none", cid=_IDS["postgres"])},
+        {"postgres": _row(health="unhealthy", cid=_IDS["postgres"])},
+        {"admin": _row("exited", "healthy", cid=_IDS["admin"])},
+        {"stream": _row(health="unhealthy", cid=_IDS["stream"])},
+        {"worker": _row(health="starting")},
+    ],
+)
+def test_recovery_rechecks_failed_generation_and_dependencies_before_term(
+    docker: _Docker, observation: int, change: dict[str, bytes]
+) -> None:
+    generation = _generation(docker, "api")
+    failed = {"api": _row(health="unhealthy", cid=_IDS["api"])}
+    docker.inspections = [_batch(**failed)] * (observation - 1) + [_batch(**(failed | change))]
+    with pytest.raises(ServiceError, match="changed"):
+        docker.services.restart_unhealthy("api", generation)
+    assert not docker.inspections and not docker.changes
+
+
+@pytest.mark.parametrize("service", ["api", "admin", "stream", "worker"])
+@pytest.mark.parametrize("auto", [True, False])
+def test_recovery_accepts_only_a_new_healthy_generation_with_one_term(
+    docker: _Docker, service: str, auto: bool
+) -> None:
+    generation = _generation(docker, service)
+    worker = service == "worker"
+    mount = docker.gate if worker else None
+    cid = _IDS[service]
+    failed = _row(health="unhealthy", cid=cid, mount=mount)
+    peer = "admin" if service == "api" else "api"
+    batch = _batch(**{service: failed, peer: _row(cid=_IDS[peer], health="none")})
+    docker.inspections = [batch, batch]
+    if auto:
+        docker.inspections += [_row(health="starting", started=_NEW, cid=cid, pid=543)]
+    else:
+        docker.inspections += [_row("exited", cid=cid)] * 2
+    docker.inspections += [
+        _row(health="starting", started=_NEW, cid=cid, pid=543, mount=mount),
+        _row(started=_NEW, cid=cid, pid=543, mount=mount),
+    ]
+    docker.services.restart_unhealthy(
+        service, generation, expected_gate=docker.lock if worker else None
+    )
+    expected: list[tuple[str, ...]] = [("kill", "--signal=TERM", cid)]
+    if not auto:
+        expected.append(("start", cid))
+    assert docker.changes == expected and not docker.inspections
+    if worker:
+        assert docker.mounted.call_args_list == [call(124), call(124), call(543)]
+    else:
+        docker.mounted.assert_not_called()
+        assert all(".Config" not in template for template in docker.formats)
+
+
+@pytest.mark.parametrize("stage", [1, 2, 3])
+def test_worker_recovery_rechecks_the_locked_inode(docker: _Docker, stage: int) -> None:
+    generation = _generation(docker, "worker")
+    batch = _batch(worker=_row(health="unhealthy", mount=docker.gate))
+    other = docker.gate.with_name("replacement")
+    other.touch()
+    docker.mounted.side_effect = [docker.gate.lstat()] * (stage - 1) + [other.lstat()]
+    docker.inspections = [batch, batch, _row(started=_NEW), _row(started=_NEW, mount=docker.gate)]
+    with pytest.raises(ServiceError, match="changed"):
+        docker.services.restart_unhealthy("worker", generation, expected_gate=docker.lock)
+    assert docker.changes == ([_TERM] if stage == 3 else [])
+
+
+@pytest.mark.parametrize(
+    ("issue", "reason"),
+    [("no_exit", "timeout"), ("none", "timeout"), ("unhealthy", "unhealthy"), ("pid", "changed")],
+)
+def test_recovery_never_escalates_or_accepts_an_unconfirmed_restart(
+    docker: _Docker, issue: str, reason: str
+) -> None:
+    generation = _generation(docker, "stream")
+    cid = _IDS["stream"]
+    failed = _row(health="unhealthy", cid=cid)
+    docker.inspections = [_batch(stream=failed)] * 2
+    if issue == "no_exit":
+        docker.inspections += [failed] * 40
+    else:
+        docker.inspections.append(_row(health="starting", started=_NEW, cid=cid))
+        if issue == "pid":
+            docker.inspections.append(_row(started=_NEW, cid=cid, pid=456))
+        else:
+            docker.inspections += [_row(health=issue, started=_NEW, cid=cid)] * 120
+    with pytest.raises(ServiceError, match=reason):
+        docker.services.restart_unhealthy("stream", generation)
+    assert docker.changes == [("kill", "--signal=TERM", cid)]

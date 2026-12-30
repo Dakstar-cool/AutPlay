@@ -76,7 +76,9 @@ def test_host_grants_allow_both_queries_but_deny_secrets_and_writes(
         assert conn.execute("SELECT current_user").fetchone() == (name,)
         # Execute HostChecks' actual SQL in this transaction without closing its connection.
         monkeypatch.setattr(host, "_connect", lambda: nullcontext(conn))
-        host.check(command)
+        assert host.check(command) == owner
+        assert host.active_owner(owner)
+        assert not host.active_owner(uuid4())
         worker = host.worker()
         assert worker.fresh and worker.process is not None and not worker.pending
         denied: tuple[LiteralString, ...] = (
@@ -203,6 +205,7 @@ def test_host_and_web_recheck_session_and_role_after_approval(
             (actor.web_session_id,),
         )
     conn.commit()
+    assert host.active_owner(owner) == (change != "demoted")
     with pytest.raises(ControlError, match="forbidden"):
         host.check(command)
     with pytest.raises(ControlError, match="forbidden"):

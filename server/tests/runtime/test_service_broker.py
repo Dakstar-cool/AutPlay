@@ -28,6 +28,8 @@ _TARGETS = Targets(
     containers={name: char * 64 for name, char in zip(_STATES, "abcde", strict=True)},
 )
 _LOCK = (11, 42)
+_GENERATION = "0123456789abcdef" * 2
+_RECOVERY = ("api", "admin", "stream", "worker")
 
 
 @dataclass
@@ -36,6 +38,7 @@ class _Lab:
     docker: Mock
     gate: MagicMock
     acquire: Mock
+    permitted: Mock
 
 
 @pytest.fixture
@@ -46,9 +49,11 @@ def lab(monkeypatch: pytest.MonkeyPatch) -> _Lab:
     gate = MagicMock()
     gate.__enter__.return_value = _LOCK
     acquire = Mock(return_value=gate)
+    permitted = Mock(return_value=frozenset())
     monkeypatch.setattr(service_broker, "DockerServices", Mock(return_value=docker))
     monkeypatch.setattr(service_broker, "restart_gate", acquire)
-    return _Lab(Broker(_TARGETS), docker, gate, acquire)
+    monkeypatch.setattr(service_broker, "permitted_services", permitted)
+    return _Lab(Broker(_TARGETS), docker, gate, acquire, permitted)
 
 
 @contextmanager
@@ -57,6 +62,7 @@ def _exchange(
     *,
     targets: Targets = _TARGETS,
     reply: bytes | None = None,
+    query: bytes = b"gated",
     short_wait: bool = False,
 ) -> Iterator[tuple[Mock, Future[None]]]:
     # Redirect only the dial step to the already connected peer. The wire,
@@ -81,7 +87,7 @@ def _exchange(
             if reply is not None:
                 right.settimeout(3)
                 with right.makefile("rb") as stream:
-                    assert stream.readline(128) == _TARGETS.fingerprint() + b" gated\n"
+                    assert stream.readline(128) == _TARGETS.fingerprint() + b" " + query + b"\n"
                 right.sendall(reply)
                 return
             server = Mock(spec=socket.socket, wraps=right)
@@ -237,7 +243,7 @@ def test_restart_refusal_closes_gate_and_preserves_safe_error_code(
     lab.docker.restart_worker.assert_called_once_with(expected_gate=_LOCK)
 
 
-@pytest.mark.parametrize("operation", ["snapshot", "start", "reserve"])
+@pytest.mark.parametrize("operation", ["snapshot", "start", "reserve", "failures", "recovery"])
 def test_stale_manifest_prevents_reads_writes_and_lock_acquisition(
     lab: _Lab,
     monkeypatch: pytest.MonkeyPatch,
@@ -249,6 +255,11 @@ def test_stale_manifest_prevents_reads_writes_and_lock_acquisition(
             lab.client.snapshot()
         elif operation == "start":
             lab.client.start("api")
+        elif operation == "failures":
+            lab.client.failures()
+        elif operation == "recovery":
+            with lab.client.recovery("worker", _GENERATION, automatic=True):
+                pytest.fail("accepted a recovery for an outdated manifest")
         else:
             with lab.client.reserve():
                 pytest.fail("locked using a different manifest")
@@ -264,6 +275,12 @@ def test_stale_manifest_prevents_reads_writes_and_lock_acquisition(
         b"start_worker extra\n",
         b"start_api\x00\n",
         b"start_worker" + b"x" * 51,
+        b"recover automatic postgres " + _GENERATION.encode() + b"\n",
+        b"recover manual unknown " + _GENERATION.encode() + b"\n",
+        b"recover manual api " + _GENERATION.upper().encode() + b"\n",
+        b"recover automatic worker bad\n",
+        b"recover invalid admin " + _GENERATION.encode() + b"\n",
+        b"recover manual worker " + _GENERATION.encode() + b" x\n",
     ],
 )
 def test_unrecognized_or_overlong_first_line_refused_without_waiting_for_more(
@@ -277,6 +294,7 @@ def test_unrecognized_or_overlong_first_line_refused_without_waiting_for_more(
             assert stream.readline(128) == b"unavailable\n"
     assert not lab.docker.mock_calls
     lab.acquire.assert_not_called()
+    lab.permitted.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -332,3 +350,205 @@ def test_invalid_service_or_failed_dial_does_not_fall_back_to_docker(
             lab.client.start("api")
         assert str(failure.value) == code
     assert not lab.docker.mock_calls
+
+
+@pytest.mark.parametrize(
+    "entries", [{}, {name: char * 32 for name, char in zip(_RECOVERY, "abcd", strict=True)}]
+)
+def test_failures_returns_only_verified_generation_markers(
+    lab: _Lab,
+    monkeypatch: pytest.MonkeyPatch,
+    entries: dict[str, str],
+) -> None:
+    lab.docker.failures.return_value = entries
+    with _exchange(monkeypatch) as (peer, _):
+        assert lab.client.failures() == entries
+    peer.sendall.assert_called_once_with(_TARGETS.fingerprint() + b" failures\n")
+    assert lab.docker.mock_calls == [call.failures()]
+    lab.acquire.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        b"[]\n",
+        b"x" * 256,
+        b'{"api":123}\n',
+        b'{"worker":"secret"}\n',
+        json.dumps({"postgres": _GENERATION}).encode() + b"\n",
+        json.dumps({"api": _GENERATION.upper()}).encode() + b"\n",
+        f'{{"api":"{_GENERATION}","api":"{_GENERATION}"}}\n'.encode(),
+    ],
+)
+def test_malformed_failures_cannot_be_reported_as_healthy(
+    lab: _Lab,
+    monkeypatch: pytest.MonkeyPatch,
+    reply: bytes,
+) -> None:
+    with (
+        _exchange(monkeypatch, reply=reply, query=b"failures"),
+        pytest.raises(ServiceError) as error,
+    ):
+        lab.client.failures()
+    assert str(error.value) == "unavailable"
+
+
+def test_helper_refuses_to_emit_nonrecoverable_targets_and_preserves_timeout(
+    lab: _Lab,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab.docker.failures.side_effect = [{"postgres": _GENERATION}, ServiceError("timeout")]
+    with _exchange(monkeypatch) as (peer, _), peer.makefile("rb") as stream:
+        peer.sendall(_TARGETS.fingerprint() + b" failures\n")
+        assert stream.readline(256) == b"unavailable\n"
+    with _exchange(monkeypatch), pytest.raises(ServiceError, match="timeout"):
+        lab.client.failures()
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+@pytest.mark.parametrize("service", _RECOVERY)
+def test_recovery_waits_for_confirmation_and_consumes_one_generation(
+    lab: _Lab,
+    monkeypatch: pytest.MonkeyPatch,
+    service: str,
+    automatic: bool,
+) -> None:
+    lab.docker.failures.return_value = {service: _GENERATION}
+    order = Mock()
+    order.attach_mock(lab.docker.failures, "inspect")
+    order.attach_mock(lab.permitted, "permit")
+    order.attach_mock(lab.docker.restart_unhealthy, "restart")
+    lab.docker.restart_unhealthy.side_effect = lambda *args, **kwargs: (
+        lab.gate.__exit__.assert_not_called()
+    )
+    with _exchange(monkeypatch) as (peer, _):
+        with lab.client.recovery(service, _GENERATION, automatic=automatic) as commit:
+            if service == "worker":
+                lab.acquire.assert_called_once_with(GATE_FILE)
+                lab.gate.__enter__.assert_called_once()
+            assert order.mock_calls == [call.inspect()]
+            if automatic:
+                lab.permitted.return_value = frozenset({service})
+            commit()
+            with pytest.raises(ServiceError, match="changed"):
+                commit()
+        with pytest.raises(ServiceError, match="changed"):
+            commit()
+    expected = [call.inspect(), call.inspect()]
+    if automatic:
+        expected.append(call.permit(_TARGETS.containers))
+    expected.append(
+        call.restart(service, _GENERATION, expected_gate=_LOCK if service == "worker" else None)
+    )
+    assert order.mock_calls == expected
+    mode = "automatic" if automatic else "manual"
+    assert peer.sendall.call_args_list == [
+        call(_TARGETS.fingerprint() + f" recover {mode} {service} {_GENERATION}\n".encode()),
+        call(b"restart\n"),
+    ]
+    if service == "worker":
+        lab.gate.__exit__.assert_called_once()
+    else:
+        lab.acquire.assert_not_called()
+
+
+def test_automatic_recovery_rechecks_local_permission_after_confirmation(
+    lab: _Lab,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab.docker.failures.return_value = {"worker": _GENERATION}
+    lab.permitted.return_value = frozenset({"worker"})
+    with (
+        _exchange(monkeypatch),
+        lab.client.recovery("worker", _GENERATION, automatic=True) as commit,
+    ):
+        lab.permitted.return_value = frozenset({"api"})
+        with pytest.raises(ServiceError, match="changed"):
+            commit()
+    lab.permitted.assert_called_once_with(_TARGETS.containers)
+    lab.docker.restart_unhealthy.assert_not_called()
+    lab.gate.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize("stale_at_entry", [True, False])
+def test_generation_changed_before_or_during_owner_checks_cancels_recovery(
+    lab: _Lab,
+    monkeypatch: pytest.MonkeyPatch,
+    stale_at_entry: bool,
+) -> None:
+    lab.docker.failures.return_value = {} if stale_at_entry else {"worker": _GENERATION}
+    with (
+        _exchange(monkeypatch),
+        pytest.raises(ServiceError, match="changed"),
+        lab.client.recovery(
+            "worker",
+            _GENERATION,
+            automatic=True,
+        ) as commit,
+    ):
+        assert not stale_at_entry
+        lab.docker.failures.return_value = {"worker": "a" * 32}
+        commit()
+    lab.permitted.assert_not_called()
+    lab.docker.restart_unhealthy.assert_not_called()
+    lab.gate.__exit__.assert_called_once()
+
+
+def test_cancelled_recovery_cannot_be_committed_later(
+    lab: _Lab,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab.docker.failures.return_value = {"worker": _GENERATION}
+    with _exchange(monkeypatch) as (_, finished):
+        with lab.client.recovery("worker", _GENERATION, automatic=False) as commit:
+            lab.gate.__exit__.assert_not_called()
+        finished.result(timeout=2)
+    with pytest.raises(ServiceError, match="changed"):
+        commit()
+    lab.gate.__exit__.assert_called_once()
+    lab.docker.restart_unhealthy.assert_not_called()
+
+
+def test_failed_recovery_is_also_consumed_and_releases_gate(
+    lab: _Lab,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab.docker.failures.return_value = {"worker": _GENERATION}
+    lab.docker.restart_unhealthy.side_effect = ServiceError("stop_failed")
+    with (
+        _exchange(monkeypatch),
+        lab.client.recovery("worker", _GENERATION, automatic=False) as commit,
+    ):
+        with pytest.raises(ServiceError, match="stop_failed"):
+            commit()
+        with pytest.raises(ServiceError, match="changed"):
+            commit()
+    lab.gate.__exit__.assert_called_once()
+    lab.docker.restart_unhealthy.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("service", "generation"),
+    [
+        ("postgres", _GENERATION),
+        ("other", _GENERATION),
+        ("worker\nrestart", _GENERATION),
+        ("admin", _GENERATION.upper()),
+        ("api", _GENERATION[:-1]),
+        ("stream", _GENERATION + "\n"),
+    ],
+)
+def test_invalid_recovery_never_connects(
+    lab: _Lab,
+    monkeypatch: pytest.MonkeyPatch,
+    service: str,
+    generation: str,
+) -> None:
+    connect = Mock(side_effect=AssertionError("unexpected socket"))
+    monkeypatch.setattr(service_broker, "socket", SimpleNamespace(socket=connect, SOCK_STREAM=1))
+    with (
+        pytest.raises(ServiceError, match="unavailable"),
+        lab.client.recovery(service, generation, automatic=False),
+    ):
+        pytest.fail("invalid recovery request")
+    connect.assert_not_called()

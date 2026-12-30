@@ -523,3 +523,19 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
 .service-steps { padding-left: 1.4rem; margin-block: 1rem; font-size: .9rem; }
 .service-steps li { padding: .3rem 0 .3rem .35rem; line-height: 1.55; }
 .service-steps li::marker { color: var(--accent); font-weight: 650; }
+
+[data-recovery] { overflow-wrap: anywhere; }
+[data-recovery] h2, [data-recovery] h3 { margin: 0; }
+[data-recovery] .status-line span, [data-recovery] p { color: var(--muted); font-size: .88rem; }
+[data-recovery] > p { margin: .65rem 0 1rem; }
+[data-recovery] > p:last-child { margin-bottom: 0; }
+[data-recovery-service] { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: .25rem 1rem; border-top: 1px solid var(--border); padding-block: 1rem; }
+[data-recovery-service] > div:first-child { flex: 1 1 20rem; min-width: 0; }
+.recovery-heading, .recovery-links { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; }
+.recovery-heading h3 { font-size: 1rem; }
+[data-recovery-service] p { margin: .4rem 0 0; }
+[data-recovery-service] .health-warning { color: var(--accent); }
+[data-recovery-service] summary, .recovery-links a { font-size: .88rem; padding-block: .7rem; }
+[data-recovery-service] dl { margin: 0; font-size: .85rem; }
+[data-recovery-service] dl div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: .3rem 1rem; padding: .3rem 0; }
+[data-recovery-service] dd { margin: 0; font-weight: 600; }

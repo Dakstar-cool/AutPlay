@@ -29,7 +29,7 @@ STATIC_ASSET_DIGESTS: Final = {
     "admin-forms-v1.js": "c6a81cd6dcad1625a67c183681b85bcf37e98326e74aa85aa16e6b44c3a96b97",
     "admin-v1.css": "b3c13018b1db8ec4c083b6f708ce473b1bf18aec620f73df81f7cbfc27d6b9ec",
     "users-v1.css": "d62640916910f57d5a3ddd706cbe46b18fbfc885f3d4af0f8d3960bea15f4475",
-    "admin-v2.css": "ca6dc639f6af21212d68448bd08afaeacb7d11338d3464eaf57ae688756b02b3",
+    "admin-v2.css": "e6b0033ff9e9aa8daeb5b3eb838425b53fe4d17e98efcde1d14ef99e7b03c636",
     "passkeys-v1.js": "0e680bd5de574d07a0f728104ec11a962fdef5c0fc81e0849cf1ba5ed4acc2e5",
 }
 _MONTHS: Final = {

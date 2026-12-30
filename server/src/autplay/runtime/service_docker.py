@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -16,7 +17,8 @@ from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
-_SERVICES = ("postgres", "api", "admin", "worker", "stream")
+_RECOVERABLE = ("api", "admin", "worker", "stream")
+_SERVICES = ("postgres", *_RECOVERABLE)
 _ID = re.compile("[0-9a-f]{64}")
 _DOCKER = ("/usr/bin/docker", "--host", "unix:///var/run/docker.sock")
 _STATE = (
@@ -61,10 +63,15 @@ class ServiceError(RuntimeError):
 @dataclass(frozen=True, slots=True)
 class _State:
     status: str
-    started: datetime
+    started: str
     pid: int
     health: str
     gate: str | None
+
+    def fingerprint(self, cid: str) -> str:
+        # Preserve Docker's nanoseconds. datetime.fromisoformat truncates them.
+        identity = f"{cid}|{self.started}|{self.pid}".encode()
+        return hashlib.sha256(identity).hexdigest()[:32]
 
     @property
     def display(self) -> str:
@@ -96,7 +103,7 @@ def _parse(fields: list[str], *, gated: bool) -> _State:
         value = json.loads(fields[6].removeprefix("source="))
         if isinstance(value, str):
             gate = value
-    return _State(status, started, pid, health, gate)
+    return _State(status, timestamp, pid, health, gate)
 
 
 def _remaining(deadline: float) -> float:
@@ -254,6 +261,17 @@ class DockerServices:
         """Preview only. Execution independently checks the locked gate."""
         return self._snapshot(worker=self._ids.get("worker") if self._gate else None)
 
+    def failures(self) -> dict[str, str]:
+        """Report only running unhealthy generations, never a partial inspection."""
+        if not self._ids:
+            return {}
+        states = _inspect(tuple(self._ids.values()), time.monotonic() + _INSPECT_SECONDS)
+        return {
+            name: states[cid].fingerprint(cid)
+            for name, cid in self._ids.items()
+            if name in _RECOVERABLE and states[cid].display == "unhealthy"
+        }
+
     def _snapshot(self, *, worker: str | None) -> tuple[dict[str, str], bool]:
         statuses = dict.fromkeys(_SERVICES, "unavailable")
         if not self._ids:
@@ -320,6 +338,46 @@ class DockerServices:
             raise ServiceError("changed")
         return identity
 
+    def restart_unhealthy(
+        self, service: str, generation: str, *, expected_gate: tuple[int, int] | None = None
+    ) -> None:
+        """Recheck the failed process and all pinned dependencies immediately before TERM."""
+        if (
+            service not in _RECOVERABLE
+            or not isinstance(generation, str)
+            or not re.fullmatch("[0-9a-f]{32}", generation)
+            or (service == "worker") != (expected_gate is not None)
+            or (service == "worker" and self._gate is None)
+        ):
+            raise ServiceError("unavailable")
+        cid = self._id(service)
+        postgres = self._id("postgres")
+        deadline = time.monotonic() + _STOP_SECONDS
+
+        def verify() -> _State:
+            states = _inspect(
+                tuple(self._ids.values()), deadline, worker=cid if service == "worker" else None
+            )
+            target = states[cid]
+            if (
+                target.display != "unhealthy"
+                or target.fingerprint(cid) != generation
+                or states[postgres].display != "healthy"
+                or any(
+                    state.display not in ("healthy", "running")
+                    for other, state in states.items()
+                    if other != cid
+                )
+                or (expected_gate is not None and self._gate_identity(target) != expected_gate)
+            ):
+                raise ServiceError("changed")
+            return target
+
+        before = verify()
+        if verify() != before:
+            raise ServiceError("changed")
+        self._restart(cid, before, deadline, expected_gate)
+
     def restart_worker(self, *, expected_gate: tuple[int, int]) -> None:
         cid = self._id("worker")
         if self._gate is None:
@@ -333,12 +391,17 @@ class DockerServices:
         current = _inspect((cid,), deadline, worker=cid)[cid]
         if current != before or self._gate_identity(current) != expected_gate:
             raise ServiceError("changed")
+        self._restart(cid, before, deadline, expected_gate)
+
+    def _restart(
+        self, cid: str, before: _State, deadline: float, expected_gate: tuple[int, int] | None
+    ) -> None:
         _command(("kill", "--signal=TERM", cid), deadline, "stop_failed")
         generation = None
         while True:
             state = _inspect((cid,), deadline)[cid]
             if state.status == "running" and state.started != before.started:
-                generation = state.started
+                generation = (state.started, state.pid)
                 break
             if state.status == "exited":
                 if state.started != before.started:
@@ -346,7 +409,7 @@ class DockerServices:
                 # Leave room for the daemon's restart policy to take ownership.
                 _pause(deadline)
                 if _inspect((cid,), deadline)[cid] == state:
-                    if self._host_identity() != expected_gate:
+                    if expected_gate is not None and self._host_identity() != expected_gate:
                         raise ServiceError("changed")
                     _command(("start", cid), deadline, "start_failed")
                     break
@@ -369,17 +432,17 @@ class DockerServices:
         deadline: float,
         *,
         gate: tuple[int, int] | None = None,
-        generation: datetime | None = None,
+        generation: tuple[str, int] | None = None,
     ) -> None:
         health_check = before.health != "none"
         while True:
             state = _inspect((cid,), deadline, worker=cid if gate is not None else None)[cid]
             if generation is not None and (
-                state.status != "running" or generation != state.started
+                state.status != "running" or generation != (state.started, state.pid)
             ):
                 raise ServiceError("changed")
             if state.status == "running" and state.started != before.started:
-                generation = state.started
+                generation = (state.started, state.pid)
                 if state.health == "unhealthy":
                     raise ServiceError("unhealthy")
                 health_check |= state.health != "none"

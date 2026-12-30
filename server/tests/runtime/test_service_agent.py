@@ -196,6 +196,9 @@ def test_socket_instance_and_closed_command_vocabulary(
     for override in (
         {"path": "/tmp/unused"},
         {"script": "ignored"},
+        {"action": "recover_stream", "automatic": True},
+        {"action": "enable_postgres"},
+        {"action": "recover_postgres"},
         {"action": "start_postgres"},
         {"action": "start_admin"},
         {"action": "unknown"},

@@ -239,7 +239,7 @@ def rescue_app(operator: Control, code: str) -> FastAPI:
     return app
 
 
-def _serve(app: FastAPI, path: Path, *, rescue: bool) -> None:
+def _serve(app: FastAPI, path: Path, *, rescue: bool, agent: Operator | None = None) -> None:
     if sys.platform != "linux":
         raise RuntimeError("linux_required")
     import fcntl
@@ -271,7 +271,19 @@ def _serve(app: FastAPI, path: Path, *, rescue: bool) -> None:
                     timer = threading.Timer(_LIFETIME, lambda: setattr(server, "should_exit", True))
                     timer.daemon = True
                     timer.start()
-                server.run(sockets=[listener])
+                stop = threading.Event()
+                observer = None
+                if not rescue and agent is not None:
+                    observer = threading.Thread(
+                        target=agent.monitor, args=(stop,), daemon=True, name="sona-service-monitor"
+                    )
+                    observer.start()
+                try:
+                    server.run(sockets=[listener])
+                finally:
+                    stop.set()
+                    if observer:
+                        observer.join(timeout=15)
             finally:
                 path.unlink(missing_ok=True)
 
@@ -315,7 +327,7 @@ def main() -> int:
         app = rescue_app(operator, code)
     else:
         app = create_socket_app(operator, settings.instance)
-    _serve(app, directory / "control.sock", rescue=rescue)
+    _serve(app, directory / "control.sock", rescue=rescue, agent=None if rescue else operator)
     return 0
 
 
