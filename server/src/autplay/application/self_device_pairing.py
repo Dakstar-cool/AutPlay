@@ -382,7 +382,8 @@ class SelfDevicePairingService:
             "ceremony_id": str(ceremony.ceremony_id),
             "state": "EXPIRED" if expired else ceremony.state,
             "revision": ceremony.revision,
-            "expires_at": iso8601(ceremony.expires_at),
+            # The v1 wire format requires Z regardless of PostgreSQL's session time zone.
+            "expires_at": iso8601(ceremony.expires_at.astimezone(UTC)),
             "retry_after_seconds": 2,
         }
         if ceremony.claim_document is not None:
@@ -426,11 +427,11 @@ class SelfDevicePairingService:
             "device_id": str(binding.device_id),
             "session_id": str(binding.session_id),
             "refresh_generation": 0,
-            "refresh_absolute_expires_at": iso8601(binding.expires_at),
-            "receipt_expires_at": iso8601(ceremony.receipt_expires_at),
+            "refresh_absolute_expires_at": iso8601(binding.expires_at.astimezone(UTC)),
+            "receipt_expires_at": iso8601(ceremony.receipt_expires_at.astimezone(UTC)),
             "access_token": self._access.issue(
                 principal, token_id=uuid4(), issued_at=now, expires_at=expiry
             ),
-            "access_expires_at": iso8601(expiry),
+            "access_expires_at": iso8601(expiry.astimezone(UTC)),
             "replayed": replayed,
         }
