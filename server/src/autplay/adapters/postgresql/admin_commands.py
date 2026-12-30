@@ -8,7 +8,7 @@ from uuid import UUID
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from autplay.adapters.postgresql.admin_jobs import select_jobs
+from autplay.adapters.postgresql.admin_jobs import job_operation, select_jobs, unclosed_jobs
 from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
 from autplay.adapters.postgresql.models import (
     AuditEventRow,
@@ -41,9 +41,10 @@ from autplay.domain.admin_commands import (
     WAITING_JOB_CANCELLED,
     AdminCommand,
 )
+from autplay.domain.admin_views import AdminJobOperation
 from autplay.domain.auth import AccountRole
 from autplay.domain.jobs import JobState
-from autplay.domain.web_admin import WebAdminError
+from autplay.domain.web_admin import WebActor, WebAdminError
 
 _ACCOUNT_TRANSITIONS = {
     MANAGED_ACCOUNT_DISABLED: ({"ACTIVE", "DISABLED"}, "DISABLED"),
@@ -64,6 +65,10 @@ class SqlAlchemyAdminCommandRepository:
 
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self._sessions = sessions
+
+    def job_operation(self, actor: WebActor, operation_id: UUID) -> AdminJobOperation | None:
+        with self._sessions() as session:
+            return job_operation(session, actor, operation_id)
 
     def execute(self, command: AdminCommand, *, action: str, target_type: str) -> dict[str, object]:
         if (target_type == "JOB") != (action == WAITING_JOB_CANCELLED):
@@ -300,8 +305,15 @@ class SqlAlchemyAdminCommandRepository:
                 job is not None
                 and job.job_type in QUEUE_CANCELLABLE_TYPES
                 and job.schema_version == 1
-                and (command.actor.role is AccountRole.OWNER or job.user_id == subject_id)
+                and job.user_id == subject_id
             ):
+                if (
+                    job.state not in ("QUEUED", "RETRY_WAIT")
+                    or job.row_version != command.expected_job_version
+                    or job.cancel_requested_at is not None
+                    or unclosed_jobs(session, [job.job_id])
+                ):
+                    raise WebAdminError("operation_conflict")
                 return job
         elif target_type == "USER_SESSION":
             user_session = session.scalar(

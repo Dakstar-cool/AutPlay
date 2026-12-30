@@ -8,6 +8,11 @@
     <input type="hidden" name="operation_id" value="{{ operation_id }}">
     <input type="hidden" name="target" value="{{ hidden_target }}">
     <input type="hidden" name="reason_code" value="{{ reason_code }}">
+    {% if job_proof|default(none) %}
+    <input type="hidden" name="job_version" value="{{ job_version }}">
+    <input type="hidden" name="proof" value="{{ job_proof }}">
+    <a hidden data-operation-lookup class="button secondary" href="/admin/jobs/operations/{{ operation_id }}?lang={{ locale }}">{{ t("jobs_fix_lookup") }}</a>
+    {% endif %}
     <button class="danger" type="submit">{{ t(confirm_label_key) }}</button>
     <a class="button secondary" href="{{ cancel_url }}?lang={{ locale }}">{{ t("cancel") }}</a>
   </form>

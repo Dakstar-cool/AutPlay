@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from uuid import UUID
+
 from autplay.domain.admin_commands import (
     MANAGED_ACCOUNT_DISABLED,
     MANAGED_ACCOUNT_RESTORED,
@@ -13,6 +15,9 @@ from autplay.domain.admin_commands import (
     WAITING_JOB_CANCELLED,
     AdminCommand,
 )
+from autplay.domain.admin_views import AdminJobOperation
+from autplay.domain.auth import AccountRole
+from autplay.domain.web_admin import WebActor, WebAdminError
 from autplay.ports.admin_commands import AdminCommandRepository
 
 
@@ -36,6 +41,11 @@ class AdminCommandService:
 
     def cancel_waiting_job(self, command: AdminCommand) -> dict[str, object]:
         return self._repository.execute(command, action=WAITING_JOB_CANCELLED, target_type="JOB")
+
+    def job_operation(self, actor: WebActor, operation_id: UUID) -> AdminJobOperation | None:
+        if actor.role not in (AccountRole.OWNER, AccountRole.ADMIN):
+            raise WebAdminError("forbidden")
+        return self._repository.job_operation(actor, operation_id)
 
     def revoke_android_device(self, command: AdminCommand) -> dict[str, object]:
         return self._repository.execute(

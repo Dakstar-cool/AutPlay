@@ -73,7 +73,7 @@ document.addEventListener("submit", async (event) => {
   if (!(form instanceof HTMLFormElement) || form.method.toLowerCase() !== "post" || form.hasAttribute("data-passkey")) return;
   event.preventDefault();
   const submitter = event.submitter;
-  const action = new URL(submitter?.hasAttribute("formaction") ? submitter.formAction : form.action);
+  const action = new URL(submitter?.hasAttribute("formaction") ? submitter.formAction : (form.getAttribute("action") || location.href), document.baseURI);
   if (action.origin !== location.origin || !action.pathname.startsWith("/admin/")) return;
   if (form.dataset.pending === "true") return;
   if (!form.noValidate && !submitter?.formNoValidate && !form.reportValidity()) return;
@@ -81,6 +81,7 @@ document.addEventListener("submit", async (event) => {
   const buttons = [...form.elements].filter((control) =>
     control.type === "submit" && !control.matches(":disabled"));
   const data = new FormData(form, event.submitter);
+  const lookup = form.querySelector("[data-operation-lookup]");
   const restoreFocus = document.activeElement === event.submitter;
   buttons.forEach((button) => { button.disabled = true; });
   event.submitter?.setAttribute("aria-busy", "true");
@@ -120,13 +121,52 @@ document.addEventListener("submit", async (event) => {
     document.getElementById("main")?.focus();
   } catch {
     status.textContent = form.dataset.error || document.body.dataset.actionError;
+    if (lookup) {
+      lookup.hidden = false;
+      if (restoreFocus) lookup.focus({preventScroll: true});
+    }
   } finally {
     clearTimeout(waiting);
-    delete form.dataset.pending;
-    buttons.forEach((button) => { button.disabled = false; });
+    if (!lookup || lookup.hidden) {
+      delete form.dataset.pending;
+      buttons.forEach((button) => { button.disabled = false; });
+    }
     event.submitter?.removeAttribute("aria-busy");
     if (restoreFocus && form.isConnected && document.activeElement === document.body) {
       event.submitter.focus({preventScroll: true});
     }
   }
 });
+
+// Follow only the submitted operation. A refresh never repeats the command.
+const vaultPanel = document.querySelector("[data-vault-live]");
+async function refreshVault() {
+  if (!vaultPanel?.isConnected) return;
+  if (!document.hidden) {
+    try {
+      const url = new URL(vaultPanel.dataset.vaultLive, location.href);
+      if (url.origin !== location.origin || url.pathname !== "/admin/vault/integrity") throw new Error();
+      const response = await fetch(url, {
+        credentials: "same-origin", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok || !response.headers.get("content-type")?.startsWith("text/html")) throw new Error();
+      const next = new DOMParser().parseFromString(await response.text(), "text/html").querySelector("[data-vault-result]");
+      if (!next) throw new Error();
+      if (!next.hasAttribute("data-vault-live")) {
+        location.replace(url.href);
+        return;
+      }
+      if (next.dataset.vaultLive !== vaultPanel.dataset.vaultLive) throw new Error();
+      const current = vaultPanel.querySelector("[data-vault-progress]");
+      const updated = next.querySelector("[data-vault-progress]");
+      if (!current.isEqualNode(updated)) current.replaceWith(updated);
+      if (!next.querySelector("[data-vault-stop]")) vaultPanel.querySelector("[data-vault-stop]")?.remove();
+      vaultPanel.dataset.state = next.dataset.state;
+    } catch {
+      vaultPanel.querySelector("[data-vault-announcement]").textContent = vaultPanel.dataset.lost;
+      return;
+    }
+  }
+  setTimeout(refreshVault, 5000);
+}
+if (vaultPanel) setTimeout(refreshVault, 5000);

@@ -1,7 +1,7 @@
 # PostgreSQL migrations for Sona 1.1.12
 
-The single Alembic head is [`0101_admin_deletion`](versions/0101_admin_deletion.py).
-It follows [`0100_diagnostic_history`](versions/0100_diagnostic_history.py).
+The single Alembic head is [`0102_vault_integrity`](versions/0102_vault_integrity.py).
+It follows [`0101_admin_deletion`](versions/0101_admin_deletion.py).
 The [readiness probe](../src/autplay/adapters/postgresql/readiness.py) checks the
 full revision ID. Use full IDs when inspecting the chain because two earlier
 revisions share the `0098` prefix.
@@ -24,10 +24,12 @@ uv run --project server --frozen alembic -c server/alembic.ini current
 
 Confirm the starting revision on the isolated copy. Sona 1.1.9 uses
 [`0099_portable_kinds`](versions/0099_portable_kinds.py). Sona 1.1.10, 1.1.11 and
-earlier builds of 1.1.12 use `0100_diagnostic_history`. Keep writers stopped.
+the original 1.1.12 tag use [`0100_diagnostic_history`](versions/0100_diagnostic_history.py).
+The first Admin Web build with administrative deletion uses `0101_admin_deletion`.
+Keep writers stopped.
 
 ```sh
-uv run --project server --frozen alembic -c server/alembic.ini upgrade 0101_admin_deletion
+uv run --project server --frozen alembic -c server/alembic.ini upgrade 0102_vault_integrity
 uv run --project server --frozen alembic -c server/alembic.ini current
 ```
 
@@ -44,6 +46,15 @@ and that the owner can cancel an administrative request before the 720-hour
 deadline. Cancellation requires a fresh web decision by the active owner.
 The same private purge process applies after the deadline.
 
+Revision 0102 adds `INTEGRITY` to the existing `vault.provider_maintenance` slot.
+Verify that earlier reservations and exit evidence are unchanged. A new
+reservation requires a live `vault.integrity` job lease for an active owner.
+The existing internal I/O budget still applies. Cancelling a job does not
+release a running child process's slot until its exit is confirmed.
+
+Downgrade to 0101 refuses to abandon unfinished integrity jobs or discard
+any integrity reservation, including closed ones. Preserve the evidence and
+use a forward fix once an integrity reservation has been recorded.
 Downgrade to 0100 refuses to discard any retained administrative decision,
 including cancelled requests. Downgrading 0100 drops both diagnostic tables.
 A 1.1.9 image requires 0099.

@@ -1,0 +1,43 @@
+{% set p=selected.progress %}
+<div data-vault-progress>
+<div class="status-line">
+  <h2 id="result-title">{{ t('vault_fix_' ~ selected.action|lower) }}</h2>
+  {% set partial = selected.error=='replica_unavailable' and p.restored %}
+  {% set tone = 'active' if selected.active else 'warn' if partial else 'bad' if selected.state=='FAILED' else 'neutral' if selected.state=='CANCELLED' else 'warn' if selected.incomplete else 'good' %}
+  <span class="pill pill-{{ tone }}">{% with job=selected %}{% include 'vault_integrity_label.html' %}{% endwith %}</span>
+</div>
+<p>{{ t('vault_fix_requested') }} {{ format_datetime(selected.created_at, true) }}</p>
+<p role="status" data-vault-announcement>
+  {% if selected.cancelling %}{{ t('vault_fix_stopping_detail') }}
+  {% elif partial %}{{ t("vault_fix_partial") }}
+  {% elif selected.error %}{{ t('vault_fix_' ~ selected.error) }}
+  {% elif selected.active %}{{ t('vault_fix_active' if selected.state=='RUNNING' else 'vault_fix_queued') }}
+  {% elif selected.state=='CANCELLED' %}{{ t('vault_fix_cancelled') }}
+  {% elif selected.incomplete %}{{ t('vault_fix_remaining_detail') }}
+  {% elif selected.action=='RESTORE' %}{{ t('vault_fix_need_index') }}
+  {% else %}{{ t('vault_fix_done') }}{% endif %}
+</p>
+{% if p.total %}
+<progress value="{{ p.checked }}" max="{{ p.total }}" aria-label="{{ t('vault_fix_checked') }}"></progress>
+<dl class="health-metrics vault-counts">
+  <div><dt>{{ t('vault_fix_checked') }}</dt><dd>{{ format_count(p.checked) }} / {{ format_count(p.total) }}</dd></div>
+  {% for name in ('healthy','missing','corrupt','quarantined','unavailable','restored','needs_reindex','reindexed','skipped') %}
+    {% if p[name] or (selected.action=='VERIFY' and name in ('missing','corrupt','quarantined')) or (selected.action=='RESTORE' and name=='restored') or (selected.action=='REINDEX' and name=='reindexed') %}
+    <div><dt>{{ t('vault_fix_' ~ name) }}</dt><dd>{{ format_count(p[name]) }}</dd></div>
+    {% endif %}
+  {% endfor %}
+</dl>
+{% endif %}
+{% if p.corrupt %}<p class="notice">{{ t('vault_fix_corrupt_help') }}</p>{% endif %}
+{% if p.quarantined %}<p class="notice">{{ t('vault_fix_quarantine_help') }}</p>{% endif %}
+</div>
+{% if selected.active %}
+<a class="button secondary" data-vault-refresh-operation href="{{ home }}&amp;operation={{ selected.operation_id }}">{{ t("refresh_now") }}</a>
+{% if not selected.cancelling %}<a class="button secondary" data-vault-stop href="{{ home }}&amp;operation={{ selected.operation_id }}&amp;preview=CANCEL">{{ t("vault_fix_cancel") }}</a>{% endif %}
+{% elif p.restored or p.needs_reindex %}
+<a class="button" href="{{ home }}&amp;preview=REINDEX">{{ t('vault_fix_plan_reindex') }}</a>
+{% elif p.missing %}
+<a class="button" href="{{ home }}&amp;preview=RESTORE">{{ t('vault_fix_plan_restore') }}</a>
+{% else %}
+<a class="button secondary" href="{{ home }}&amp;preview=VERIFY">{{ t('vault_fix_again') }}</a>
+{% endif %}

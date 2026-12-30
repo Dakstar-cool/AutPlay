@@ -5,7 +5,7 @@ from autplay.domain.provider_maintenance import MaintenanceAction, MaintenanceTi
 
 def result_identity(ticket: MaintenanceTicket) -> dict[str, object]:
     document: dict[str, object] = {"claim_id": str(ticket.claim_id), "action": ticket.action.value}
-    if ticket.action == MaintenanceAction.INVENTORY:
+    if ticket.action in (MaintenanceAction.INVENTORY, MaintenanceAction.INTEGRITY):
         return document
     if ticket.action in (
         MaintenanceAction.ORPHAN_OBJECT,

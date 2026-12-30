@@ -14,6 +14,12 @@
     <div><h1>{{ t('vault_title') }}</h1><p class="page-summary">{{ t('vault_page_intro') }}</p></div>
     <a class="button secondary compact-button" href="{{ refresh_url }}" data-vault-refresh>{{ t('vault_refresh') }}</a>
   </header>
+  {% if integrity_enabled|default(false) %}
+  <nav class="dashboard-tools" aria-label="{{ t('nav_maintenance') }}">
+    <a data-vault-integrity href="/admin/vault/integrity?lang={{ locale }}">{{ icon('nav_maintenance') }}{{ t('vault_fix_title') }}</a>
+    <a href="/admin/maintenance?lang={{ locale }}">{{ t('maintenance_report') }}</a>
+  </nav>
+  {% endif %}
   <p class="vault-refresh-status" role="status" aria-live="polite" data-refresh-status hidden></p>
   <a class="vault-login" href="/admin/login?lang={{ locale }}" data-vault-login hidden>{{ t('vault_sign_in') }}</a>
   <div class="vault-view" data-vault-view data-unavailable="{{ 'true' if unavailable else 'false' }}">
@@ -36,7 +42,12 @@
     <section class="vault-problems" aria-labelledby="vault-problems-title">
       <h2 id="vault-problems-title">{{ t('vault_problems_title') }}</h2>
       {% for item in warnings %}
-      <article class="panel vault-problem"><div class="vault-heading"><h3>{{ t(item.label) }}</h3><span class="pill pill-warn">{{ item.count }}</span></div><p>{{ t(item.detail) }}</p><p class="vault-guidance">{{ t(item.guidance) }}</p></article>
+      <article class="panel vault-problem"><div class="vault-heading"><h3>{{ t(item.label) }}</h3><span class="pill pill-warn">{{ item.count }}</span></div><p>{{ t(item.detail) }}</p><p class="vault-guidance">{{ t(item.guidance) }}</p>
+        {% if integrity_enabled|default(false) and item.label in ('vault_missing_replicas','vault_corrupt_replicas','vault_fix_needs_reindex') %}
+        {% set action = 'REINDEX' if item.label=='vault_fix_needs_reindex' else 'RESTORE' if item.label=='vault_missing_replicas' else 'VERIFY' %}
+        <a href="/admin/vault/integrity?lang={{ locale }}&amp;preview={{ action }}">{{ t('vault_fix_plan_' ~ action|lower) }}</a>
+        {% endif %}
+      </article>
       {% else %}<p class="notice">{{ t('vault_no_problems') }}</p>{% endfor %}
     </section>
     <section class="panel vault-errors" aria-labelledby="vault-errors-title">
@@ -48,6 +59,7 @@
         <div class="vault-heading"><h3>{{ t(item.reason_key) }}</h3><span class="pill pill-warn">{{ item.count }} {{ t('vault_cases') }}</span></div>
         <p class="vault-error-meta">{{ t(item.scope_key) }} · {{ t(item.state_key) }} · {{ t('vault_last_error') }}: {{ item.last_occurred_at }}</p>
         <p>{{ t(item.guidance_key) }}</p>
+        {% if item.check_source %}<p class="vault-guidance">{{ t('jobs_fix_vault_source') }}</p>{% endif %}
         {% if item.actions %}<div class="vault-group-actions">
           {% for label, href in item.actions %}<a href="{{ href }}">{{ t(label) }}</a>{% endfor %}
         </div>{% endif %}

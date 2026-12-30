@@ -34,6 +34,14 @@ def sign_selection(
     return hmac.new(secret, "|".join(map(str, fields)).encode(), hashlib.sha256).hexdigest()
 
 
+def sign_waiting_job(
+    secret: bytes, actor: WebActor, operation: UUID, job_id: UUID, version: int
+) -> str:
+    return sign_selection(
+        secret, actor, operation, JobSelection("cancel", (job_id,)), f"waiting-job-v1:{version}"
+    )
+
+
 def parse_selection(
     content_type: str | None, body: bytes, actor: WebActor, secret: bytes
 ) -> tuple[AdminCommand, bytes]:

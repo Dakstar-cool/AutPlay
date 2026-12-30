@@ -41,6 +41,7 @@ _COMMON_ENV_FIELDS: Final = {
     "database_statement_timeout_ms": "DATABASE_STATEMENT_TIMEOUT_MS",
     "log_level": "LOG_LEVEL",
     "vault_root": "VAULT_ROOT",
+    "vault_replica_root": "VAULT_REPLICA_ROOT",
     "vault_max_object_bytes": "VAULT_MAX_OBJECT_BYTES",
     "vault_max_chunk_bytes": "VAULT_MAX_CHUNK_BYTES",
     "vault_session_ttl_seconds": "VAULT_SESSION_TTL_SECONDS",
@@ -204,6 +205,7 @@ class _ExplicitSettings(BaseSettings):
     database_statement_timeout_ms: int = Field(default=5_000, ge=100, le=120_000)
     log_level: str = "INFO"
     vault_root: Path = Field(default_factory=lambda: Path.cwd() / "var" / "vault")
+    vault_replica_root: Path | None = Field(default=None, repr=False)
     vault_max_object_bytes: int = Field(
         default=2 * 1024 * 1024 * 1024, ge=1, le=2 * 1024 * 1024 * 1024
     )
@@ -249,6 +251,21 @@ class _ExplicitSettings(BaseSettings):
         if normalized not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
             raise ValueError("unsupported log level")
         return normalized
+
+    @model_validator(mode="after")
+    def _separate_replica(self) -> Self:
+        if self.vault_replica_root is not None:
+            root = self.vault_root
+            replica = self.vault_replica_root
+            # The API configuration does not require the offline volume to be mounted.
+            if (
+                not replica.is_absolute()
+                or ".." in replica.parts
+                or replica.is_relative_to(root)
+                or root.is_relative_to(replica)
+            ):
+                raise ValueError("the read-only Vault replica must have a separate absolute root")
+        return self
 
     @field_validator("vault_root")
     @classmethod

@@ -11,6 +11,7 @@ from sqlalchemy.exc import DBAPIError
 from .conftest import DatabaseHarness
 
 REVISION_PAIRS = (
+    ("0102_vault_integrity", "0101_admin_deletion"),
     ("0101_admin_deletion", "0100_diagnostic_history"),
     ("0100_diagnostic_history", "0099_portable_kinds"),
     ("0099_portable_kinds", "0098_artist_exclusions"),

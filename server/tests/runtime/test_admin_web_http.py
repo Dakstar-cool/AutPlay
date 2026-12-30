@@ -253,6 +253,9 @@ class _Commands:
     cancel_waiting_job = cancel_enrollment_invitation
     job_selection = cancel_enrollment_invitation
 
+    def job_operation(self, actor: WebActor, operation_id: UUID) -> None:
+        return None
+
     def revoke_android_device(self, command: AdminCommand) -> dict[str, object]:
         self.calls.append(command)
         return {}

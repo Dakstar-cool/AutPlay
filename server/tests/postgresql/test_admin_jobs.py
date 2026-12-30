@@ -12,12 +12,13 @@ from autplay.adapters.postgresql.admin_commands import SqlAlchemyAdminCommandRep
 from autplay.adapters.postgresql.admin_views_runtime import SqlAlchemyAdminViewService
 from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
 from autplay.adapters.postgresql.models import AuditEventRow, UserAccountRow
-from autplay.adapters.postgresql.models.jobs import JobDependencyRow, JobRow
+from autplay.adapters.postgresql.models.jobs import JobAttemptRow, JobDependencyRow, JobRow
+from autplay.adapters.postgresql.models.worker_health import WorkerHealthRow
 from autplay.adapters.postgresql.web_admin_uow import SqlAlchemyWebAdminUnitOfWorkFactory
 from autplay.application.admin_commands import AdminCommandService
 from autplay.application.web_admin import WebAdminService
 from autplay.domain.auth import AccountRole
-from autplay.domain.jobs import JobKey, LeaseTransition
+from autplay.domain.jobs import JobError, JobKey, LeaseTransition
 from autplay.domain.web_admin import WebActor, WebAdminError
 from autplay.entrypoints.admin_web_http import create_admin_web_router
 from autplay.web.renderer import AdminTemplateRenderer
@@ -209,7 +210,10 @@ def test_scoped_jobs_rates_preview_concurrency_and_retry(
         mine = staff.get("/admin/jobs?lang=en").text
         assert str(other) in mine and str(active) not in mine and "raw-provider" not in mine
         assert "secret-error-code" not in mine and "automatic-download-history" not in mine
-        assert "Active · 0" in mine and "Failed · 1" in mine
+        # Empty phase pills are omitted. The Running summary is always shown.
+        assert "<strong>0</strong><span>Running</span>" in mine and "Failed · 1" in mine
+        assert c.get(f"/admin/confirm/job/{private}").status_code == 403
+        assert f"/admin/confirm/job/{private}" not in c.get("/admin/job-queue").text
         assert c.post(_POST, data=select_form(html, "cancel", other)).status_code == 403
         assert staff.post(_POST, data=select_form(mine, "cancel", active)).status_code == 403
         assert staff.post(_POST, data=select_form(mine, "cancel", private)).status_code == 403
@@ -258,8 +262,17 @@ def test_scoped_jobs_rates_preview_concurrency_and_retry(
             _POST, data=select_form(c.get("/admin/jobs").text, "retry", failed, paused, waiting)
         )
         assert "Will change</dt><dd>1</dd>" in retry.text
+        assert "data-operation-lookup" in retry.text
+        result_url = "/admin/jobs/operations/" + _fields(retry.text)["operation_id"] + "?lang=en"
+        assert "No confirmation" in c.get(result_url).text
         assert apply(_fields(retry.text)) == 303
         assert apply(_fields(retry.text)) == 303
+        assert "No confirmation" in staff.get(result_url).text
+        report = c.get(result_url)
+        assert "no-store" in report.headers["cache-control"]
+        assert "Wait for the jobs to finish" in report.text
+        assert str(failed)[-8:] in report.text and str(paused)[-8:] not in report.text
+        assert "private-detail" not in report.text and "pick_" not in report.text
         with sessions() as s:
             for key, expected in (
                 (other, "CANCELLED"),
@@ -282,3 +295,142 @@ def test_scoped_jobs_rates_preview_concurrency_and_retry(
                 "web.jobs_retry",
             ]
             assert "private-detail" not in str([e.metadata_sanitized for e in audit])
+
+
+def test_retry_tracks_the_real_attempt_and_does_not_duplicate_active_work(
+    admission: AdmissionHarness, database_connection: Connection[object]
+) -> None:
+    owner, instance = _seed_owner(database_connection)
+    sessions = admission.sessions
+    web = WebAdminService(SqlAlchemyWebAdminUnitOfWorkFactory(sessions))
+    app = FastAPI()
+    app.include_router(
+        create_admin_web_router(
+            web=web,
+            views=SqlAlchemyAdminViewService(sessions),
+            commands=AdminCommandService(SqlAlchemyAdminCommandRepository(sessions)),
+            renderer=AdminTemplateRenderer(),
+            origin=_ORIGIN,
+            source_secret=b"test-selection-secret-for-qa-only-32bytes",
+        )
+    )
+    now = datetime.now(UTC)
+    failed, expired, unclosed, vault, waiting = (uuid4() for _ in range(5))
+    kind = "music.metadata.enrich"
+    with sessions.begin() as s:
+        for job_id in (failed, expired, unclosed, vault, waiting):
+            running = job_id == expired
+            queued = job_id == waiting
+            s.add(
+                JobRow(
+                    job_id=job_id,
+                    job_type="vault.integrity" if job_id == vault else kind,
+                    user_id=owner,
+                    schema_version=1,
+                    state="RUNNING" if running else "QUEUED" if queued else "FAILED",
+                    attempt_count=0 if queued else 1,
+                    lease_owner="qa" if running else None,
+                    lease_deadline=now - timedelta(minutes=2) if running else None,
+                    completed_at=None if running or queued else now,
+                    scheduled_at=now + timedelta(hours=1),
+                )
+            )
+        s.flush()
+        s.add(JobAttemptRow(job_id=unclosed, attempt_no=1, worker_id="qa", started_at=now))
+        s.add(
+            WorkerHealthRow(
+                server_instance_id=instance,
+                process_id=uuid4(),
+                running=True,
+                busy=False,
+                started_at=now - timedelta(hours=1),
+                observed_at=now - timedelta(minutes=1),
+            )
+        )
+    token = web.login(web.begin_login(), web.issue_invitation(owner).bearer, owner.bytes * 2)
+    with TestClient(
+        app, base_url=_ORIGIN, follow_redirects=False, headers={"origin": _ORIGIN}
+    ) as c:
+        c.cookies.set("__Host-autplay_admin", token.bearer.decode())
+        page = c.get("/admin/jobs?lang=en")
+        assert "The lease expired" in page.text and "No recent signal" in page.text
+        assert "no confirmed end" in page.text
+        for key in (expired, unclosed, vault):
+            assert f"pick_{key}" not in page.text
+        assert f"pick_{failed}" in page.text
+        queue_url = f"/admin/confirm/job/{waiting}?lang=en"
+        cancel = _fields(c.get(queue_url).text)
+        assert "job_version" in cancel and "proof" in cancel
+        assert c.post(queue_url, data=cancel | {"job_version": "999"}).status_code == 403
+        with sessions.begin() as s:
+            s.get_one(JobRow, waiting).scheduled_at = now + timedelta(hours=2)
+        assert "changed=1" in c.post(queue_url, data=cancel).headers["location"]
+
+        def preview() -> dict[str, str]:
+            fields = _fields(c.get("/admin/jobs?lang=en").text)
+            form = {
+                "csrf_token": fields["csrf_token"],
+                "operation_id": fields["operation_id"],
+                "mode": "retry",
+                **{f"pick_{job_id}": "1" for job_id in (failed, expired, unclosed, vault)},
+            }
+            response = c.post(_POST, data=form)
+            assert "Will change</dt><dd>1</dd>" in response.text
+            return _fields(response.text)
+
+        obsolete = preview()
+        with sessions.begin() as s:
+            s.get_one(JobRow, failed).error_code = "provider_timeout"
+        assert c.post(_POST, data=obsolete).status_code == 409
+        form = preview()
+        with ThreadPoolExecutor(2) as pool:
+            responses = list(pool.map(lambda _: c.post(_POST, data=form), range(2)))
+        assert all(response.status_code == 303 for response in responses)
+        url = responses[0].headers["location"]
+        assert url == responses[1].headers["location"]
+        assert "Wait for the jobs to finish" in c.get(url).text
+        with sessions.begin() as s:
+            assert s.get_one(JobRow, waiting).state == "QUEUED"
+            assert s.get_one(JobRow, expired).state == "RUNNING"
+            assert s.get_one(JobRow, unclosed).state == "FAILED"
+            assert s.get_one(JobRow, vault).state == "FAILED"
+            (lease,) = PostgresJobRepository(s).claim(
+                worker_id="qa",
+                supported=[JobKey(kind, 1)],
+                lease_interval=timedelta(minutes=3),
+                limit=1,
+            )
+            assert lease.fence.job_id == failed and lease.fence.attempt_no == 2
+        assert "Active" in c.get(url).text
+        assert c.post(_POST, data=form).status_code == 303
+        with sessions.begin() as s:
+            assert (
+                PostgresJobRepository(s).fail_terminal(
+                    lease.fence, JobError("provider_timeout", {})
+                )
+                == LeaseTransition.APPLIED
+            )
+        assert "The problem persists" in c.get(url).text
+        assert c.post(_POST, data=form).status_code == 303
+        with sessions() as s:
+            assert s.get_one(JobRow, failed).state == "FAILED"
+            assert (
+                len(
+                    s.scalars(
+                        select(AuditEventRow).where(AuditEventRow.action == "web.jobs_retry")
+                    ).all()
+                )
+                == 1
+            )
+        next_url = c.post(_POST, data=preview()).headers["location"]
+        with sessions.begin() as s:
+            repo = PostgresJobRepository(s)
+            (lease,) = repo.claim(
+                worker_id="qa",
+                supported=[JobKey(kind, 1)],
+                lease_interval=timedelta(minutes=3),
+                limit=1,
+            )
+            assert lease.fence.attempt_no == 3
+            assert repo.complete(lease.fence) == LeaseTransition.APPLIED
+        assert "All retried jobs completed" in c.get(next_url).text

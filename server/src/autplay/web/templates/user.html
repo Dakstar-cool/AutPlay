@@ -1,7 +1,8 @@
 {% extends "base.html" %}
 {% set account = view.account %}
 {% set owner = account.role == 'OWNER' %}
-{% set can_manage = not owner and account.status == 'ACTIVE' and not view.deletion %}
+{% set active = account.status == 'ACTIVE' and not view.deletion %}
+{% set can_manage = not owner and active %}
 {% set path = '/admin/users/' ~ account.user_id %}
 {% macro page_links(name, cursor, next_cursor, other, other_cursor) %}
 {% if cursor or next_cursor %}
@@ -24,7 +25,7 @@
     {% if account.public_id %}<details><summary>{{ t('user_internal_id') }}</summary><code>{{ account.user_id }}</code></details>{% endif %}
   </div>
   {% if can_manage %}<a class="button secondary" href="{{ path }}/suspend?{{ account_query }}">{{ t('user_suspend_account') }}</a>
-  {% elif not owner and account.status == 'SUSPENDED' and not view.deletion %}<a class="button" href="{{ path }}/restore?{{ account_query }}">{{ t('user_restore_account') }}</a>{% endif %}
+  {% elif not owner and account.status == 'SUSPENDED' and not view.deletion %}<a class="button" aria-describedby="suspended-help" href="{{ path }}/restore?{{ account_query }}">{{ t('user_restore_account') }}</a>{% endif %}
 </header>
 {% if view.deletion %}
 <section class="notice user-deletion" aria-labelledby="deletion-title">
@@ -34,9 +35,20 @@
   <p>{{ t('user_delete_purging') }}</p>
   {% else %}
   <p>{{ t('user_delete_until') }} · <strong>{{ local_time(view.deletion.cancel_before) }}</strong></p>
-  {% if not owner and can_cancel_deletion and view.deletion.can_cancel %}<a class="button" href="{{ path }}/cancel-delete?{{ account_query }}">{{ t('user_delete_cancel') }}</a>{% endif %}
+  {% if not owner and can_cancel_deletion and view.deletion.can_cancel %}
+  <p>{{ t('user_delete_previous') }} · <strong>{{ t('account_state_' ~ view.deletion.previous_status|lower) if view.deletion.previous_status else t('status_unknown') }}</strong></p>
+  <a class="button" href="{{ path }}/cancel-delete?{{ account_query }}">{{ t('user_delete_cancel') }}</a>
+  {% elif not view.deletion.managed and account.status == 'DELETION_PENDING' %}
+  <p>{{ t('access_fix_personal') }}</p>
+  {% else %}
+  <p>{{ t('access_fix_no_cancel') }}</p>
+  {% endif %}
   {% endif %}
 </section>
+{% elif account.status == 'SUSPENDED' %}
+<p class="notice" id="suspended-help">{{ t('access_fix_suspended') }}</p>
+{% elif account.status == 'DISABLED' %}
+<p class="notice">{{ t('access_fix_disabled') }}</p>
 {% endif %}
 <nav class="dashboard-tools" aria-label="{{ t('user_access') }}">
   <a href="#devices-title">{{ icon('nav_devices') }}{{ t('user_active_devices') }} <strong>{{ format_count(view.active_devices) }}</strong></a>
@@ -55,13 +67,38 @@
     {% endfor %}
   </dl>
   {% if not resource_io_enabled %}<p>{{ t('user_quota_policy_only') }}</p>{% endif %}
+  {% if active %}
+  {% set devices_full = view.usage.devices >= view.limits.devices %}
+  {% set playbacks_full = resource_io_enabled and view.usage.playbacks >= view.limits.playbacks %}
+  {% set transfers_full = resource_io_enabled and view.usage.transfers >= view.limits.transfers %}
+  {% set waiting = resource_io_enabled and (view.usage.waiting_playbacks or view.usage.waiting_transfers) %}
+  {% if devices_full %}<p>{{ t('access_fix_device_limit') }}</p>{% endif %}
+  {% if playbacks_full %}<p>{{ t('access_fix_playbacks') }}</p>{% endif %}
+  {% if transfers_full %}<p>{{ t('access_fix_transfers') }}</p>{% endif %}
+  {% if waiting %}
+  <p>{{ t('quota_waiting_playbacks') }} <strong>{{ format_count(view.usage.waiting_playbacks) }}</strong> · {{ t('quota_waiting_transfers') }} <strong>{{ format_count(view.usage.waiting_transfers) }}</strong></p>
+  {% if (view.usage.waiting_playbacks and not playbacks_full) or (view.usage.waiting_transfers and not transfers_full) %}
+  <p>{{ t('access_fix_waiting') }}</p>
+  {% endif %}
+  {% endif %}
+  {% if resource_io_enabled and not view.can_edit_quota and (devices_full or playbacks_full or transfers_full) %}
+  <p>{{ t('access_fix_quota_scope') }}</p>
+  {% endif %}
+  {% if devices_full or waiting %}
+  <div class="user-section-head">
+    {% if devices_full %}<a href="{{ '/admin/devices?lang=' ~ locale if owner else '#devices-title' }}">{{ t('access_fix_review_devices') }}</a>{% endif %}
+    {% if waiting %}<a href="/admin/quotas?lang={{ locale }}#usage-title">{{ t('access_fix_server_usage') }}</a>{% endif %}
+  </div>
+  {% endif %}
+  {% endif %}
   {% else %}<p>{{ t('quota_unconfigured') }}</p>{% endif %}
 </section>
 <section class="user-list">
   <div class="user-section-head">
-    <h2 id="devices-title">{{ t('nav_devices') }}</h2>
+    <h2 id="devices-title" tabindex="-1">{{ t('nav_devices') }}</h2>
     {% if owner %}<a href="/admin/devices?lang={{ locale }}">{{ t('user_my_devices') }}</a>{% endif %}
   </div>
+  {% if active and view.devices and not view.active_devices %}<p class="page-summary">{{ t('access_fix_unlinked') }}</p>{% endif %}
   {% if view.devices %}
   <div class="table-scroll" tabindex="0" role="region" aria-labelledby="devices-title">
     <table>

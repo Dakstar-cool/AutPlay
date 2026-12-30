@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from autplay.application.admin_commands import AdminCommandService
@@ -15,6 +15,9 @@ from autplay.domain.web_admin import WebActor
 class _Repository:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
+
+    def job_operation(self, actor: WebActor, operation_id: UUID) -> None:
+        return None
 
     def execute(self, command: AdminCommand, *, action: str, target_type: str) -> dict[str, object]:
         self.calls.append((action, target_type))

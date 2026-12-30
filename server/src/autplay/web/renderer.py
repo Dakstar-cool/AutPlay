@@ -26,10 +26,10 @@ STATIC_ASSET_DIGESTS: Final = {
     "pending-devices-v1.js": "4abff1406a26b159375f56ba653f0bd8990717917e08d5ed3417ad1ccd406739",
     "server-connection-v1.js": "49c106551e5f5cbafbbf070e21a28953d60606203b0bf0240e273b852cffd7f7",
     "qrcodegen-v1.js": "2511bc17f40a3c41d4a0578995db956b38997334d3d20113a5d4dc5c49c69480",
-    "admin-forms-v1.js": "9e35506dcb68549e9b55f4d2f471aa29d7ef9a9c5fd5d62c6fc1d257afd33d6f",
+    "admin-forms-v1.js": "96fec45454c3614920efb8f5fff223591058fb6dee3c335219f374149ad36447",
     "admin-v1.css": "b3c13018b1db8ec4c083b6f708ce473b1bf18aec620f73df81f7cbfc27d6b9ec",
     "users-v1.css": "d62640916910f57d5a3ddd706cbe46b18fbfc885f3d4af0f8d3960bea15f4475",
-    "admin-v2.css": "8159cf9831f86cc38cc5a381a0793e19b7239a61ba02cb60163cea58d053faee",
+    "admin-v2.css": "c498b9fbb17f09c3fa7cae53a6dadb06722dc9da3c0f2e080967aaf3606a1f44",
     "passkeys-v1.js": "0e680bd5de574d07a0f728104ec11a962fdef5c0fc81e0849cf1ba5ed4acc2e5",
 }
 _MONTHS: Final = {

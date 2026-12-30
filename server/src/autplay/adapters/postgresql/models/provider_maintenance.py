@@ -63,12 +63,16 @@ class ProviderMaintenanceRow(Base):
             "AND storage_key IS NULL AND claim_id=execution_id) OR "
             "(action='UPLOAD_CLEANUP' AND provider_execution_id IS NULL "
             "AND orphan_claim_id IS NULL AND upload_claim_id IS NOT NULL "
-            "AND upload_claim_id=claim_id AND storage_key IS NOT NULL)",
+            "AND upload_claim_id=claim_id AND storage_key IS NOT NULL) OR "
+            "(action='INTEGRITY' AND provider_execution_id IS NULL "
+            "AND orphan_claim_id IS NULL AND upload_claim_id IS NULL "
+            "AND storage_key IS NULL AND claim_id<>execution_id)",
             name="provider_maintenance_target_check",
         ),
         CheckConstraint(
             "singleton_id=1 AND action IN "
-            "('CLEANUP','SCRATCH','ORPHAN_OBJECT','ORPHAN_MISSING','INVENTORY','UPLOAD_CLEANUP') "
+            "('CLEANUP','SCRATCH','ORPHAN_OBJECT','ORPHAN_MISSING','INVENTORY',"
+            "'UPLOAD_CLEANUP','INTEGRITY') "
             "AND state IN ('PREPARED','RUNNING','CLOSED')",
             name="provider_maintenance_state_check",
         ),

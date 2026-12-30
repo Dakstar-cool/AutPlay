@@ -7,20 +7,27 @@
 <header class="page-heading jobs-heading">
   <div>
     <h1>{{ t(page_title_key) }}</h1>
-    <p class="page-summary">{{ t(page_intro_key) }}</p>
+    {% if operation is not defined %}<p class="page-summary">{{ t(page_intro_key) }}</p>{% endif %}
   </div>
   <div class="jobs-controls" aria-label="{{ t('job_controls') }}">
     <a class="button secondary compact-button" href="/admin/job-queue?lang={{ locale }}">{{ t("component_job_queue") }}</a>
+    {% if operation is defined %}
+    <a class="button secondary compact-button" href="/admin/jobs?lang={{ locale }}">{{ t("jobs_title") }}</a>
+    {% else %}
+    {% if has_attention %}<a class="button secondary compact-button" href="#job-attention">{{ t("jobs_fix_attention_link") }}</a>{% endif %}
     <a class="button secondary compact-button" href="{{ hide_url }}">{{ t("job_show_done" if hide_completed else "job_hide_done") }}</a>
     {% if show_history|default(false) %}<a class="button secondary compact-button" href="/admin/acquisition?lang={{ locale }}#automatic-download-history">{{ t("acquisition_history_title") }}</a>{% endif %}
     <a class="button secondary compact-button" href="/admin/imports?lang={{ locale }}">{{ t("imports_title") }}</a>
     {% if live %}<span class="live-indicator"><span aria-hidden="true"></span>{{ t("live_short") }}</span>{% endif %}
     <a class="button secondary compact-button" href="{{ refresh_url }}">{{ t("refresh_now") }}</a>
     <a class="button secondary compact-button" href="{{ live_toggle_url }}">{{ t("stop_live_refresh") if live else t("start_live_refresh") }}</a>
+    {% endif %}
   </div>
 </header>
 
-{% if applied|default("") in ("retry", "cancel") %}<p class="notice" role="status">{{ t("job_applied_" ~ applied) }}</p>{% endif %}
+{% if operation is defined %}
+{% include "job_operation.html" %}
+{% else %}
 <section class="jobs-overview" aria-labelledby="job-summary-title">
   <h2 class="visually-hidden" id="job-summary-title">{{ t("job_statistics") }}</h2>
   <div class="job-stats">
@@ -31,9 +38,11 @@
   <div class="jobs-controls">{% for status, count in counts if count %}<span class="pill pill-neutral">{{ t("job_phase_" ~ status) }} · {{ count }}</span>{% endfor %}</div>
   <p class="statistics-scope">{{ t("job_statistics_scope") }}</p>
 </section>
+{% endif %}
 
+{% if operation is not defined or rows %}
 <section aria-labelledby="job-list-title">
-  <div class="section-heading"><h2 id="job-list-title">{{ t("recent_jobs") }}</h2></div>
+  <div class="section-heading"><h2 id="job-list-title">{{ t("nav_jobs" if operation is defined else "recent_jobs") }}</h2></div>
   {% if rows %}
   {% if live and selectable %}<p class="page-summary">{{ t("job_live_hint") }}</p>{% endif %}
   {% if allow_selection %}
@@ -43,12 +52,12 @@
     <p class="page-summary">{{ t("job_select_hint") }} <a href="#job-commands">{{ t("job_go_actions") }}</a></p>
   {% endif %}
   {% for group, group_rows in groups if group_rows %}
-  <div class="section-heading"><h3>{{ t("job_group_" ~ group) }} · {{ group_rows|length }}</h3></div>
+  <div class="section-heading"><h3{% if group == "attention" %} id="job-attention" tabindex="-1"{% endif %}>{{ t("job_group_" ~ group) }} · {{ group_rows|length }}</h3></div>
   <div class="job-list">
   {% for row in group_rows %}
     <article class="job-card job-card-{{ row.tone }}">
       <div class="job-card-heading">
-        <div class="job-kind-line"><code>P{{ row.tier }}</code><strong>{{ t(row.title) }}</strong>{% if row.id %}<code>#{{ row.id[-8:] }}</code>{% endif %}</div>
+        <div class="job-kind-line"><code>P{{ row.tier }}</code><strong>{{ t(row.title) }}</strong>{% if row.id or operation is defined %}<code>#{{ row.short_id }}</code>{% endif %}</div>
         <span class="pill pill-{{ row.tone }}">{{ t("job_phase_" ~ row.status) }}</span>
       </div>
       <div class="job-progress">
@@ -67,10 +76,12 @@
         {% if row.check_at != "—" %}<div><dt>{{ t("job_check") }}</dt><dd>{{ row.check_at }}</dd></div>{% endif %}
         {% if row.eta %}<div><dt>{{ t("job_eta") }}</dt><dd>{{ row.eta }}</dd></div>{% endif %}
         {% if row.reason %}<div><dt>{{ t("reason") }}</dt><dd>{{ t("job_why_" ~ row.reason) }}</dd></div>{% endif %}
+        {% if row.worker_signal and (row.guidance or row.reason == "worker" or operation is defined) %}<div><dt>{{ t("jobs_fix_worker") }}</dt><dd>{{ t("jobs_fix_worker_" ~ row.worker_signal) }}</dd></div>{% endif %}
       </dl>
+      {% if row.guidance %}<p class="page-summary">{{ t(row.guidance) }}</p>{% endif %}
       {% if row.command == "dependency" %}
       <p class="page-summary">{{ t("job_protected") }}</p>
-      {% elif row.command and allow_selection %}
+      {% elif row.command in ("retry", "cancel") and allow_selection %}
       <label><input type="checkbox" name="pick_{{ row.id }}" value="1"> {{ t("job_choose_" ~ row.command) }} · {{ t(row.title) }} #{{ row.id[-8:] }}</label>
       {% endif %}
     </article>
@@ -86,6 +97,7 @@
   {% endif %}
   {% else %}<section class="empty" aria-labelledby="empty-title"><h2 id="empty-title">{{ t("empty_title") }}</h2><p>{{ t("empty_body") }}</p></section>{% endif %}
 </section>
+{% endif %}
 
 {% if next_url %}<nav class="pagination" aria-label="{{ t(page_title_key) }}"><a href="{{ next_url }}">{{ t("next") }}</a></nav>{% endif %}
 {% endblock %}

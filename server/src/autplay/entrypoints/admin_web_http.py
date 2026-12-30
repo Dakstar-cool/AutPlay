@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hmac
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Protocol
@@ -24,12 +26,14 @@ from autplay.adapters.postgresql.readiness import ReadinessResult
 from autplay.application.follow_admin import FollowAdmin
 from autplay.application.follow_policy import FollowPolicy
 from autplay.application.sona_collection import SonaCollectionService
+from autplay.application.vault_integrity_jobs import VaultIntegrityJobs
 from autplay.application.vault_name_jobs import VaultNameJobs
 from autplay.application.web_admin import LoginChallenge
 from autplay.domain.admin_commands import WAITING_JOB_CANCELLED, AdminCommand
 from autplay.domain.admin_views import (
     AdminConfirmationTarget,
     AdminDashboard,
+    AdminJobOperation,
     AdminPage,
     AdminSessionFilters,
     AdminVaultStatus,
@@ -41,6 +45,7 @@ from autplay.domain.web_admin import (
     WebAdminError,
     WebSessionCredentials,
 )
+from autplay.entrypoints.vault_integrity_http import create_integrity_router
 from autplay.runtime.api_diagnostics import STAGES
 from autplay.runtime.api_metrics_peers import ApiMetricsPeers
 from autplay.runtime.diagnostic_history import (
@@ -61,12 +66,13 @@ from autplay.runtime.web_security import (
     require_exact_origin,
     source_rate_key,
 )
-from autplay.web.job_selection import parse_selection, sign_selection
-from autplay.web.maintenance import maintenance_context, maintenance_report
+from autplay.web.job_selection import parse_selection, sign_selection, sign_waiting_job
+from autplay.web.maintenance import connection_errors, maintenance_context, maintenance_report
 from autplay.web.presentation import (
     NavigationItem,
     api_traffic_context,
     dashboard_context,
+    job_operation_context,
     job_queue_context,
     job_title_key,
     jobs_context,
@@ -110,6 +116,7 @@ class AdminCommandsHttp(Protocol):
     def cancel_enrollment_invitation(self, command: AdminCommand) -> dict[str, object]: ...
     def job_selection(self, command: AdminCommand) -> dict[str, object]: ...
     def cancel_waiting_job(self, command: AdminCommand) -> dict[str, object]: ...
+    def job_operation(self, actor: WebActor, operation_id: UUID) -> AdminJobOperation | None: ...
     def revoke_android_device(self, command: AdminCommand) -> dict[str, object]: ...
     def revoke_android_session(self, command: AdminCommand) -> dict[str, object]: ...
 
@@ -275,6 +282,7 @@ def create_admin_web_router(
     sona_collection: SonaCollectionService | None = None,
     follow_admin: FollowAdmin | None = None,
     name_jobs: VaultNameJobs | None = None,
+    integrity_jobs: VaultIntegrityJobs | None = None,
     device_admission: DeviceAdmissionWebHttp | None = None,
     passkeys_enabled: bool = False,
     users_enabled: bool = False,
@@ -608,6 +616,10 @@ def create_admin_web_router(
         actor = authenticated.actor
         if actor.role is not AccountRole.OWNER:
             value = error("forbidden", 403)
+        elif len(request.query_params.getlist("days")) > 1 or request.query_params.get(
+            "days", "7"
+        ) not in {"7", "30"}:
+            value = error("invalid_request", 400)
         elif head:
             value = apply_admin_security_headers(
                 Response(media_type="application/json" if download else "text/html")
@@ -634,8 +646,24 @@ def create_admin_web_router(
                 component=status.component if status else None,
                 vault_low_disk_bytes=vault_low_disk_bytes,
             )
+            days = int(request.query_params.get("days", "7"))
+            history = None
+            recent = None
+            if diagnostic_store is not None and snapshot is not None:
+                with suppress(SQLAlchemyError):
+                    history = connection_errors(diagnostic_store, days)
+            if integrity_jobs is not None and snapshot is not None:
+                with suppress(SQLAlchemyError):
+                    recent = integrity_jobs.recent(actor)
             if download:
-                value = apply_admin_security_headers(JSONResponse(report.download()))
+                document = report.download()
+                if diagnostic_store is not None:
+                    document["connection_errors"] = history
+                if integrity_jobs is not None:
+                    document["vault_operations"] = (
+                        [job.summary() for job in recent] if recent is not None else None
+                    )
+                value = apply_admin_security_headers(JSONResponse(document))
             else:
                 locale = resolve_locale(
                     request.query_params.get("lang"), request.headers.get("accept-language")
@@ -646,6 +674,15 @@ def create_admin_web_router(
                         request,
                         authenticated=True,
                         navigation=admin_navigation("maintenance", actor),
+                        days=days,
+                        history=history,
+                        history_enabled=diagnostic_store is not None,
+                        recent=recent,
+                        integrity_enabled=integrity_jobs is not None,
+                        language_url=(
+                            "/admin/maintenance?lang="
+                            f"{'en' if locale == 'ru' else 'ru'}&days={days}"
+                        ),
                         **maintenance_context(
                             report, locale=locale, history_enabled=diagnostic_store is not None
                         ),
@@ -799,6 +836,14 @@ def create_admin_web_router(
             target = views.confirmation(authenticated.actor, action, target_id)
         except WebAdminError:
             return error("forbidden", 403)
+        operation_id = uuid4()
+        job_proof = None
+        if action == "job":
+            if target.job_version is None:
+                return error("forbidden", 403)
+            job_proof = sign_waiting_job(
+                source_secret, authenticated.actor, operation_id, target_id, target.job_version
+            )
         value = response(
             render(
                 "confirm.html",
@@ -816,7 +861,9 @@ def create_admin_web_router(
                 confirm_label_key=label_key,
                 action_url=f"/admin/confirm/{action}/{target_id}",
                 csrf_token=encode_request_integrity_token(authenticated.csrf),
-                operation_id=str(uuid4()),
+                operation_id=str(operation_id),
+                job_version=target.job_version,
+                job_proof=job_proof,
                 target_name=target.label,
                 target_detail=target.detail,
                 target_name_label=(
@@ -841,15 +888,31 @@ def create_admin_web_router(
             cookies.set_session(value, authenticated.rotated_bearer.decode(), max_age=1800)
         return value
 
+    def job_outcome_unknown(request: Request, operation_id: UUID) -> Response:
+        value = response(
+            render(
+                "job_selection.html",
+                request,
+                problem="jobs_fix_unknown",
+                operation_id=operation_id,
+            ),
+            503,
+        )
+        value.headers["Retry-After"] = "3"
+        return value
+
     @router.post("/confirm/{action}/{target_id}")
     async def confirmation_post(action: str, target_id: UUID, request: Request) -> Response:
         try:
             receipt_action, _, redirect_url = confirmation_details(action)
             require_exact_origin(request.scope, origin)
+            fields = {"csrf_token", "operation_id", "target", "reason_code"}
+            if action == "job":
+                fields.update(("job_version", "proof"))
             form = parse_urlencoded_form(
                 request.headers.get("content-type"),
                 await request.body(),
-                allowed_fields=frozenset({"csrf_token", "operation_id", "target", "reason_code"}),
+                allowed_fields=frozenset(fields),
             )
             operation_id = UUID(form["operation_id"])
             if UUID(form["target"]) != target_id or not 1 <= len(form["reason_code"]) <= 64:
@@ -884,13 +947,37 @@ def create_admin_web_router(
             web.validate_csrf(
                 actor, decode_request_integrity_token(form["csrf_token"]), operation_id
             )
+            job_version = None
+            if action == "job":
+                job_version = int(form["job_version"])
+                if (
+                    actor.role not in (AccountRole.OWNER, AccountRole.ADMIN)
+                    or form["reason_code"] != "admin_web_confirmation"
+                    or not form["proof"].isascii()
+                    or not hmac.compare_digest(
+                        form["proof"],
+                        sign_waiting_job(
+                            source_secret, actor, operation_id, target_id, job_version
+                        ),
+                    )
+                ):
+                    return error("forbidden", 403)
             command = AdminCommand(
-                actor, operation_id, target_id, request_hash, form["reason_code"]
+                actor,
+                operation_id,
+                target_id,
+                request_hash,
+                form["reason_code"],
+                expected_job_version=job_version,
             )
             if action == "invitation":
                 commands.cancel_enrollment_invitation(command)
             elif action == "job":
-                await run_in_threadpool(commands.cancel_waiting_job, command)
+                try:
+                    await run_in_threadpool(commands.cancel_waiting_job, command)
+                except SQLAlchemyError:
+                    return job_outcome_unknown(request, operation_id)
+                redirect_url += f"&operation={operation_id}"
             elif action == "device":
                 commands.revoke_android_device(command)
             elif action == "session":
@@ -1506,6 +1593,18 @@ def create_admin_web_router(
             return error("trusted_device_unavailable", 403)
         return admission_redirect(request, "/admin/trusted-devices")
 
+    if integrity_jobs is not None:
+        router.include_router(
+            create_integrity_router(
+                web=web,
+                jobs=integrity_jobs,
+                origin=origin,
+                secret=source_secret,
+                render=render,
+                navigation=admin_navigation,
+            )
+        )
+
     @router.get("/vault")
     def vault_page(request: Request) -> Response:
         locale = resolve_locale(
@@ -1549,6 +1648,8 @@ def create_admin_web_router(
                 request,
                 authenticated=True,
                 navigation=admin_navigation("vault", authenticated.actor),
+                integrity_enabled=integrity_jobs is not None
+                and authenticated.actor.role is AccountRole.OWNER,
                 **context,
             ),
             200 if isinstance(status, AdminVaultStatus) else 503,
@@ -1563,8 +1664,10 @@ def create_admin_web_router(
     async def job_selection(request: Request) -> Response:
         try:
             require_exact_origin(request.scope, origin)
-            authenticated = web.authenticate(
-                request.cookies.get(cookies.session_name, "").encode(), mutation=True
+            authenticated = await run_in_threadpool(
+                web.authenticate,
+                request.cookies.get(cookies.session_name, "").encode(),
+                mutation=True,
             )
             actor = authenticated.actor
             if actor.role not in (AccountRole.OWNER, AccountRole.ADMIN):
@@ -1572,12 +1675,18 @@ def create_admin_web_router(
             command, csrf = parse_selection(
                 request.headers.get("content-type"), await request.body(), actor, source_secret
             )
-            web.validate_csrf(actor, csrf, command.operation_id)
-            result = await run_in_threadpool(commands.job_selection, command)
+            await run_in_threadpool(web.validate_csrf, actor, csrf, command.operation_id)
             selection = command.selection
             assert selection is not None
+            try:
+                result = await run_in_threadpool(commands.job_selection, command)
+            except SQLAlchemyError:
+                if selection.digest is None:
+                    raise
+                return job_outcome_unknown(request, command.operation_id)
             if selection.digest is None:
                 digest = str(result["digest"])
+                targets = result.get("targets")
                 return response(
                     render(
                         "job_selection.html",
@@ -1588,6 +1697,9 @@ def create_admin_web_router(
                         operation_id=command.operation_id,
                         selection=selection,
                         counts=result,
+                        targets=[(job_title_key(kind), suffix) for kind, suffix in targets]
+                        if isinstance(targets, list)
+                        else [],
                         proof=sign_selection(
                             source_secret, actor, command.operation_id, selection, digest
                         ),
@@ -1598,7 +1710,7 @@ def create_admin_web_router(
             )
             return apply_admin_security_headers(
                 RedirectResponse(
-                    "/admin/jobs?" + urlencode({"lang": locale, "applied": selection.mode}),
+                    f"/admin/jobs/operations/{command.operation_id}?lang={locale}",
                     status_code=303,
                 )
             )
@@ -1610,6 +1722,43 @@ def create_admin_web_router(
             return error("forbidden", 403)
         except SQLAlchemyError:
             return error("database_unavailable", 503, retry_after=3)
+
+    @router.get("/jobs/operations/{operation_id}")
+    def job_operation(operation_id: UUID, request: Request) -> Response:
+        try:
+            authenticated = web.authenticate_safe_get(
+                request.cookies.get(cookies.session_name, "").encode()
+            )
+            actor = authenticated.actor
+            if actor.role not in (AccountRole.OWNER, AccountRole.ADMIN):
+                return error("forbidden", 403)
+            result = commands.job_operation(actor, operation_id)
+        except WebAdminError:
+            return error("forbidden", 403)
+        except SQLAlchemyError:
+            return job_outcome_unknown(request, operation_id)
+        locale = resolve_locale(
+            request.query_params.get("lang"), request.headers.get("accept-language")
+        )
+        context = jobs_context(AdminPage(result.jobs if result else (), None), locale=locale)
+        context.update(
+            operation=job_operation_context(result, locale=locale),
+            operation_id=operation_id,
+            page_title_key="jobs_fix_status",
+            can_select=False,
+        )
+        value = response(
+            render(
+                "jobs.html",
+                request,
+                authenticated=True,
+                navigation=admin_navigation("jobs", actor),
+                **context,
+            )
+        )
+        if authenticated.rotated_bearer is not None:
+            cookies.set_session(value, authenticated.rotated_bearer.decode(), max_age=1800)
+        return value
 
     @router.get("/{surface}")
     def page(surface: str, request: Request) -> Response:
@@ -1699,13 +1848,19 @@ def create_admin_web_router(
                     context.update(
                         csrf_token=encode_request_integrity_token(authenticated.csrf),
                         operation_id=uuid4(),
-                        applied=request.query_params.get("applied"),
                         show_history=acquisition_enabled and actor.role is AccountRole.OWNER,
                     )
                     template = "jobs.html"
                 elif surface == "job-queue":
                     context = job_queue_context(page_value, locale=locale)
                     context["changed"] = request.query_params.get("changed") == "1"
+                    if "operation" in request.query_params:
+                        operation_id = UUID(request.query_params["operation"])
+                        operation = commands.job_operation(actor, operation_id)
+                        context.update(
+                            operation=job_operation_context(operation, locale=locale),
+                            operation_id=operation_id,
+                        )
                     template = "job_queue.html"
                 else:
                     context = page_context(

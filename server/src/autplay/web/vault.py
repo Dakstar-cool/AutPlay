@@ -55,6 +55,12 @@ def vault_context(
                 "vault_guidance_missing",
             ),
             (
+                "vault_fix_needs_reindex",
+                value.reindex_required,
+                "vault_reason_reindex",
+                "vault_guidance_reindex",
+            ),
+            (
                 "vault_corrupt_replicas",
                 value.corrupt_replicas,
                 "vault_problem_corrupt",
@@ -90,6 +96,7 @@ def vault_context(
     if value.unhealthy_replicas and not any(
         (
             value.missing_replicas,
+            value.reindex_required,
             value.corrupt_replicas,
             value.quarantined_replicas,
         )
@@ -165,16 +172,37 @@ def _issue(item: AdminVaultIssue, locale: str, *, can_acquire: bool) -> dict[str
     reason = vault_error_reason(code)
     scope = item.scope if item.scope in {"upload", "object", "replica"} else "unknown"
     state = (
-        item.state if item.state in {"FAILED", "QUARANTINED", "MISSING", "CORRUPT"} else "UNKNOWN"
+        item.state
+        if item.state in {"FAILED", "QUARANTINED", "MISSING", "CORRUPT", "REINDEX_REQUIRED"}
+        else "UNKNOWN"
     )
     if scope == "replica":
-        reason = {"MISSING": "missing", "CORRUPT": "integrity"}.get(state, "unknown")
+        reason = {"MISSING": "missing", "CORRUPT": "integrity", "REINDEX_REQUIRED": "reindex"}.get(
+            state, "unknown"
+        )
     actions = []
     if reason in {"capacity", "storage"}:
         actions.append(("vault_disk_title", "#vault-disk-status"))
     if reason in {"timeout", "internal", "pending", "unknown"}:
-        actions.append(("nav_jobs", f"/admin/jobs?lang={locale}"))
+        actions.append(("nav_jobs", f"/admin/jobs?lang={locale}&hide=1"))
+        if reason in {"timeout", "pending"}:
+            actions.append(("component_job_queue", f"/admin/job-queue?lang={locale}"))
         actions.append(("nav_audit", f"/admin/audit?lang={locale}"))
+    # Agent downloads are separate from Vault uploads. A Vault issue has no
+    # acquisition queue ID, so never guess a target or issue a retry here.
+    check_source = (
+        can_acquire
+        and scope == "upload"
+        and state == "FAILED"
+        and reason in {"expired", "interrupted", "missing", "authorization"}
+    )
+    if check_source:
+        actions.append(
+            (
+                "acquisition_dashboard_title",
+                f"/admin/acquisition?lang={locale}#acquisition-dashboard-title",
+            )
+        )
     uploads = []
     for case in item.uploads:
         query = urlencode({"lang": locale, "track_artist": case.artist, "track_title": case.title})
@@ -197,6 +225,7 @@ def _issue(item: AdminVaultIssue, locale: str, *, can_acquire: bool) -> dict[str
         "state_key": f"vault_state_{state.lower()}",
         "reason_key": f"vault_reason_{heading}",
         "actions": actions,
+        "check_source": check_source,
         "uploads": uploads,
         "guidance_key": f"vault_guidance_{reason}",
         "code": code if code != "vault_error_unknown" else None,

@@ -118,5 +118,5 @@ def test_complete_mapping_definition_fingerprint() -> None:
     )
     fingerprint = hashlib.sha256("\n".join(statements).encode()).hexdigest()
 
-    # 0101 distinguishes web deletion decisions from device evidence.
-    assert fingerprint == "05a53d60b2a767332fa3e5129dda79f42cd51e03c80477ebd8a5775adf535fb9"
+    # 0102 admits job-backed integrity checks in the existing maintenance slot.
+    assert fingerprint == "7c75c610312cec4afc6642a13110e308dc8ed738185f8e8d313782a9cf547880"

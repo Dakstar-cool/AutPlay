@@ -798,3 +798,27 @@ def test_device_v2_switch_defaults_off_and_uses_the_existing_api_env_prefix() ->
     assert not settings.account_recovery_enabled
     assert not settings.account_deletion_enabled
     assert "device_compatibility_v2_enabled" not in WorkerSettings.model_fields
+
+
+def test_vault_recovery_source_must_be_separate_and_absolute(tmp_path: Path) -> None:
+    root = tmp_path / "current"
+    replica = tmp_path / "snapshot"
+    env = {
+        "AUTPLAY_VAULT_ROOT": str(root),
+        "AUTPLAY_VAULT_REPLICA_ROOT": str(replica),
+        "AUTPLAY_DATABASE_URL": DATABASE_URL,
+    }
+    worker = load_worker_settings(environ=env)
+    api = load_api_settings(
+        environ=env,
+        overrides={
+            "auth_signing_secret": AUTH_SECRET,
+            "public_access_source_hmac_secret": PUBLIC_SOURCE_SECRET,
+        },
+    )
+    assert api.vault_replica_root == worker.vault_replica_root == replica
+    assert str(replica) not in repr(worker)
+    assert not replica.exists()
+    for path in (root, root / "nested", tmp_path, Path("relative"), replica / ".." / "other"):
+        with pytest.raises(SettingsLoadError):
+            load_worker_settings(environ={**env, "AUTPLAY_VAULT_REPLICA_ROOT": str(path)})

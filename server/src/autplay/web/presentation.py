@@ -16,6 +16,7 @@ from autplay.domain.admin_views import (
     AdminImportItem,
     AdminInvitationItem,
     AdminJobItem,
+    AdminJobOperation,
     AdminPage,
     AdminReviewItem,
     AdminSessionFilters,
@@ -224,6 +225,7 @@ def dashboard_context(
         storage = dashboard.vault
         problems = (
             ("vault_missing_replicas", storage.missing_replicas),
+            ("vault_fix_needs_reindex", storage.reindex_required),
             ("vault_corrupt_replicas", storage.corrupt_replicas),
             ("vault_quarantined_replicas", storage.quarantined_replicas),
             ("vault_quarantined", storage.quarantined_objects),
@@ -235,7 +237,7 @@ def dashboard_context(
             for label, count in problems
             if count
         )
-        if storage.unhealthy_replicas and not any(count for _, count in problems[:3]):
+        if storage.unhealthy_replicas and not any(count for _, count in problems[:4]):
             details = (
                 {
                     "label": "vault_unhealthy",
@@ -316,6 +318,7 @@ def job_title_key(kind: str) -> str:
         "music.playlist.artist": "queue_kind_playlist_artist",
         "music.playlist.plan": "queue_kind_playlist_plan",
         "vault.ingest": "queue_kind_vault_ingest",
+        "vault.integrity": "vault_fix_title",
         "library.import": "queue_kind_library_import",
         "audio.standard_analysis": "queue_kind_audio_analysis",
         "discovery.acquire": "queue_kind_music_download",
@@ -561,6 +564,33 @@ def _session_filter_controls(filters: AdminSessionFilters) -> tuple[dict[str, ob
     )
 
 
+def job_operation_context(operation: AdminJobOperation | None, *, locale: str) -> dict[str, object]:
+    if operation is None:
+        return {"message": "jobs_fix_unknown"}
+    expected = "COMPLETED" if operation.mode == "retry" else "CANCELLED"
+    if len(operation.jobs) != operation.applied:
+        message = "jobs_fix_incomplete"
+    elif all(job.state == expected for job in operation.jobs):
+        message = f"jobs_fix_{operation.mode}_done"
+    elif any(
+        job.state in ("FAILED", "PAUSED")
+        or (job.state in ("COMPLETED", "CANCELLED") and job.state != expected)
+        or job.reason in ("lease", "stalled")
+        for job in operation.jobs
+    ):
+        message = "jobs_fix_attention"
+    else:
+        message = "jobs_fix_pending"
+    return {
+        "message": message,
+        "title": f"jobs_fix_command_{operation.mode}",
+        "accepted": format_datetime(operation.accepted_at, locale, seconds=True),
+        "checked": format_datetime(operation.checked_at, locale, seconds=True),
+        "selected": format_count(operation.selected, locale),
+        "applied": format_count(operation.applied, locale),
+    }
+
+
 def jobs_context(
     page: AdminPage, *, locale: str, live: bool = False, hide_completed: bool = False
 ) -> dict[str, object]:
@@ -576,7 +606,7 @@ def jobs_context(
     summary = (
         {
             "label": "jobs_active",
-            "value": format_count(states.count("RUNNING"), locale),
+            "value": format_count(sum(row["status"] == "active" for row in rows), locale),
             "tone": "active",
         },
         {
@@ -607,7 +637,16 @@ def jobs_context(
     )
     suffix = "&hide=1" if hide_completed else ""
     groups = ("playback", "manual", "automatic", "maintenance", "attention")
-    statuses = ("active", "ready", "deferred", "paused", "failed", "completed", "cancelled")
+    statuses = (
+        "active",
+        "ready",
+        "deferred",
+        "paused",
+        "failed",
+        "completed",
+        "cancelling",
+        "cancelled",
+    )
     return {
         "page_title_key": "jobs_title",
         "page_intro_key": "jobs_intro",
@@ -615,7 +654,8 @@ def jobs_context(
         "summary": summary,
         "groups": [(key, [r for r in rows if r["group"] == key]) for key in groups],
         "counts": [(key, sum(r["status"] == key for r in rows)) for key in statuses],
-        "can_select": any(item.command for item in items) and not live,
+        "can_select": any(item.command in ("retry", "cancel") for item in items) and not live,
+        "has_attention": any(item.group == "attention" for item in items),
         "hide_completed": hide_completed,
         "hide_url": f"/admin/jobs?lang={locale}"
         + ("" if hide_completed else "&hide=1")
@@ -662,6 +702,7 @@ def status_context(value: object, surface: str, *, locale: str) -> dict[str, obj
                 {"label": "vault_replicas", "value": value.available_replicas},
                 {"label": "vault_unhealthy", "value": value.unhealthy_replicas},
                 {"label": "vault_missing_replicas", "value": value.missing_replicas},
+                {"label": "vault_fix_needs_reindex", "value": value.reindex_required},
                 {"label": "vault_corrupt_replicas", "value": value.corrupt_replicas},
                 {"label": "vault_quarantined_replicas", "value": value.quarantined_replicas},
                 {"label": "uploads_open", "value": value.uploads_open},
@@ -790,6 +831,17 @@ def _duration(seconds: int | None) -> str:
 
 def _job_row(item: AdminJobItem, *, locale: str) -> dict[str, object]:
     state = item.state.upper()
+    guidance = None
+    if item.command == "blocked":
+        guidance = "jobs_fix_blocked"
+    elif state == "RUNNING" and item.reason in ("lease", "stalled"):
+        guidance = f"jobs_fix_{item.reason}"
+    elif item.command == "retry":
+        guidance = (
+            "jobs_fix_timeout" if item.reason in ("timeout", "provider") else "jobs_fix_retry"
+        )
+    elif state == "RETRY_WAIT" and item.reason == "resource":
+        guidance = "jobs_fix_resource"
     tone = {
         "RUNNING": "active",
         "COMPLETED": "good",
@@ -829,6 +881,9 @@ def _job_row(item: AdminJobItem, *, locale: str) -> dict[str, object]:
         "check_at": format_datetime(item.check_at, locale),
         "attempts": item.attempts,
         "reason": item.reason,
+        "guidance": guidance,
+        "worker_signal": item.worker_signal,
+        "short_id": str(item.job_id)[-8:],
         "command": item.command,
         "id": str(item.job_id) if item.command else None,
         "state_key": _job_state_key(state),

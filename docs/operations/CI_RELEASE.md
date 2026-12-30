@@ -203,12 +203,15 @@ local finalizer passed.
 ## Admin Web revision after the original 1.1.12 build
 
 Check the head packaged with the approved Sona build. The original `v1.1.12`
-tag uses `0100_diagnostic_history`. Builds with administrative account deletion
-require [0101](../../server/migrations/README.md). Rehearse the migration and a
+tag uses `0100_diagnostic_history`. The first administrative deletion build
+uses `0101_admin_deletion`. Builds with Vault integrity jobs require
+[`0102_vault_integrity`](../../server/migrations/README.md). Rehearse the migration and a
 verified restore in isolation, then stop writers and migrate before starting
 the matching services. Preserve the independent privacy ledger outside the
 database backup. Check readiness and the owner directory with a test account.
-Use a forward fix if an administrative request has already been recorded.
+Observe the existing Vault maintenance reservations and internal I/O budget.
+Use a forward fix if an administrative request or an integrity reservation
+has already been recorded.
 
 ## Upgrading from 1.1.11 to the original 1.1.12 build
 

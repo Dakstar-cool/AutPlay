@@ -14,6 +14,7 @@ class MaintenanceAction(StrEnum):
     ORPHAN_OBJECT = "ORPHAN_OBJECT"
     ORPHAN_MISSING = "ORPHAN_MISSING"
     INVENTORY = "INVENTORY"
+    INTEGRITY = "INTEGRITY"
     UPLOAD_CLEANUP = "UPLOAD_CLEANUP"
 
 
@@ -27,7 +28,14 @@ class MaintenanceTicket:
     storage_key: OpaqueStorageKey | None = None
 
     def __post_init__(self) -> None:
-        if self.action == MaintenanceAction.INVENTORY:
+        if self.action == MaintenanceAction.INTEGRITY:
+            if (
+                self.provider_execution_id is not None
+                or self.storage_key is not None
+                or self.claim_id == self.execution_id
+            ):
+                raise ValueError("maintenance_target_invalid")
+        elif self.action == MaintenanceAction.INVENTORY:
             if (
                 self.provider_execution_id is not None
                 or self.storage_key is not None

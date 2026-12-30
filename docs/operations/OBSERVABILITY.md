@@ -58,6 +58,96 @@ version 1, UTC timestamps, scope labels, fixed check results and numeric counts.
 The response is marked `no-store`. Keep the downloaded file private and review it
 before sharing. The server does not send the report to third parties.
 
+With connection history enabled, select **7 days** or **30 days**. The report
+includes the exact period and daily error counts, and up to ten groups by
+source, stage, reason, HTTP status and client version. The page links to the
+first three groups. `truncated` indicates more groups. The separate
+`vault_operations` list contains up to five recent operations requested by
+this owner, independent of the error period. It includes action, state, time,
+counters, cancellation status and a fixed error code. A null section means the
+corresponding observation failed. Empty lists mean no matching observations.
+
+### Repairing jobs and uploads
+
+Use **Jobs** to inspect the last attempt and worker signal. Preview the
+selection and check the number of eligible jobs. A retry applies only to
+supported failed jobs under the acting account. An expired lease or missing
+worker signal does not establish that the previous process exited. Wait for
+the worker to reconcile outstanding attempts. Cancellation of running work
+takes effect at a safe point. Recheck the operation and the original issue.
+If the response was lost, follow the operation lookup link before submitting
+another request. A pending receipt is not evidence that the request failed.
+
+For failed uploads, check free space, source access and the original failure
+in **Storage**. When acquisition is available, a track link can prefill a
+source search. Selecting a source requires a separate action. An interrupted
+client upload may require sending the file again from the original device.
+For account or device limits, open **Users** and review the affected account
+before ending a session, unlinking a device or restoring access.
+
+## Vault file recovery
+
+Use **Server → Maintenance → Vault checks and recovery** or the link in
+**Storage**. The route `/admin/vault/integrity` requires OWNER. These actions
+cover the server's shared local Vault. They never accept an arbitrary path,
+shell command, uploaded program or external download URL. They do not restore
+accounts, deleted records, the catalog database or a whole server.
+
+### Prepare a recovery source
+
+1. Deploy matching API and CPU worker code with migration
+   `0102_vault_integrity` following the [migration procedure](CI_RELEASE.md#admin-web-revision-after-the-original-1112-build).
+   Verify worker health and the primary Vault mount. Preserve an independent
+   copy before any recovery exercise. Use a disposable environment for drills.
+2. Select a trusted snapshot containing the expected version of the files.
+   Extract or mount only its Vault root, read-only, for the CPU worker.
+   Preserve the original immutable file permissions and layout, including
+   `objects/aa/bb/<sha256>` (first and next two hex digits) and the
+   `staging/` directory. The source must be separate from the live root.
+   Never mount the whole server backup into the API.
+3. Set `AUTPLAY_VAULT_REPLICA_ROOT` to an absolute, non-overlapping directory
+   in both API and worker configurations. The API checks configuration only.
+   The worker needs read access to that mount, write access to the primary
+   Vault and enough space above `AUTPLAY_VAULT_LOW_DISK_BYTES`. Leave the
+   setting unset to disable file recovery. Checks and index updates still work.
+   Scheduled server backups remain independent. Selecting a snapshot, mounting
+   it and verifying its provenance are operator tasks outside AdminWeb.
+
+### Run and verify
+
+1. **Check files** previews the registered objects. On confirmation, the CPU
+   worker checks size and SHA-256. It records missing files, marks a proven
+   damaged local copy corrupt and leaves quarantined files isolated. It does
+   not delete files. A read or mount failure stops the pass. Check the mount
+   first if many files appear missing. Preserve damaged files separately for
+   investigation before any manual replacement.
+2. **Restore files** previews the missing candidates and their total size.
+   The worker verifies source bytes, checks space, stages a new file, checks
+   authorization again and publishes without overwriting an existing file.
+   If a source file is absent or mismatched, other eligible files can still
+   be restored. Inspect the counters even on failure. A source mount error,
+   low space or a changed target stops the operation. Correct the cause,
+   check the files again and prepare a fresh plan.
+3. **Update index** verifies eligible bytes again and repairs missing or stale
+   local replica records for known committed objects. A restored file only
+   becomes available through this step. Unknown objects are never imported.
+4. **Check again** and verify that the counts for missing, damaged, unavailable
+   and pending index entries match expectations. Confirm playback from an
+   authorized client during acceptance. Retain the diagnostic report. Unmount
+   the source only after the operation is finished and remove its configuration
+   when no longer needed.
+
+The plan is signed for the owner's session. An outdated plan must be reopened.
+The normal CPU queue tracks progress and the isolated worker holds the durable
+maintenance reservation until exit is confirmed. The operation page refreshes
+while visible. A stop request targets the selected job and keeps completed
+changes. After a lost response use the lookup link or recent history. A fresh
+scan can rediscover files published just before an interruption. If exit is
+unconfirmed, verify process ownership through the operator channel and keep the
+reservation intact. Do not retry by clearing the reservation. A schema downgrade
+refuses unfinished integrity jobs and retained integrity reservations, including
+closed execution evidence. Use the approved recovery procedure for that build.
+
 ## Investigating a connection error
 
 Select **Investigate error** from the overview or open a result in connection

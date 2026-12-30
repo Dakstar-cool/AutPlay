@@ -1,0 +1,9 @@
+{%- if job.cancelling -%}
+  {{ t('vault_fix_stopping') }}
+{%- elif job.error=='replica_unavailable' and job.progress.restored -%}
+  {{ t('vault_fix_partial_label') }}
+{%- elif job.state=='COMPLETED' and job.incomplete -%}
+  {{ t('vault_fix_remaining') }}
+{%- else -%}
+  {{ t('job_state_' ~ job.state|lower) }}
+{%- endif -%}

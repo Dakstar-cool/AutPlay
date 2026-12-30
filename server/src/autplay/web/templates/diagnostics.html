@@ -56,18 +56,22 @@
     'identity': ('nav_connection_requests',), 'forbidden': ('nav_users', 'nav_audit'),
     'tls': ('nav_connection_requests',), 'dns': ('nav_connection_requests',),
     'unreachable': ('nav_connection_requests', 'nav_dashboard'),
-    'data_limit': ('nav_vault',), 'reset_required': ('nav_audit',),
-    'timeout': ('nav_dashboard', 'nav_jobs'), 'unavailable': ('nav_dashboard', 'nav_jobs'),
-    'server': ('nav_dashboard', 'nav_jobs', 'nav_audit'), 'rate_limit': ('nav_dashboard',),
+    'reset_required': ('nav_audit',),
+    'timeout': ('nav_maintenance', 'nav_dashboard'), 'unavailable': ('nav_maintenance', 'nav_jobs'),
+    'server': ('nav_maintenance', 'nav_jobs', 'nav_audit'), 'rate_limit': ('nav_dashboard',),
     'conflict': ('nav_audit',)
   }.get(reason, ()) %}
   <section class="section-card" aria-labelledby="diag-help" data-diagnostic-help>
     <h2 id="diag-help">{{ t('diag_help_title') }} · {{ t('api_reason_' ~ reason) }}</h2>
-    <p>{{ t('diag_help_' ~ reason) }}</p>
+    <p>{{ t(('access_fix_' if reason in ('account_limit', 'data_limit') else 'diag_help_') ~ reason) }}</p>
     <div class="jobs-controls">
     {%- for section in navigation -%}
       {%- for item in (section,) + section.children if item.label in tools -%}
+      {%- if reason == 'account_limit' and item.label == 'nav_users' -%}
+      <a class="button secondary compact-button" href="{{ item.href }}?lang={{ locale }}&amp;status=ACTIVE">{{ t('access_fix_active_users') }}</a>
+      {%- else -%}
       <a class="button secondary compact-button" href="{{ item.href }}?lang={{ locale }}">{{ t(item.label) }}</a>
+      {%- endif -%}
       {%- endfor -%}
     {%- endfor -%}
     </div>

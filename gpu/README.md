@@ -11,7 +11,7 @@
 
 When upgrading from 1.1.9 or 1.1.10, rebuild any enabled GPU worker from the same
 revision as Sona. The [database head](../server/migrations/README.md) is
-`0101_admin_deletion` for builds with administrative account deletion. An older image can fail its schema check.
+`0102_vault_integrity` for builds with Vault integrity jobs. An older image can fail its schema check.
 
 This uv project is intentionally separate from `server/`. Its lock, image and imports are not part
 of the API/CPU worker dependency graph. It contains the pinned ONNX Runtime CUDA adapter and actual

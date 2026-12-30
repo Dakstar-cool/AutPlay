@@ -54,6 +54,7 @@ class AdminCommand:
     managed_user_id: UUID | None = None
     expected_account_version: int | None = None
     selection: JobSelection | None = None
+    expected_job_version: int | None = None
 
     def __post_init__(self) -> None:
         if len(self.request_sha256) != 32:
@@ -64,6 +65,10 @@ class AdminCommand:
             type(self.expected_account_version) is not int or self.expected_account_version < 1
         ):
             raise ValueError("expected_account_version must be positive")
+        if self.expected_job_version is not None and (
+            type(self.expected_job_version) is not int or self.expected_job_version < 1
+        ):
+            raise ValueError("expected_job_version must be positive")
 
 
 __all__ = ("AdminCommand",)

@@ -390,7 +390,8 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             row.get_by_role("link", name="Remove from queue").click()
             expect(page.locator("main")).to_contain_text("Fixture Artist · Queue Song")
             page.get_by_role("button", name="Remove from queue").click()
-            page.wait_for_url("**/admin/job-queue?lang=en")
+            page.wait_for_url("**/admin/job-queue?lang=en&operation=*")
+            expect(page.locator("main").get_by_role("status")).to_contain_text("have stopped")
             expect(row).to_have_count(0)
             with sessions() as session:
                 cancelled = session.get(JobRow, queued_job)

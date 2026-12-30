@@ -228,13 +228,21 @@ class RetainedVaultProcess[
 
     def inventory_page(self, command: dict[str, object]) -> tuple[bytes, bytes]:
         """One page exchange under the sole pipe lock, after durable scanner GO."""
+        return self._maintenance_exchange(command, MaintenanceAction.INVENTORY)
+
+    def integrity_exchange(self, command: dict[str, object]) -> tuple[bytes, bytes]:
+        return self._maintenance_exchange(command, MaintenanceAction.INTEGRITY)
+
+    def _maintenance_exchange(
+        self, command: dict[str, object], action: MaintenanceAction
+    ) -> tuple[bytes, bytes]:
         encoded = encode_document(command)
         with self._pipe_lock:
             self.deadline.check()
             with self._lock:
                 if (
                     not isinstance(self.ticket, MaintenanceTicket)
-                    or self.ticket.action != MaintenanceAction.INVENTORY
+                    or self.ticket.action != action
                     or not self._allowed
                     or not self._go_sent
                 ):

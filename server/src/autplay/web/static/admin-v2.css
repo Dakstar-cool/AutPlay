@@ -490,3 +490,26 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
 .invitation-input button { min-width: 5.5rem; padding-inline: .5rem; }
 [data-diagnostic-help] { margin-top: 1.2rem; }
 [data-diagnostic-help] .jobs-controls:empty { display: none; }
+
+[data-operation-lookup][hidden] { display: none; }
+.vault-period, .vault-operations a { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem 1rem; }
+.vault-period { margin-block: 1rem; }
+.vault-period a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+.vault-period [aria-current] { border-bottom: 2px solid var(--accent); color: var(--text); font-weight: 650; }
+.section-card .vault-operations { margin: 0; padding: 0; border-top: 0; }
+[data-vault-progress] h2 { margin: 0; }
+[data-vault-progress] .status-line + p { color: var(--muted); font-size: .82rem; }
+.vault-operations li { border-top: 1px solid var(--border); }
+.vault-operations a { padding-block: .85rem; justify-content: space-between; }
+.vault-operations span:last-child { color: var(--muted); font-size: .85rem; }
+.vault-counts { grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: .75rem 2rem; }
+[data-vault-result], [data-vault-preview] { overflow-wrap: anywhere; }
+[data-vault-result] progress { display: block; width: 100%; accent-color: var(--accent); }
+[data-vault-progress], [data-vault-preview] .health-metrics, [data-vault-command] { margin-bottom: 1rem; }
+.job-stat span { overflow-wrap: anywhere; }
+@media (max-width: 24rem) {
+  .job-stats { grid-template-columns: minmax(0, 1fr); }
+  .job-card-heading { flex-direction: column; align-items: flex-start; }
+  .job-kind-line { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+  .job-facts div { flex-wrap: wrap; }
+}

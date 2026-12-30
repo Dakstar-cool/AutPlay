@@ -61,6 +61,8 @@ from autplay.application.shared_acquisition import SharedAcquisition
 from autplay.application.sona_collection import SonaCollectionService
 from autplay.application.track_metadata import TrackMetadataService
 from autplay.application.training_consent import TrainingConsentService
+from autplay.application.vault_integrity import VaultIntegrityService
+from autplay.application.vault_integrity_jobs import VaultIntegrityJobs
 from autplay.application.vault_name_jobs import VaultNameJobs
 from autplay.application.web_admin import WebAdminService
 from autplay.domain.auth import Principal
@@ -973,6 +975,15 @@ def create_app(
                 else None,
                 sona_collection=SonaCollectionService(sessionmaker(engine, expire_on_commit=False)),
                 name_jobs=VaultNameJobs(sessionmaker(engine, expire_on_commit=False)),
+                integrity_jobs=VaultIntegrityJobs(
+                    admin_sessions,
+                    VaultIntegrityService(
+                        admin_sessions,
+                        resolved_settings.vault_root,
+                        replica_configured=resolved_settings.vault_replica_root is not None,
+                        controlled=True,
+                    ),
+                ),
                 device_admission=(
                     DeviceAdmissionWebAdapter(pairing) if pairing is not None else None
                 ),

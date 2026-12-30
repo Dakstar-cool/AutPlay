@@ -1,0 +1,8 @@
+<ul class="vault-operations">
+  {% for job in recent %}
+  <li><a href="/admin/vault/integrity?lang={{ locale }}&amp;operation={{ job.operation_id }}">
+    <span><strong>{{ t('vault_fix_' ~ job.action|lower) }}</strong> · {{ format_datetime(job.created_at, true) }}</span>
+    <span>{% include 'vault_integrity_label.html' %}</span>
+  </a></li>
+  {% endfor %}
+</ul>

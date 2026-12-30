@@ -78,6 +78,7 @@ from autplay.application.public_access import cleanup_expired_public_access
 from autplay.application.social import SocialService
 from autplay.application.sync import cleanup_expired_bootstrap_snapshots
 from autplay.application.vault_ingest import VaultIngestHandler
+from autplay.application.vault_integrity_jobs import INTEGRITY
 from autplay.application.vault_name_jobs import NORMALIZE_NAMES, VaultNameJobs
 from autplay.domain.jobs import JobKey, RetryPolicy
 from autplay.domain.privacy_deletion import DeletionEvidenceError
@@ -86,6 +87,7 @@ from autplay.domain.training_consent import TrainingConsentEvidenceError
 from autplay.domain.vault import VaultLimits
 from autplay.entrypoints.ingest_composition import IngestWorkerRuntime
 from autplay.entrypoints.resource_composition import ResourceIoRuntime
+from autplay.entrypoints.vault_integrity import VaultIntegrityHandler
 from autplay.ports.ids import IdGenerator
 from autplay.ports.transactions import JobUnitOfWorkFactory
 from autplay.runtime.discovery_io import DiscoveryIoExecutor
@@ -318,6 +320,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     configure_json_logging(service=SERVICE_NAME, level=runtime_settings.log_level)
     engine = create_runtime_engine(runtime_settings)
     ingest_runtime: IngestWorkerRuntime | None = None
+    integrity: VaultIntegrityHandler | None = None
     provider_runtime: ResourceIoRuntime | None = None
     process_stop = threading.Event()
     result = 0
@@ -432,6 +435,16 @@ def main(arguments: Sequence[str] | None = None) -> int:
             ingest_handler = ingest_runtime.handler
         handlers: dict[JobKey, JobHandler] = dict(vault_ingest_handlers(ingest_handler))
         handlers[NORMALIZE_NAMES] = VaultNameJobs(sessions).run
+        integrity = VaultIntegrityHandler(
+            sessions,
+            runtime_settings.vault_root,
+            replica_root=runtime_settings.vault_replica_root,
+            reserve_bytes=runtime_settings.vault_low_disk_bytes,
+            limits=vault_limits,
+            controlled=not runtime_settings.direct_vault_ingest_enabled,
+            stop_requested=process_stop.is_set,
+        )
+        handlers[INTEGRITY] = integrity
         handlers.update(import_handlers(ImportJobHandler(sessions)))
         handlers.update(standard_analysis_handlers(StandardAnalysisHandler(sessions)))
         if discovery is not None:
@@ -644,6 +657,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
             health_reporter.stop()
         deadline = monotonic() + 5
         try:
+            if integrity is not None:
+                pending += integrity.shutdown(timeout=max(0, deadline - monotonic()))
             if provider_runtime is not None:
                 pending += asyncio.run(
                     provider_runtime.shutdown(timeout=max(0, deadline - monotonic()))

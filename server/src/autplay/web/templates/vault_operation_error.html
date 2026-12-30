@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="panel">
+  <h1>{{ t('vault_fix_blocked') }}</h1>
+  <p role="alert">{{ t('vault_fix_' ~ reason) }}</p>
+  {% if operation %}<a class="button" href="/admin/vault/integrity?lang={{ locale }}&amp;operation={{ operation }}">{{ t('jobs_fix_lookup') }}</a>{% endif %}
+  <a class="button secondary" href="/admin/vault/integrity?lang={{ locale }}">{{ t('vault_fix_title') }}</a>
+</section>
+{% endblock %}

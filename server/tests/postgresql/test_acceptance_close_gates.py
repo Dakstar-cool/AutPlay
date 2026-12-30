@@ -70,7 +70,7 @@ def test_full_head_snapshot_is_restored_after_clean_downgrade_to_base(
     config = database_harness.alembic_config(empty_database_name)
     with subtests.test("single Alembic head"):
         heads = ScriptDirectory.from_config(config).get_heads()
-        assert heads == ["0101_admin_deletion"]
+        assert heads == ["0102_vault_integrity"]
         assert heads == [EXPECTED_MIGRATION_HEAD]
 
     database_harness.upgrade(empty_database_name)

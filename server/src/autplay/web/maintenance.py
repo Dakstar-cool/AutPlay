@@ -7,8 +7,44 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from autplay.domain.admin_views import AdminDashboard, AdminVaultStatus
+from autplay.runtime.api_diagnostics import STAGES
+from autplay.runtime.diagnostic_history import (
+    HISTORY_REASONS,
+    NON_ERRORS,
+    DiagnosticFilter,
+    DiagnosticStore,
+    valid_version,
+)
 
 from .renderer import format_bytes, format_count, format_datetime
+
+
+def connection_errors(store: DiagnosticStore, days: int) -> dict[str, object]:
+    """Keep exact period totals separate from the bounded list of most frequent groups."""
+    report = store.report(DiagnosticFilter(days=days, reason="errors"))
+    groups = [
+        {
+            "source": row.source,
+            "stage": row.stage,
+            "reason": row.reason,
+            "status": row.status,
+            "version": row.version if valid_version(row.version) else "unknown",
+            "events": row.count,
+        }
+        for row in report.rows
+        if row.source in ("api", "android")
+        and row.stage in STAGES
+        and row.reason in HISTORY_REASONS
+        and row.reason not in NON_ERRORS
+    ]
+    return {
+        "days": days,
+        "errors": report.errors,
+        "daily": [{"date": date, "errors": count} for date, _, count in report.daily],
+        "groups": report.groups,
+        "top": groups[:10],
+        "truncated": report.groups > len(groups[:10]),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +86,7 @@ def _vault_check(vault: AdminVaultStatus | None) -> Check:
     counts = {
         "unhealthy_replicas": vault.unhealthy_replicas,
         "missing_replicas": vault.missing_replicas,
+        "reindex_required": vault.reindex_required,
         "corrupt_replicas": vault.corrupt_replicas,
         "quarantined_replicas": vault.quarantined_replicas,
         "quarantined_objects": vault.quarantined_objects,
@@ -143,6 +180,7 @@ _METRICS = {
     "retry_wait": "dashboard_queue_retries",
     "resource_wait": "dashboard_queue_resources",
     "unhealthy_replicas": "vault_unhealthy",
+    "reindex_required": "vault_fix_needs_reindex",
     "missing_replicas": "vault_missing_replicas",
     "corrupt_replicas": "vault_corrupt_replicas",
     "quarantined_replicas": "vault_quarantined_replicas",
