@@ -10,6 +10,8 @@ object PortableAccountWork {
     internal const val ACCOUNT_ID: String = "autplay.portable.account_id"
     internal const val PROFILE_ID: String = "autplay.portable.profile_id"
 
+    internal fun uniqueName(accountId: String, profileId: String?) = "autplay-portable-$accountId-$profileId"
+
     suspend fun enqueue(context: Context, accountId: String, profileId: String): Unit =
         enqueue(context, accountId, profileId, ExistingWorkPolicy.KEEP)
 
@@ -27,6 +29,6 @@ object PortableAccountWork {
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, Duration.ofSeconds(10))
             .addTag("autplay-portable-account-data")
             .build()
-        WorkManager.getInstance(context.applicationContext).enqueueUniqueWork("autplay-portable-$accountId-$profileId", policy, request).await()
+        WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(uniqueName(accountId, profileId), policy, request).await()
     }
 }

@@ -6,6 +6,8 @@ import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.SessionCredentialEnvelope
 import app.autplay.data.security.SessionCredentialEnvelopeCodec
 import app.autplay.data.settings.NonSecretSettingsStore
+import app.autplay.data.settings.VerifiedProfileLogin
+import app.autplay.data.settings.profileBindingKey
 import app.autplay.application.accountrecovery.hasAccountRecoveryPendingRecipient
 import app.autplay.application.selfpairing.hasSelfDevicePairingPendingRecipient
 import java.util.Base64
@@ -35,6 +37,7 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
             if (runCatching { decodePending(pending).isRotation() }.getOrDefault(true)) return@serialized document
         } finally { pending.fill(0) }
         val marker = settings.settings.first()
+        if (marker.activeUserId != null && marker.activeUserId.value != document.accountId) return@serialized null
         if (marker.portableAccountId != null) {
             if (marker.portableAccountId != document.accountId ||
                 marker.pendingPublicId != null && marker.pendingPublicId != document.publicId) return@serialized null
@@ -186,14 +189,17 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
     }
 
     /** A QR-authorized, pinned server binding may supply the encrypted passport without the password. */
-    suspend fun adoptFromAuthenticatedBinding(document: PortableAccountDocument, profile: app.autplay.domain.ServerProfileId, commit: String) =
+    suspend fun adoptFromAuthenticatedBinding(document: PortableAccountDocument, profile: app.autplay.domain.ServerProfileId,
+        commit: String, bindingKey: String) =
         BindingAuthorityWriteGate.serialized {
             val current = settings.settings.first()
             require(current.activeServerProfileId == profile && current.m5Binding?.bindingCommitId == commit &&
-                current.activeUserId?.value == document.accountId) { "ACCOUNT_CONTEXT_CHANGED" }
+                current.activeUserId?.value == document.accountId && current.profileBindingKey() == bindingKey) { "ACCOUNT_CONTEXT_CHANGED" }
             val previous = read()
             require(!credentials.hasPortableAccountPendingEnrollment()) { "ACCOUNT_CONNECTION_OUTCOME_PENDING" }
-            require(previous == null || previous.accountId == document.accountId) { "ACCOUNT_IDENTITY_CONFLICT" }
+            require(previous == null || previous.accountId == document.accountId && previous.publicId == document.publicId) {
+                "ACCOUNT_IDENTITY_CONFLICT"
+            }
             if (previous == null || !java.security.MessageDigest.isEqual(previous.encode(), document.encode())) {
                 val old = readEnvelope()
                 val ancestry = previous?.let { PortableAccountLineage.parse(it, old?.portableAccountLineage) }
@@ -212,7 +218,7 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
                     writeEnvelope(old.copy(portableAccountLineage = PortableAccountLineage(true, it.predecessors).encode(document)))
                 }
             }
-            publishIdentity(document)
+            publishIdentity(document, bindingKey = bindingKey)
         }
 
     /** Downloaded documents become local authority only after the password proves the key. */
@@ -242,14 +248,17 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
         }
     }
 
-    private suspend fun publishIdentity(document: PortableAccountDocument, registrationOrigin: String? = null) {
+    private suspend fun publishIdentity(document: PortableAccountDocument, registrationOrigin: String? = null,
+        bindingKey: String? = null) {
         settings.mutate { latest ->
+            if (bindingKey != null) require(latest.profileBindingKey() == bindingKey) { "ACCOUNT_CONTEXT_CHANGED" }
             require(latest.portableAccountId == null || latest.portableAccountId == document.accountId) { "ACCOUNT_IDENTITY_CONFLICT" }
             require(latest.activeUserId == null || latest.activeUserId.value == document.accountId) { "ACCOUNT_IDENTITY_CONFLICT" }
             if (registrationOrigin != null) {
                 require(!latest.accountSignedOut && latest.activeServerProfileId == null && latest.m5Binding == null) { "ACCOUNT_CONTEXT_CHANGED" }
             }
             latest.copy(portableAccountId = document.accountId, portableAccountKeyThumbprint = document.keyThumbprint,
+                verifiedProfileLogin = bindingKey?.let { VerifiedProfileLogin(document.publicId, it) } ?: latest.verifiedProfileLogin,
                 pendingPublicId = document.publicId, onboardingRegistrationOrigin = registrationOrigin ?: latest.onboardingRegistrationOrigin)
         }
     }

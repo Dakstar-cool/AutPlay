@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -16,6 +17,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -24,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import app.autplay.R
 import app.autplay.application.profilepairing.ServerChangeCandidate
 import app.autplay.application.portableaccount.PortableAccountStatus
+import app.autplay.application.portableaccount.ProfileLoadFailure
 import app.autplay.validRestorePassword
 import app.autplay.application.social.normalizeSocialPublicId
 import app.autplay.ui.AccountPasswordField
@@ -52,6 +55,7 @@ internal data class PortableAccountActions(
     val signOutDeferred: suspend (String, CharArray) -> Boolean = { _, _ -> false },
     val openRestore: (() -> Unit)? = null,
     val openRecoveryCode: (() -> Unit)? = null,
+    val refreshProfile: () -> Unit = {},
 )
 
 @Composable
@@ -63,6 +67,7 @@ internal fun PortableAccountCard(
     signOutOrigin: String? = null,
     signOutPending: Boolean = false,
     endSession: (suspend (String, CharArray) -> Boolean)? = null,
+    showLoginInSummary: Boolean = true,
 ) {
     val status = state.status
     // The sign-out and server change dialogs own these failures and retries.
@@ -98,6 +103,9 @@ internal fun PortableAccountCard(
         needsServerPasswordSetup = setupServerPassword,
     )
     val buttonSize = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+    if (state.bound && !status.pendingEnrollment && status.profileFailure != null) {
+        ProfileLoadWarning(status.profileFailure, status.refreshing, status.busy, actions.refreshProfile)
+    }
     PreferenceSection(
         title = stringResource(R.string.portable_account_title),
         icon = AutPlayIcon.Profile,
@@ -105,6 +113,7 @@ internal fun PortableAccountCard(
             status.pendingEnrollment -> null
             status.recoveryUnsaved -> stringResource(R.string.profile_recovery_required)
             setupServerPassword -> stringResource(R.string.account_setup_sign_in)
+            !showLoginInSummary -> null
             knownLogin != null -> "@$knownLogin"
             state.bound -> serverAccountLabel ?: stringResource(R.string.profile_connection_connected)
             !state.trustedServer -> stringResource(R.string.portable_account_summary)
@@ -158,7 +167,8 @@ internal fun PortableAccountCard(
                     modifier = buttonSize) { Text(stringResource(R.string.profile_retry)) }
             } else if (needsPassword) {
                 if (setupServerPassword) Text(stringResource(R.string.account_setup_sign_in_hint))
-                OutlinedTextField(value = login, onValueChange = { login = it.take(24) }, enabled = !working && knownLogin == null,
+                if (showLoginInSummary || !setupServerPassword) OutlinedTextField(
+                    value = login, onValueChange = { login = it.take(24) }, enabled = !working && knownLogin == null,
                     label = { Text(stringResource(R.string.portable_account_login)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 AccountPasswordField(value = password, onValueChange = { password = it },
                     label = R.string.portable_account_password, enabled = !working, modifier = Modifier.fillMaxWidth())
@@ -209,6 +219,30 @@ internal fun PortableAccountCard(
                     else -> if (status.pendingEnrollment) null else R.string.portable_account_operation_failed
                 }
                 if (message != null) Text(stringResource(message), color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProfileLoadWarning(failure: ProfileLoadFailure, refreshing: Boolean, busy: Boolean, retry: () -> Unit) {
+    val message = when (failure) {
+        ProfileLoadFailure.TEMPORARY -> R.string.account_profile_delayed
+        ProfileLoadFailure.SESSION_REQUIRED -> R.string.account_profile_session
+        ProfileLoadFailure.DENIED -> R.string.account_profile_denied
+        ProfileLoadFailure.OWNER_MISMATCH -> R.string.account_profile_mismatch
+        ProfileLoadFailure.INVALID_RESPONSE -> R.string.account_profile_invalid
+        ProfileLoadFailure.TRUST -> R.string.account_profile_trust
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(stringResource(if (refreshing) R.string.account_profile_refreshing else message),
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        if (failure == ProfileLoadFailure.TEMPORARY || failure == ProfileLoadFailure.INVALID_RESPONSE) {
+            OutlinedButton(onClick = retry, enabled = !refreshing && !busy,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("account-profile-refresh")) {
+                Text(stringResource(R.string.account_profile_refresh))
             }
         }
     }

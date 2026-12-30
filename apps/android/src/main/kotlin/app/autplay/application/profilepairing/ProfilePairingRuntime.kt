@@ -27,6 +27,7 @@ import app.autplay.data.settings.AccountRecoverySetupCheckpoint
 import app.autplay.data.settings.M5TrustEvidence
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.NonSecretSettingsStore
+import app.autplay.data.settings.profileBindingKey
 import app.autplay.data.settings.signedInDeviceKeyScope
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
@@ -177,10 +178,13 @@ class ProfilePairingRuntime(
         return eligible && state.pendingLifecycle == null && current.matchesSession(source, session)
     }
 
-    private fun NonSecretSettings.matchesSession(source: PairingFlowSnapshot, session: String): Boolean {
+    private fun NonSecretSettings.matchesSession(source: PairingFlowSnapshot, session: String): Boolean =
+        m5Binding?.sessionId == session && matchesBinding(source)
+
+    private fun NonSecretSettings.matchesBinding(source: PairingFlowSnapshot): Boolean {
         val checkpoint = m5Binding ?: return false
         return !accountSignedOut && activeServerProfileId == source.serverProfileId &&
-            checkpoint.bindingCommitId == source.bindingCommitId && checkpoint.sessionId == session &&
+            checkpoint.bindingCommitId == source.bindingCommitId && streamBaseUrl == source.streamOrigin &&
             checkpoint.serverInstanceId == source.expectedServerInstanceId &&
             checkpoint.identityEpoch == source.expectedIdentityEpoch &&
             checkpoint.identityThumbprintSha256 == source.expectedIdentityThumbprintSha256 &&
@@ -531,6 +535,36 @@ class ProfilePairingRuntime(
 
     fun retry() = scope.launch { recoverAndRefresh() }
 
+    /** A connectivity change must never replay a pending enrollment or an exchange. */
+    internal suspend fun recoverUnavailableBinding(expectedCommit: String) {
+        val previous = mutableState.value
+        val source = previous.recheckBinding ?: return
+        if (previous.pairing != PairingState.Blocked(PairingFailure.SERVER_UNAVAILABLE) ||
+            source.bindingCommitId != expectedCommit || previous.pendingLifecycle != null) return
+        val snapshot = source.copy(generationId = uuid())
+        val checking = ProfilePairingRuntimeState(
+            pairing = PairingState.ExchangingInvitation(snapshot, recheckingBinding = true), serverLabel = previous.serverLabel,
+        )
+        val session = BindingAuthorityWriteGate.serialized {
+            val current = settings.settings.first()
+            if (!current.matchesBinding(source) || current.profileBindingKey() == null ||
+                current.m5PendingExchangeCheckpoint != null || current.m5AdmissionCheckpoint != null ||
+                credentials.hasPortableAccountPendingEnrollment() || !mutableState.compareAndSet(previous, checking)) {
+                return@serialized null
+            }
+            requireNotNull(current.m5Binding).sessionId
+        } ?: return
+        try {
+            refreshCapabilities(snapshot, session, requireLocalDataChoice = false)
+        } finally {
+            // A lifecycle cancellation should leave a stalled probe eligible for a later retry.
+            if (mutableState.value === checking) withContext(NonCancellable) {
+                val latest = settings.settings.first()
+                mutableState.compareAndSet(checking, if (latest.matchesBinding(source)) previous else ProfilePairingRuntimeState())
+            }
+        }
+    }
+
     suspend fun recoverAndRefresh() {
         var current = settings.settings.first()
         if (!clearPublicPendingAfterDurableBinding(current)) return
@@ -575,29 +609,34 @@ class ProfilePairingRuntime(
                     expectedDeviceId = device, deviceKeyThumbprintSha256 = deviceKeys.publicKeyThumbprintSha256(checkpoint.deviceKeyAlias),
                     operationId = null, bindingCommitId = checkpoint.bindingCommitId,
                 )
+                val bindingKey = current.profileBindingKey() ?: return blocked(PairingFailure.AUTH_ATTENTION_REQUIRED)
+                val latest = settings.settings.first()
+                if (!latest.matchesBinding(snapshot) || latest.profileBindingKey() != bindingKey) return
                 mutableState.value = ProfilePairingRuntimeState(
-                    pairing = PairingState.ExchangingInvitation(snapshot), serverLabel = evidence.serverLabelHint,
+                    pairing = PairingState.ExchangingInvitation(snapshot, recheckingBinding = true), serverLabel = evidence.serverLabelHint,
                 )
-                if (!prepareSession(snapshot, checkpoint.sessionId)) return
+                if (!prepareSession(snapshot, checkpoint.sessionId, bindingKey)) return
                 val renewedCheckpoint = settings.settings.first().m5Binding
-                    ?: return blocked(PairingFailure.AUTH_ATTENTION_REQUIRED)
+                    ?: return
                 if (renewedCheckpoint.bindingCommitId != checkpoint.bindingCommitId ||
                     renewedCheckpoint.sessionFamilyId != checkpoint.sessionFamilyId
-                ) return blocked(PairingFailure.AUTH_ATTENTION_REQUIRED)
+                ) return
                 val pendingMaterialization = runCatching {
                     loadPendingMaterialization(snapshot, renewedCheckpoint)
-                }.getOrElse {
-                    return blocked(PairingFailure.AUTH_ATTENTION_REQUIRED)
+                }.getOrElse { failure ->
+                    if (failure is CancellationException) throw failure
+                    return blockExchange(snapshot, bindingKey, PairingFailure.AUTH_ATTENTION_REQUIRED)
                 }
                 val activeSnapshot = pendingMaterialization?.snapshot ?: snapshot
+                if (!stillRecoveringBinding(snapshot, bindingKey)) return
                 mutableState.value = ProfilePairingRuntimeState(
-                    pairing = PairingState.ExchangingInvitation(activeSnapshot),
+                    pairing = PairingState.ExchangingInvitation(activeSnapshot, recheckingBinding = true),
                     serverLabel = evidence.serverLabelHint,
                 )
                 refreshCapabilities(activeSnapshot, renewedCheckpoint.sessionId, false, retryEstablishedTransport = true)
                 if (
                     pendingMaterialization != null &&
-                    mutableState.value.pairing is PairingState.Connected
+                    (mutableState.value.pairing as? PairingState.Connected)?.snapshot == activeSnapshot
                 ) {
                     applyMaterialization(
                         activeSnapshot,
@@ -606,6 +645,7 @@ class ProfilePairingRuntime(
                 }
             }
             BindingRecoveryResult.NoM5Binding, BindingRecoveryResult.ClearedPartialBinding -> {
+                if (settings.settings.first().m5Binding != null) return
                 firstBindGate.release(FirstBindCeremonyOwner.M5)
                 mutableState.value = ProfilePairingRuntimeState()
             }
@@ -931,12 +971,13 @@ class ProfilePairingRuntime(
     }
 
     fun cancel() {
+        val priorState = mutableState.value
+        if ((priorState.pairing as? PairingState.ExchangingInvitation)?.recheckingBinding == true) return
         if (firstBindGate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) {
             reportSafeError("ACCOUNT_CONNECTION_OUTCOME_PENDING")
             return
         }
         firstBindGate.release(FirstBindCeremonyOwner.M5)
-        val priorState = mutableState.value
         val cancellingSnapshot = when (val pairing = priorState.pairing) {
             is PairingState.CheckingDiscovery -> pairing.snapshot
             is PairingState.AwaitingTrust -> pairing.snapshot
@@ -1485,19 +1526,24 @@ class ProfilePairingRuntime(
         allowRejectedSessionRotation: Boolean = true,
         retryEstablishedTransport: Boolean = false,
     ) {
+        val current = settings.settings.first()
+        val key = current.profileBindingKey() ?: return
+        if (!isCurrentExchange(snapshot) || !current.matchesBinding(snapshot)) return
         registerOrigin(snapshot.serverProfileId, snapshot.apiOrigin)
-        if (!prepareSession(snapshot, sessionId)) return
+        if (!prepareSession(snapshot, sessionId, key)) return
         var response = port.capabilities(snapshot.serverProfileId, snapshot)
         if (retryEstablishedTransport && response is PairingNetworkResult.Failure &&
-            response.code == "server_unavailable" && (response.retryAfterMs ?: 0) <= 2_000) {
+            response.code == "server_unavailable" && (response.retryAfterMs ?: 0) <= 2_000 &&
+            (response.connectionIssue == null || response.isServerUnavailable())) {
             kotlinx.coroutines.delay(maxOf(500, response.retryAfterMs ?: 0))
-            if (!stillRecoveringBinding(snapshot)) return
+            if (!stillRecoveringBinding(snapshot, key)) return
             response = port.capabilities(snapshot.serverProfileId, snapshot)
         }
         when (response) {
             is PairingNetworkResult.Failure -> {
+                if (!stillRecoveringBinding(snapshot, key)) return
                 if (response.code == "authentication_required" && allowRejectedSessionRotation) {
-                    rotateRejectedSession(snapshot, sessionId)?.let { rotated ->
+                    rotateRejectedSession(snapshot, sessionId, key)?.let { rotated ->
                         refreshCapabilities(
                             rotated.snapshot,
                             rotated.sessionId,
@@ -1505,41 +1551,68 @@ class ProfilePairingRuntime(
                             allowRejectedSessionRotation = false,
                         )
                     }
-                } else if (isCurrentExchange(snapshot)) {
-                    blocked(response.code.failure(), response.connectionIssue,
-                        unreachableBinding = if (response.isServerUnavailable()) snapshot else null,
-                        unreachableSessionId = sessionId)
+                } else {
+                    val failure = response.code.failure()
+                    blockExchange(snapshot, key, failure, response.connectionIssue,
+                        sessionId.takeIf { failure == PairingFailure.SERVER_UNAVAILABLE && response.isServerUnavailable() })
                 }
             }
             is PairingNetworkResult.Success -> {
-                if (!isCurrentExchange(snapshot)) {
+                val next = try {
+                    commitCapabilities(snapshot, key, response.value, requireLocalDataChoice)
+                } finally {
                     response.value.signedPayload.fill(0)
-                    return
                 }
-                val current = settings.settings.first()
-                val priorHighWater = current.m5TrustEvidence?.capabilityRevisionHighWater
-                val next = PairingReducer.applyCapabilities(PairingState.ExchangingInvitation(snapshot), snapshot, response.value.state, priorHighWater, System.currentTimeMillis())
-                if (next !is PairingState.Connected) { mutableState.value = mutableState.value.copy(pairing = next); return }
-                settings.mutate { latest -> latest.copy(m5TrustEvidence = latest.m5TrustEvidence?.copy(
-                    capabilitySignedPayloadB64 = Base64.getEncoder().encodeToString(response.value.signedPayload),
-                    capabilityPayloadSha256 = response.value.payloadSha256,
-                    capabilityRevisionHighWater = maxOf(priorHighWater ?: 0, response.value.state.revision),
-                )) }
-                response.value.signedPayload.fill(0)
-                val accountLabel = mutableState.value.accountLabel
-                mutableState.value = ProfilePairingRuntimeState(
-                    pairing = next,
-                    localDataChoiceRequired = requireLocalDataChoice,
-                    canCreateInvitation = "createEnrollmentInvitation" in response.value.state.supportedOperations,
-                    canReenrollTrustedDevice = "reenrollTrustedDevice" in response.value.state.supportedOperations,
-                    serverLabel = current.m5TrustEvidence?.serverLabelHint,
-                    accountLabel = accountLabel,
-                )
+                if (next == null) return
                 firstBindGate.release(FirstBindCeremonyOwner.M5)
                 firstBindGate.release(FirstBindCeremonyOwner.PUBLIC_ACCESS)
                 refreshDeviceList(next)
             }
         }
+    }
+
+    /** Recheck both the durable owner and this attempt. A newer attempt may use the same binding. */
+    private suspend fun commitCapabilities(
+        snapshot: PairingFlowSnapshot,
+        key: String,
+        document: CapabilityDocument,
+        requireLocalDataChoice: Boolean,
+    ): PairingState.Connected? = BindingAuthorityWriteGate.serialized {
+        if (!stillRecoveringBinding(snapshot, key)) return@serialized null
+        var reduced: PairingState? = null
+        settings.mutate { latest ->
+            val evidence = latest.m5TrustEvidence ?: return@mutate latest
+            if (!isCurrentExchange(snapshot) || latest.profileBindingKey() != key) return@mutate latest
+            val result = PairingReducer.applyCapabilities(
+                mutableState.value.pairing, snapshot, document.state, evidence.capabilityRevisionHighWater,
+                System.currentTimeMillis(),
+            )
+            reduced = result
+            if (result !is PairingState.Connected) return@mutate latest
+            latest.copy(m5TrustEvidence = evidence.copy(
+                capabilitySignedPayloadB64 = Base64.getEncoder().encodeToString(document.signedPayload),
+                capabilityPayloadSha256 = document.payloadSha256,
+                capabilityRevisionHighWater = document.state.revision,
+            ))
+        }
+        val next = reduced ?: return@serialized null
+        val saved = settings.settings.first()
+        val previous = mutableState.value
+        if (saved.profileBindingKey() != key ||
+            (previous.pairing as? PairingState.ExchangingInvitation)?.snapshot != snapshot) return@serialized null
+        if (next !is PairingState.Connected) {
+            mutableState.compareAndSet(previous, previous.copy(pairing = next))
+            return@serialized null
+        }
+        val connected = ProfilePairingRuntimeState(
+            pairing = next,
+            localDataChoiceRequired = requireLocalDataChoice,
+            canCreateInvitation = "createEnrollmentInvitation" in document.state.supportedOperations,
+            canReenrollTrustedDevice = "reenrollTrustedDevice" in document.state.supportedOperations,
+            serverLabel = saved.m5TrustEvidence?.serverLabelHint,
+            accountLabel = previous.accountLabel,
+        )
+        next.takeIf { mutableState.compareAndSet(previous, connected) }
     }
 
     private fun refreshDeviceList(connected: PairingState.Connected) {
@@ -1662,22 +1735,39 @@ class ProfilePairingRuntime(
             }
         }
 
-    private suspend fun stillRecoveringBinding(snapshot: PairingFlowSnapshot): Boolean {
+    private suspend fun stillRecoveringBinding(snapshot: PairingFlowSnapshot, key: String): Boolean {
         val current = settings.settings.first()
-        return isCurrentExchange(snapshot) && current.activeServerProfileId == snapshot.serverProfileId &&
-            current.m5Binding?.bindingCommitId == snapshot.bindingCommitId
+        return isCurrentExchange(snapshot) && current.matchesBinding(snapshot) && current.profileBindingKey() == key
     }
 
-    private suspend fun prepareSession(snapshot: PairingFlowSnapshot, sessionId: String): Boolean = try {
+    private suspend fun blockExchange(
+        snapshot: PairingFlowSnapshot, key: String, failure: PairingFailure, issue: PairingConnectionIssue? = null,
+        unreachableSessionId: String? = null,
+    ) = BindingAuthorityWriteGate.serialized {
+        if (!stillRecoveringBinding(snapshot, key)) return@serialized
+        mutableState.update { previous ->
+            if ((previous.pairing as? PairingState.ExchangingInvitation)?.snapshot != snapshot) previous
+            else previous.copy(
+                pairing = PairingState.Blocked(failure), pendingLifecycle = null, connectionIssue = issue,
+                recheckBinding = snapshot.takeIf {
+                    failure == PairingFailure.SERVER_UNAVAILABLE && issue?.canRecheckBinding() != false
+                },
+                unreachableBinding = snapshot.takeIf { unreachableSessionId != null },
+                unreachableSessionId = unreachableSessionId,
+            )
+        }
+    }
+
+    private suspend fun prepareSession(snapshot: PairingFlowSnapshot, sessionId: String, key: String): Boolean = try {
         sessionCredentials(snapshot).access(snapshot.serverProfileId).close()
-        true
+        stillRecoveringBinding(snapshot, key)
     } catch (failure: kotlinx.coroutines.CancellationException) { throw failure }
     catch (failure: java.io.IOException) {
-        blocked(PairingFailure.SERVER_UNAVAILABLE, unreachableBinding = snapshot.takeIf { failure.isServerUnreachable() },
-            unreachableSessionId = sessionId)
+        blockExchange(snapshot, key, PairingFailure.SERVER_UNAVAILABLE, failure.rotationIssue(),
+            unreachableSessionId = sessionId.takeIf { failure.isServerUnreachable() })
         false
     }
-    catch (_: Exception) { blocked(PairingFailure.AUTH_ATTENTION_REQUIRED); false }
+    catch (_: Exception) { blockExchange(snapshot, key, PairingFailure.AUTH_ATTENTION_REQUIRED); false }
 
     private fun sessionCredentials(snapshot: PairingFlowSnapshot) = RefreshingSessionCredentials(
         snapshot.apiOrigin.trimEnd('/') + "/api/v1", credentials, m5Rotation = rotationClient,
@@ -1686,13 +1776,12 @@ class ProfilePairingRuntime(
     private suspend fun rotateRejectedSession(
         snapshot: PairingFlowSnapshot,
         rejectedSessionId: String,
+        key: String,
     ): RotatedSession? = try {
         val rejectedGeneration = BindingAuthorityWriteGate.serialized {
             val current = settings.settings.first()
             val checkpoint = current.m5Binding ?: throw SessionRequiredException()
-            if (current.activeServerProfileId != snapshot.serverProfileId ||
-                current.activeUserId != snapshot.expectedUserId || current.deviceId != snapshot.expectedDeviceId ||
-                checkpoint.bindingCommitId != snapshot.bindingCommitId
+            if (!isCurrentExchange(snapshot) || !current.matchesBinding(snapshot) || current.profileBindingKey() != key
             ) throw SessionRequiredException()
             val bytes = credentials.read(snapshot.serverProfileId) ?: throw SessionRequiredException()
             try {
@@ -1709,17 +1798,16 @@ class ProfilePairingRuntime(
         else provider.refreshAfterRejection(snapshot.serverProfileId, rejectedGeneration).close()
         val latest = settings.settings.first()
         val checkpoint = latest.m5Binding ?: throw SessionRequiredException()
-        if (latest.activeServerProfileId != snapshot.serverProfileId ||
-            checkpoint.bindingCommitId != snapshot.bindingCommitId
+        if (!isCurrentExchange(snapshot) || !latest.matchesBinding(snapshot) || latest.profileBindingKey() != key
         ) throw SessionRequiredException()
         RotatedSession(snapshot, checkpoint.sessionId)
     } catch (failure: kotlinx.coroutines.CancellationException) { throw failure }
     catch (failure: java.io.IOException) {
-        blocked(PairingFailure.SERVER_UNAVAILABLE, unreachableBinding = snapshot.takeIf { failure.isServerUnreachable() },
-            unreachableSessionId = rejectedSessionId)
+        blockExchange(snapshot, key, PairingFailure.SERVER_UNAVAILABLE, failure.rotationIssue(),
+            unreachableSessionId = rejectedSessionId.takeIf { failure.isServerUnreachable() })
         null
     }
-    catch (_: Exception) { blocked(PairingFailure.AUTH_ATTENTION_REQUIRED); null }
+    catch (_: Exception) { blockExchange(snapshot, key, PairingFailure.AUTH_ATTENTION_REQUIRED); null }
 
     private data class RotatedSession(
         val snapshot: PairingFlowSnapshot,
@@ -2099,18 +2187,10 @@ class ProfilePairingRuntime(
     private fun isCurrentExchange(snapshot: PairingFlowSnapshot): Boolean =
         (mutableState.value.pairing as? PairingState.ExchangingInvitation)?.snapshot == snapshot
 
-    private fun blocked(
-        failure: PairingFailure, issue: PairingConnectionIssue? = null,
-        unreachableBinding: PairingFlowSnapshot? = null,
-        unreachableSessionId: String? = null,
-    ) {
-        val binding = unreachableBinding?.takeIf {
-            failure == PairingFailure.SERVER_UNAVAILABLE && it.bindingCommitId != null &&
-                it.expectedDeviceId != null && isCurrentExchange(it)
-        }
+    private fun blocked(failure: PairingFailure, issue: PairingConnectionIssue? = null) {
         mutableState.value = mutableState.value.copy(
             pairing = PairingState.Blocked(failure), pendingLifecycle = null, connectionIssue = issue,
-            unreachableBinding = binding, unreachableSessionId = if (binding != null) unreachableSessionId else null,
+            recheckBinding = null, unreachableBinding = null, unreachableSessionId = null,
         )
     }
     private fun pendingSnapshot(origin: String) = PairingFlowSnapshot(uuid(), origin, origin, ServerProfileId(uuid()), uuid(), 1, "0".repeat(64), null, null, null, null, null)
@@ -2192,6 +2272,8 @@ data class ProfilePairingRuntimeState(
     val identityPublicKeySpki: ByteArray? = null,
     internal val unreachableBinding: PairingFlowSnapshot? = null,
     internal val unreachableSessionId: String? = null,
+    /** A probe is safe after a temporary error, even when deferred logout is forbidden. */
+    internal val recheckBinding: PairingFlowSnapshot? = null,
 ) {
     val unreachableServerOrigin: String?
         get() = if (pairing is PairingState.Blocked) unreachableBinding?.apiOrigin else null

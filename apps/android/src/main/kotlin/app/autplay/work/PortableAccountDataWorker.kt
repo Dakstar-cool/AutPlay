@@ -50,6 +50,7 @@ class PortableAccountDataWorker(context: Context, parameters: WorkerParameters) 
                 captured.serverBaseUrl.trimEnd('/') + "/api/v1", ServerProfileId(profileId),
                 credentials,
                 M5SessionRotationClient(SettingsM5RotationContextResolver(store), AndroidM5DeviceKeyStore()),
+                client = app.autplay.data.network.ServerHttpClients.accountData,
                 beforeRequest = {
                     val current = store.settings.first()
                     check(!current.accountSignedOut && authority.ownership()?.accountId == accountId &&

@@ -3,9 +3,15 @@ package app.autplay
 import app.autplay.application.selfpairing.SelfPairingBindingIntent
 import app.autplay.application.selfpairing.SelfPairingIdentity
 import app.autplay.application.social.SocialResult
+import app.autplay.application.sync.ClientEventBinding
+import app.autplay.application.sync.SyncStatus
+import app.autplay.application.sync.SyncWorkState
 import app.autplay.data.settings.M5BindingCheckpoint
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.NonSecretSettingsStore
+import app.autplay.data.settings.VerifiedProfileLogin
+import app.autplay.data.settings.currentProfileLogin
+import app.autplay.data.settings.profileBindingKey
 import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
@@ -30,6 +36,31 @@ class OnboardingStateTest {
     )
 
     @Test
+    fun backgroundChecksYieldToManualSyncAndSkipRedundantEmptyExchanges() {
+        val status = SyncStatus(0, 0, 0, 60_000L, "READY", lastAttemptAtMs = 58_000L)
+        assertFalse(status.shouldPoll(30_000, 60_100))
+        assertFalse(status.copy(accountWork = SyncWorkState.FAILED).shouldPoll(30_000, 60_100))
+        assertFalse(status.shouldPollAccount(60_000, 65_000))
+        assertTrue(status.shouldPollAccount(60_000, 90_000))
+        assertTrue(status.copy(pending = 1).shouldPollAccount(60_000, 60_100))
+        assertFalse(status.copy(accountWork = SyncWorkState.FAILED).shouldPollAccount(60_000, 100_000))
+        assertTrue(status.shouldPoll(30_000, 90_000))
+        assertTrue(status.copy(pending = 1).shouldPoll(30_000, 60_100))
+        for (active in listOf(SyncWorkState.RUNNING, SyncWorkState.QUEUED, SyncWorkState.RETRY)) {
+            assertFalse(status.copy(work = active, pending = 1).shouldPoll(null, 120_000))
+        }
+        for (error in listOf("SESSION_REQUIRED", "SYNC_HTTP_403", "SYNC_TRUST_ERROR")) {
+            assertFalse(status.copy(lastErrorCode = error).shouldPoll(50_000, 120_000))
+            assertTrue(status.copy(lastErrorCode = error).shouldPoll(120_000, 120_000))
+        }
+        val binding = ClientEventBinding(UserId(user), DeviceId(commit), ServerProfileId(server))
+        assertTrue(bound.ownsSync(binding, bound))
+        assertFalse(bound.copy(accountSignedOut = true).ownsSync(binding, bound))
+        assertFalse(bound.copy(m5Binding = bound.m5Binding!!.copy(bindingCommitId = user)).ownsSync(binding, bound))
+        assertFalse(bound.copy(activeUserId = UserId(commit)).ownsSync(binding, bound))
+    }
+
+    @Test
     fun phonePublishesOnlyAuthenticatedIdAndKeepsTheExistingSession() = runBlocking {
         val store = FakeSettingsStore()
         store.update(bound)
@@ -38,7 +69,13 @@ class OnboardingStateTest {
             assertFalse(hasCompletedOnboarding(store.value))
             SocialResult.Success("server_listener")
         }
-        assertEquals(bound.copy(pendingPublicId = "server_listener", onboardingRevision = ONBOARDING_REVISION), store.value)
+        val verified = VerifiedProfileLogin("server_listener", requireNotNull(bound.profileBindingKey()))
+        assertEquals(bound.copy(pendingPublicId = "server_listener", onboardingRevision = ONBOARDING_REVISION,
+            verifiedProfileLogin = verified), store.value)
+        assertEquals(verified, store.value.currentProfileLogin())
+        assertEquals(null, bound.copy(pendingPublicId = "server_listener").currentProfileLogin())
+        assertEquals(null, store.value.copy(activeUserId = UserId(server)).currentProfileLogin())
+        assertEquals(null, store.value.copy(accountSignedOut = true).currentProfileLogin())
         assertTrue(hasCompletedOnboarding(store.value))
         completePhoneOnboarding(store, target) { error("Already committed before journal cleanup") }
     }

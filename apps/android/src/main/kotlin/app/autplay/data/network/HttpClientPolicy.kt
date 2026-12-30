@@ -13,6 +13,13 @@ internal object ServerHttpClients {
         .callTimeout(Duration.ofSeconds(45))
         .build()
 
+    // Short-lived transports share only the API pool. Independent dispatchers prevent
+    // background transfers from occupying the queue used to verify a profile at startup.
+    val sync = api.newBuilder().dispatcher(Dispatcher()).callTimeout(Duration.ofSeconds(30)).build()
+    val accountData = api.newBuilder().dispatcher(Dispatcher()).callTimeout(Duration.ofSeconds(20)).build()
+    val profile = api.newBuilder().dispatcher(Dispatcher()).callTimeout(Duration.ofSeconds(30)).build()
+    val capabilities = api.newBuilder().dispatcher(Dispatcher()).callTimeout(Duration.ofSeconds(20)).build()
+
     // Authentication must never queue behind streaming searches or cover requests.
     val rotation = api.newBuilder()
         .dispatcher(Dispatcher())

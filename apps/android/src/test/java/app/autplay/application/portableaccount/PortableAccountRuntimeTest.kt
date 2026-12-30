@@ -15,6 +15,9 @@ import app.autplay.data.security.SessionCredentialEnvelopeCodec
 import app.autplay.data.security.SettingsM5RotationContextResolver
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.NonSecretSettingsStore
+import app.autplay.data.settings.VerifiedProfileLogin
+import app.autplay.data.settings.currentProfileLogin
+import app.autplay.data.settings.profileBindingKey
 import app.autplay.hasCompletedOnboarding
 import app.autplay.ONBOARDING_REVISION
 import app.autplay.domain.LocalId
@@ -38,6 +41,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -55,6 +59,180 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PortableAccountRuntimeTest {
+    @Test fun coldStartKeepsOnlyTheVerifiedQrLoginAndRecoversAfterAnInterruptedRead() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            h.bindLegacy()
+            val current = h.settings.settings.value
+            val owner = requireNotNull(current.activeUserId).value
+            val login = "verified_listener"
+            val hint = VerifiedProfileLogin(login, requireNotNull(current.profileBindingKey()))
+            h.settings.update(current.copy(pendingPublicId = "registration_input", verifiedProfileLogin = hint))
+            val password = "fixture7!".toCharArray()
+            try {
+                PortableAccountCrypto.create(login, password, owner).use { account ->
+                    val response = buildJsonObject { put("public_id", login); put("account", account.document.fields) }
+                    server.enqueue(json(response).setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))
+                    server.enqueue(json(response))
+                    h.restart()
+                    val before = h.runtime.state.value.forSettings(h.settings.settings.value)
+                    assertEquals(login, before.displayPublicId)
+                    assertNull(before.publicId)
+                    assertNull(before.serverPublicId)
+                    assertFalse(before.serverCopyReady)
+                    h.runtime.refresh()
+                    val interrupted = h.runtime.state.value
+                    assertEquals(ProfileLoadFailure.TEMPORARY, interrupted.profileFailure)
+                    assertEquals(login, interrupted.displayPublicId)
+                    assertNull(interrupted.publicId)
+                    assertNull(interrupted.serverPublicId)
+                    assertNull(h.store.read())
+                    val retry = launch { h.runtime.retryIncompleteProfile(MutableStateFlow(true)) }
+                    try {
+                        h.pairing.recoverAndRefresh()
+                        val loaded = withTimeout(10_000) { h.runtime.state.first { it.serverCopyReady && !it.refreshing } }
+                        assertEquals(login, loaded.publicId)
+                        assertNull(loaded.profileFailure)
+                        assertEquals(account.document.fields, h.store.read()?.fields)
+                        h.pairing.recoverAndRefresh()
+                        assertEquals(current.m5Binding, h.settings.settings.value.m5Binding)
+                        assertEquals(2, server.requestCount)
+                        repeat(2) {
+                            val request = server.takeRequest()
+                            assertEquals("GET", request.method)
+                            assertEquals("/portable-accounts/current", request.path)
+                        }
+                    } finally { retry.cancelAndJoin() }
+                }
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun profileNeverUsesFormInputAndConcurrentRefreshesJoinOneGet() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            h.bindLegacy()
+            h.settings.mutate { it.copy(pendingPublicId = "form_input") }
+            server.enqueue(MockResponse().setResponseCode(503))
+            h.runtime.refresh()
+            assertNull(h.runtime.state.value.displayPublicId)
+            assertEquals(ProfileLoadFailure.TEMPORARY, h.runtime.state.value.profileFailure)
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    entered.complete(Unit)
+                    runBlocking { withTimeout(5_000) { release.await() } }
+                    return json(buildJsonObject { put("public_id", "server_login"); put("account", JsonNull) })
+                }
+            }
+            val refresh = launch { h.runtime.refresh() }
+            withTimeout(5_000) { entered.await() }
+            val others = List(3) { launch(start = CoroutineStart.UNDISPATCHED) { h.runtime.refresh() } }
+            release.complete(Unit)
+            refresh.join()
+            others.forEach { it.join() }
+            assertEquals(2, server.requestCount)
+            assertNull(h.runtime.state.value.profileFailure)
+            assertNull(h.runtime.state.value.publicId)
+            assertEquals("server_login", h.runtime.state.value.serverPublicId)
+            assertEquals("server_login", h.settings.settings.value.currentProfileLogin()?.publicId)
+            assertTrue(h.runtime.signOut())
+            assertNull(h.runtime.state.value.displayPublicId)
+        }
+    }
+
+    @Test fun latePassportCannotCrossSignOutServerOwnerOrBindingChange() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            h.bindLegacy()
+            val original = h.settings.settings.value
+            val binding = requireNotNull(original.m5Binding)
+            val owner = requireNotNull(original.activeUserId).value
+            val login = "old_listener"
+            val saved = original.copy(verifiedProfileLogin = VerifiedProfileLogin(login, requireNotNull(original.profileBindingKey())))
+            val password = "fixture7!".toCharArray()
+            try {
+                PortableAccountCrypto.create(login, password, owner).use { account ->
+                    val response = buildJsonObject { put("public_id", login); put("account", account.document.fields) }
+                    for (changed in listOf(
+                        saved.copy(accountSignedOut = true),
+                        saved.copy(serverBaseUrl = "https://other.example.test"),
+                        saved.copy(activeUserId = app.autplay.domain.UserId(UUID.randomUUID().toString())),
+                        saved.copy(m5Binding = binding.copy(bindingCommitId = UUID.randomUUID().toString())),
+                        saved.copy(m5Binding = binding.copy(sessionFamilyId = UUID.randomUUID().toString())),
+                    )) {
+                        h.settings.update(saved)
+                        server.dispatcher = object : Dispatcher() {
+                            override fun dispatch(request: RecordedRequest): MockResponse {
+                                assertEquals(login, h.runtime.state.value.displayPublicId)
+                                h.settings.settings.value = changed
+                                return json(response)
+                            }
+                        }
+                        h.runtime.refresh()
+                        assertNull(h.runtime.state.value.displayPublicId)
+                        assertNull(h.runtime.state.value.forSettings(changed).displayPublicId)
+                        assertNull(h.store.read())
+                        assertEquals(changed, h.settings.settings.value)
+                    }
+                }
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun stale401DoesNotStartASessionRotationAfterSignOut() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            h.bindLegacy()
+            val original = h.settings.settings.value
+            val profile = requireNotNull(original.activeServerProfileId)
+            val authority = h.credentials.read(profile)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    h.settings.settings.value = original.copy(accountSignedOut = true)
+                    return MockResponse().setResponseCode(401)
+                }
+            }
+            h.runtime.refresh()
+            assertEquals(1, server.requestCount)
+            assertArrayEquals(authority, h.credentials.read(profile))
+            assertNull(h.runtime.state.value.displayPublicId)
+            assertNull(h.runtime.state.value.profileFailure)
+        }
+    }
+
+    @Test fun permissionFailureAndWrongOwnerAreNotTransientOrPasswordSetup() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            h.bindLegacy()
+            server.enqueue(MockResponse().setResponseCode(403))
+            h.runtime.refresh()
+            assertEquals(ProfileLoadFailure.DENIED, h.runtime.state.value.profileFailure)
+            val password = "fixture7!".toCharArray()
+            try {
+                PortableAccountCrypto.create("other_owner", password).use { account ->
+                    server.enqueue(json(buildJsonObject { put("public_id", "other_owner"); put("account", account.document.fields) }))
+                    h.runtime.refresh()
+                    assertEquals(ProfileLoadFailure.OWNER_MISMATCH, h.runtime.state.value.profileFailure)
+                    assertNull(h.runtime.state.value.displayPublicId)
+                    assertNull(h.runtime.state.value.serverPublicId)
+                    assertNull(h.store.read())
+                    assertNull(h.settings.settings.value.currentProfileLogin())
+                }
+            } finally { password.fill('\u0000') }
+            h.credentials.clear(requireNotNull(h.settings.settings.value.activeServerProfileId))
+            h.runtime.refresh()
+            assertEquals(ProfileLoadFailure.SESSION_REQUIRED, h.runtime.state.value.profileFailure)
+            assertEquals(2, server.requestCount)
+        }
+    }
+
     @Test fun challengeExpiryAcceptsSonaOffsetsAndKeepsTheTimeWindow() {
         MockWebServer().use { server ->
             server.start()

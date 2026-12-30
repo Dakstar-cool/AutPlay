@@ -51,6 +51,16 @@ class ProfilePairingFoundationTest {
         assertEquals(PlayerServerConnection.Checking, status(restoring))
         assertEquals(PlayerServerConnection.Connected, status(connected))
         assertEquals(PlayerServerConnection.Offline, status(connected, oldFailure.copy(lastAttemptAtMs = 110)))
+        for (error in listOf("NETWORK_TIMEOUT", "NETWORK_INTERRUPTED", "SYNC_HTTP_408")) {
+            val late = oldFailure.copy(lastAttemptAtMs = 110, lastErrorCode = error)
+            assertEquals(PlayerServerConnection.Connected, status(connected, late))
+            assertEquals(PlayerServerConnection.Offline, status(connected, late.copy(networkAvailable = false)))
+            assertEquals(PlayerServerConnection.Checking, status(restoring, late))
+        }
+        for (error in listOf("SESSION_REQUIRED", "SYNC_HTTP_403", "SYNC_TRUST_ERROR")) {
+            assertEquals(PlayerServerConnection.Offline, status(connected, oldFailure.copy(lastAttemptAtMs = 110, lastErrorCode = error)))
+            assertEquals(PlayerServerConnection.Connected, status(connected, oldFailure.copy(lastErrorCode = error)))
+        }
         assertEquals(PlayerServerConnection.Connected, status(connected, oldFailure.copy(lastErrorCode = null)))
         assertEquals(PlayerServerConnection.Offline, status(PairingState.Blocked(PairingFailure.SERVER_UNAVAILABLE)))
         assertEquals(PlayerServerConnection.Offline, playerServerConnection(false, false, PairingState.NotConnected, oldFailure))

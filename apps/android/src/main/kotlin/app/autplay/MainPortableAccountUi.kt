@@ -9,6 +9,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import app.autplay.application.portableaccount.PortableAccountRuntime
 import app.autplay.application.portableaccount.PortableRecoveryFile
+import app.autplay.application.portableaccount.forSettings
 import app.autplay.application.profilepairing.PairingState
 import app.autplay.application.profilepairing.ProfilePairingRuntimeState
 import app.autplay.data.settings.NonSecretSettings
@@ -29,7 +30,8 @@ internal fun rememberPortableAccountUi(runtime: PortableAccountRuntime, settings
     pairing: ProfilePairingRuntimeState, reportError: (String) -> Unit): MainPortableAccountUi {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val status by runtime.state.collectAsState()
+    val observed by runtime.state.collectAsState()
+    val status = remember(observed, settings) { observed.forSettings(settings) }
     val resetBinding = settings.activeServerProfileId?.let { profile ->
         val user = settings.activeUserId
         val device = settings.deviceId
@@ -49,6 +51,7 @@ internal fun rememberPortableAccountUi(runtime: PortableAccountRuntime, settings
     return MainPortableAccountUi(PortableAccountUiState(status, settings.activeServerProfileId != null,
         pairing.pairing is PairingState.AwaitingTrust && pairing.trustConfirmed, status.serverPublicId ?: settings.pendingPublicId),
         PortableAccountActions(create = runtime::create, connect = runtime::connect, signOut = runtime::signOut,
+            refreshProfile = { scope.launch { runtime.refresh() } },
             revokeOtherDevice = runtime::revokeOtherDevice,
             exportRecovery = { restore.showCopy(code = false) },
             openRecoveryCode = { restore.showCopy(code = true) },

@@ -8,6 +8,9 @@ import app.autplay.data.security.*
 import app.autplay.data.settings.CURRENT_ONBOARDING_REVISION
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.NonSecretSettingsStore
+import app.autplay.data.settings.VerifiedProfileLogin
+import app.autplay.data.settings.currentProfileLogin
+import app.autplay.data.settings.profileBindingKey
 import app.autplay.data.settings.signedInDeviceKeyScope
 import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
@@ -20,6 +23,11 @@ import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -34,7 +42,12 @@ data class PendingAccountConnection(val apiOrigin: String, val publicId: String,
 data class PortableAccountStatus(val publicId: String? = null, val recoveryUnsaved: Boolean = false, val serverPublicId: String? = null,
     val serverCopyReady: Boolean = false, val pendingEnrollment: Boolean = false, val busy: Boolean = false, val error: String? = null,
     val offlineRecoveryAllowed: Boolean = false, val refreshing: Boolean = false, val pendingConnection: PendingAccountConnection? = null,
-    val pendingRotation: PendingAccountRotation? = null)
+    val pendingRotation: PendingAccountRotation? = null,
+    val profileFailure: ProfileLoadFailure? = null, internal val profileContext: String? = null,
+    internal val verifiedLogin: String? = null) {
+    /** A cached name never authorizes password setup, server changes or recovery export. */
+    val displayPublicId: String? get() = publicId ?: serverPublicId ?: verifiedLogin
+}
 
 /** Passwords exist only for the duration of a command. Exact network replay is Keystore-encrypted. */
 class PortableAccountRuntime(
@@ -53,6 +66,7 @@ class PortableAccountRuntime(
 ) {
     private val mutableState = MutableStateFlow(PortableAccountStatus())
     private val commands = Mutex()
+    @Volatile private var profileRevision = 0L
     val state = mutableState.asStateFlow()
 
     /** Startup route selection only. No discovery, request replay, identity publication or session restore. */
@@ -63,37 +77,98 @@ class PortableAccountRuntime(
         }
     }
 
-    suspend fun refresh() = commands.withLock {
-        mutableState.value = mutableState.value.copy(refreshing = true)
-        try {
-            refreshState()
-            publishEnrollmentState()
+    suspend fun refresh() {
+        val revision = profileRevision
+        commands.withLock {
+            // A concurrent read (including the final read after enrollment) already fulfilled this request.
+            if (revision != profileRevision && mutableState.value.profileContext == settings.settings.first().profileContextKey()) {
+                return@withLock
+            }
+            mutableState.value = mutableState.value.copy(refreshing = true)
+            try {
+                refreshState()
+                publishEnrollmentState()
+            }
+            finally { mutableState.value = mutableState.value.copy(refreshing = false) }
         }
-        finally { mutableState.value = mutableState.value.copy(refreshing = false) }
+    }
+
+    /** Only the read-only GET is retried. A new verification timestamp is not a reconnection. */
+    internal suspend fun retryIncompleteProfile(online: Flow<Boolean>) {
+        combine(online, pairing.state, state) { available, connection, account ->
+            val connected = connection.pairing as? PairingState.Connected
+            if (!available || connected == null || account.pendingEnrollment ||
+                account.profileFailure != ProfileLoadFailure.TEMPORARY) null
+            else connected.snapshot.bindingCommitId
+        }.distinctUntilChanged().collectLatest { commit ->
+            if (commit == null) return@collectLatest
+            for (backoff in listOf(750L, 3_000L)) {
+                delay(backoff)
+                val latest = settings.settings.first()
+                if (latest.m5Binding?.bindingCommitId != commit || latest.profileBindingKey() != state.value.profileContext ||
+                    state.value.profileFailure != ProfileLoadFailure.TEMPORARY) break
+                refresh()
+            }
+        }
     }
 
     private suspend fun refreshState() {
-        var document = store.recoverIdentity()
+        val document = store.recoverIdentity()
         val current = settings.settings.first()
+        val key = current.profileBindingKey()
         val pending = credentials.hasPortableAccountPendingEnrollment()
-        if (!pending && !current.accountSignedOut && current.activeServerProfileId != null &&
-            current.m5Binding != null && current.serverBaseUrl != null) {
-            try {
-                val response = port(current.serverBaseUrl).request("/portable-accounts/current", null, current.activeServerProfileId)
-                val remote = response["account"] as? JsonObject
-                if (remote != null) {
-                    val passport = PortableAccountDocument.parse(canonicalAccountRequest(remote))
-                    store.adoptFromAuthenticatedBinding(passport, current.activeServerProfileId, current.m5Binding.bindingCommitId)
-                    document = store.read()
-                    mutableState.value = mutableState.value.copy(serverCopyReady = true)
-                } else mutableState.value = mutableState.value.copy(serverCopyReady = false)
-                mutableState.value = mutableState.value.copy(serverPublicId = (response["public_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content)
+        val local = document?.takeIf { it.accountId == current.portableAccountId &&
+            it.keyThumbprint == current.portableAccountKeyThumbprint && (current.activeServerProfileId == null || key != null) }
+        val initial = mutableState.value.forSettings(current).copy(
+            publicId = local?.publicId?.takeUnless { current.accountSignedOut },
+            recoveryUnsaved = local != null && store.hasUnsavedRecovery(),
+            offlineRecoveryAllowed = local != null && store.canRotateOffline())
+        if (pending || key == null) {
+            if (!publishProfile(current, initial.copy(serverCopyReady = false, serverPublicId = null))) return
+        } else {
+            if (!publishProfile(current, initial)) return
+            val result = try {
+                readCurrentProfile(current, key, initial)
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-            catch (_: Exception) { mutableState.value = mutableState.value.copy(serverCopyReady = false) }
-        } else mutableState.value = mutableState.value.copy(serverCopyReady = false, serverPublicId = null)
-        mutableState.value = mutableState.value.copy(publicId = document?.publicId,
-            recoveryUnsaved = document != null && store.hasUnsavedRecovery(),
-            offlineRecoveryAllowed = document != null && store.canRotateOffline())
+            catch (failure: Exception) {
+                initial.copy(serverCopyReady = false, serverPublicId = null, profileFailure = failure.profileLoadFailure())
+            }
+            if (!publishProfile(current, result)) return
+        }
+        profileRevision++
+    }
+
+    private suspend fun publishProfile(expected: NonSecretSettings, value: PortableAccountStatus): Boolean =
+        BindingAuthorityWriteGate.serialized {
+            val latest = settings.settings.first()
+            val matches = latest.profileContextKey() == expected.profileContextKey()
+            mutableState.value = if (matches) value else mutableState.value.forSettings(latest)
+            matches
+        }
+
+    private suspend fun readCurrentProfile(current: NonSecretSettings, key: String, initial: PortableAccountStatus): PortableAccountStatus {
+        val profile = requireNotNull(current.activeServerProfileId)
+        val response = port(requireNotNull(current.serverBaseUrl)).request("/portable-accounts/current", null, profile) {
+            // A late rejection from the old session must not rotate a newly bound session.
+            require(settings.settings.first().profileBindingKey() == key) { "ACCOUNT_CONTEXT_CHANGED" }
+        }
+        val remote = response.currentProfile(requireNotNull(current.activeUserId).value, initial.publicId ?: current.currentProfileLogin()?.publicId)
+        val passport = remote.passport
+        if (passport != null) {
+            store.adoptFromAuthenticatedBinding(passport, profile, requireNotNull(current.m5Binding).bindingCommitId, key)
+        } else {
+            BindingAuthorityWriteGate.serialized {
+                require(!credentials.hasPortableAccountPendingEnrollment()) { "ACCOUNT_CONNECTION_OUTCOME_PENDING" }
+                settings.mutate { latest ->
+                    require(latest.profileBindingKey() == key) { "ACCOUNT_CONTEXT_CHANGED" }
+                    latest.copy(verifiedProfileLogin = VerifiedProfileLogin(remote.publicId, key))
+                }
+            }
+        }
+        return initial.copy(serverCopyReady = passport != null, serverPublicId = remote.publicId,
+            publicId = passport?.publicId ?: initial.publicId, verifiedLogin = remote.publicId,
+            recoveryUnsaved = if (passport == null) initial.recoveryUnsaved else store.hasUnsavedRecovery(),
+            profileFailure = null)
     }
 
     suspend fun create(login: String, password: CharArray): Boolean = command {
@@ -476,6 +551,7 @@ class PortableAccountRuntime(
             check(pairing.signOutOnDevice(current.activeServerProfileId, current.m5Binding?.bindingCommitId)) {
                 "ACCOUNT_CONTEXT_CHANGED"
             }
+            mutableState.value = mutableState.value.forSettings(settings.settings.first())
         } finally {
             gate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
         }

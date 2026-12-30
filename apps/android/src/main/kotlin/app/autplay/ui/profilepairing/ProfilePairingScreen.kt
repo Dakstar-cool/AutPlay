@@ -204,6 +204,7 @@ internal data class ProfilePairingActions(
     val cancelCreatedInvitation: () -> Unit = {},
     val dismissCreatedInvitation: () -> Unit = {},
     val retry: () -> Unit = {},
+    val syncNow: () -> Unit = {},
     val openSync: () -> Unit = {},
     val performRemoteAction: (ProfileRemoteAction) -> Unit = {},
     val confirmRemoteAction: suspend (ProfileRemoteAction, String, CharArray) -> Boolean = { _, _, password -> password.fill('\u0000'); false },
@@ -265,10 +266,14 @@ internal fun ProfilePairingScreen(
         }
         val deviceInvitation = state.invitationManagement?.takeIf { it.canCreate }
         val connected = state.pairing is PairingState.Connected
-        if (!publicFirstBindReserved) app.autplay.ui.PreferenceSection(
+        // Rechecking a saved binding is already visible in the overview and cannot be cancelled like a new invitation.
+        val rechecking = (state.pairing as? PairingState.ExchangingInvitation)?.recheckingBinding == true
+        if (!publicFirstBindReserved && !rechecking) app.autplay.ui.PreferenceSection(
             title = stringResource(when {
                 connected -> R.string.profile_connected_devices
                 showHero -> R.string.profile_connect_optional
+                state.pairing == PairingState.NotConnected || state.pairing == PairingState.Cancelled ->
+                    R.string.onboarding_connect_sona
                 else -> R.string.server_connection_section
             }),
             icon = if (connected) AutPlayIcon.Devices else AutPlayIcon.Server,
@@ -392,21 +397,6 @@ internal fun ProfilePairingScreen(
         }
         if (deviceInvitation != null) InvitationManagement(deviceInvitation, actions, compact = !showHero)
         state.accountRecovery?.let { AccountRecoveryCard(it, actions.accountRecovery) }
-        if (!publicFirstBindReserved && state.pairing is PairingState.Connected) {
-            val snapshot = state.pairing.snapshot
-            val account = state.portableAccount
-            key(snapshot.serverProfileId, snapshot.bindingCommitId, account?.status?.publicId) {
-                ServerConnectionSection(
-                    currentOrigin = snapshot.apiOrigin,
-                    streamOrigin = snapshot.streamOrigin,
-                    serverLabel = state.serverLabel,
-                    login = account?.takeIf { it.bound }?.status?.publicId,
-                    busy = state.accessBusy,
-                    error = account?.status?.error,
-                    actions = actions.portableAccount,
-                )
-            }
-        }
         state.publicAccountRegistration?.takeIf { state.pairing is PairingState.NotConnected &&
             state.portableAccount?.status?.publicId == null &&
             !selfPairingBlocksFirstBind(state.selfPairing) && !accountRecoveryBlocksFirstBind(state.accountRecovery) &&
@@ -914,7 +904,7 @@ private fun ConnectedProfile(
     }
 }
 
-private val ProfilePairingUiState.accessBusy: Boolean
+internal val ProfilePairingUiState.accessBusy: Boolean
     get() = pendingRemoteAction != null || portableAccount?.status?.busy == true ||
         portableAccount?.status?.refreshing == true || admission?.admission is AdmissionState.Exchanging
 

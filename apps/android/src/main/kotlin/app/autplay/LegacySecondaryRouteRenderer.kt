@@ -12,20 +12,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.platform.LocalContext
-import androidx.work.WorkInfo
-import androidx.work.WorkManager
-import app.autplay.application.sync.ClientEventBinding
-import app.autplay.work.uniqueName
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.launch
+import app.autplay.application.sync.SyncWorkState
+import app.autplay.ui.profilepairing.accountConnection
+import app.autplay.ui.profilepairing.accountTransferMessage
+import app.autplay.ui.profilepairing.canStartSync
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -93,7 +83,8 @@ internal data class LegacySecondaryRouteActions(
     val openPlaylist: (String) -> Unit,
     val importActions: LegacyImportRouteActions,
     val downloadSelectedTrack: () -> Unit,
-    val retrySync: () -> Job?,
+    val retrySync: () -> Unit,
+    val repairSync: () -> Unit,
     val resolvePlaylistOrder: suspend (PlaylistOrderConflict, PlaylistOrderChoice) -> Boolean = { _, _ -> false },
     val resolveServerRecordingId: suspend (String) -> String?,
     val startWavePlayback: suspend () -> WavePlaybackCommandOutcome,
@@ -121,33 +112,27 @@ internal data class LegacySecondaryRouteActions(
 )
 
 @Composable
-private fun SyncAttemptStatus(settings: NonSecretSettings, status: SyncStatus, retry: () -> Job?) {
-    val context = LocalContext.current.applicationContext
-    val binding = settings.activeServerProfileId?.let { profile ->
-        val user = settings.activeUserId ?: return@let null
-        val device = settings.deviceId ?: return@let null
-        ClientEventBinding(user, device, profile)
-    }
-    val work = remember(context, binding) {
-        if (binding == null) flowOf(emptyList())
-        else WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow(syncWorkRequest(binding).uniqueName())
-    }
-    val jobs by work.collectAsState(initial = emptyList())
-    val scope = rememberCoroutineScope()
-    var submitting by remember(binding) { mutableStateOf(false) }
-    val running = jobs.any { it.state == WorkInfo.State.RUNNING }
-    val queued = submitting || jobs.any {
-        it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount == 0
-    }
-
+private fun SyncAttemptStatus(
+    profile: ProfilePairingUiState,
+    status: SyncStatus,
+    retry: () -> Unit,
+    repair: () -> Unit,
+) {
+    val enabled = status.canStartSync(profile.accountConnection(firstBindReserved = false))
     status.lastAttemptAtMs?.let {
         Text(stringResource(R.string.sync_last_attempt_time, DateFormat.getDateTimeInstance().format(Date(it))))
     }
     val result = when {
-        running -> R.string.sync_attempt_running
-        queued -> R.string.sync_attempt_queued
-        status.lastErrorCode == "NETWORK_UNAVAILABLE" -> R.string.sync_failure_network
-        status.lastErrorCode in setOf("SESSION_REQUIRED", "SYNC_HTTP_401", "SYNC_HTTP_403") -> R.string.sync_failure_session
+        status.enqueueFailed -> R.string.account_sync_enqueue_failed
+        status.work == SyncWorkState.RUNNING -> R.string.sync_attempt_running
+        status.work == SyncWorkState.QUEUED -> R.string.sync_attempt_queued
+        status.sessionRequired -> R.string.sync_failure_session
+        status.accessDenied -> R.string.account_sync_permission
+        status.trustError -> R.string.account_sync_untrusted
+        status.work == SyncWorkState.RETRY && !status.networkAvailable -> R.string.account_sync_waiting_network
+        status.work == SyncWorkState.RETRY -> R.string.account_sync_retry
+        status.timedOut || status.lastErrorCode == "NETWORK_INTERRUPTED" -> R.string.account_sync_delay
+        status.serverUnavailable -> R.string.sync_failure_network
         status.lastErrorCode == "UPGRADE_REQUIRED" -> R.string.sync_failure_upgrade
         status.lastErrorCode == "PUSH_DRAIN_PENDING" -> R.string.sync_pending_changes
         status.lastErrorCode == "SNAPSHOT_RESTART_PENDING" -> R.string.sync_snapshot_retry
@@ -157,14 +142,11 @@ private fun SyncAttemptStatus(settings: NonSecretSettings, status: SyncStatus, r
         else -> null
     }
     result?.let { Text(stringResource(it)) }
-    Button(onClick = {
-        submitting = true
-        val job = retry()
-        scope.launch {
-            job?.join()
-            submitting = false
-        }
-    }, enabled = !running && !queued) { Text(stringResource(R.string.sync_retry)) }
+    status.accountWork.accountTransferMessage()?.let { Text(stringResource(it)) }
+    Button(onClick = retry, enabled = enabled) { Text(stringResource(R.string.sync_retry)) }
+    Button(onClick = repair, enabled = enabled && status.networkAvailable) {
+        Text(stringResource(R.string.sync_repair_queue))
+    }
 }
 
 @Composable
@@ -237,7 +219,7 @@ internal fun LegacySecondaryRouteRenderer(
                             stringResource(R.string.sync_last_success, DateFormat.getDateTimeInstance().format(Date(it)))
                         } ?: stringResource(R.string.sync_not_run_yet),
                     )
-                    SyncAttemptStatus(state.settings, state.syncStatus, actions.retrySync)
+                    SyncAttemptStatus(state.profilePairing, state.syncStatus, actions.retrySync, actions.repairSync)
                     app.autplay.ui.sync.PlaylistOrderConflicts(
                         state.playlistOrderConflicts, actions.resolvePlaylistOrder,
                     )

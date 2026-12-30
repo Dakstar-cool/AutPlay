@@ -121,7 +121,6 @@ import app.autplay.application.sync.WaveAnswerAuthority
 import app.autplay.application.server.ServerFeatureRepository
 import app.autplay.application.server.ServerFeatureStateRepository
 import app.autplay.application.wave.WaveCoordinator
-import app.autplay.application.profilepairing.PairingFailure
 import app.autplay.application.profilepairing.PairingFlowSnapshot
 import app.autplay.application.profilepairing.PairingState
 import app.autplay.application.profilepairing.OkHttpProfilePairingPort
@@ -526,6 +525,7 @@ internal fun AutPlayBootstrap(
                     deviceKeys = pairingDeviceKeys,
                     appVersion = BuildConfig.VERSION_NAME,
                     allowUnsafeDevelopmentHttp = allowUnsafePairingHttp,
+                    client = app.autplay.data.network.ServerHttpClients.capabilities,
                 )
             }
             val pairingRuntime = remember(
@@ -568,15 +568,14 @@ internal fun AutPlayBootstrap(
             val pairingRuntimeState by pairingRuntime.state.collectAsState()
             val pairingLifecycle = LocalLifecycleOwner.current.lifecycle
             LaunchedEffect(pairingRuntime, pairingLifecycle, settings.m5Binding?.bindingCommitId, settings.accountSignedOut) {
-                if (settings.m5Binding == null || settings.accountSignedOut) return@LaunchedEffect
+                val commit = settings.m5Binding?.bindingCommitId ?: return@LaunchedEffect
+                if (settings.accountSignedOut) return@LaunchedEffect
                 pairingLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     var previouslyOffline = false
                     networkAvailability(context.getSystemService(android.net.ConnectivityManager::class.java)).collect { online ->
                         val reconnected = previouslyOffline && online
                         previouslyOffline = !online
-                        if (reconnected && pairingRuntime.state.value.pairing == PairingState.Blocked(PairingFailure.SERVER_UNAVAILABLE)) {
-                            pairingRuntime.recoverAndRefresh()
-                        }
+                        if (reconnected) pairingRuntime.recoverUnavailableBinding(commit)
                     }
                 }
             }
@@ -833,8 +832,17 @@ internal fun AutPlayBootstrap(
                     }
                 }
             }
-            LaunchedEffect(portableAccountRuntime, settings.m5Binding?.bindingCommitId, resumeHome) {
-                if (resumeHome) portableAccountRuntime.refresh()
+            LaunchedEffect(portableAccountRuntime, pairingLifecycle, settings.m5Binding?.bindingCommitId,
+                settings.activeServerProfileId, settings.activeUserId, settings.serverBaseUrl, resumeHome) {
+                if (!resumeHome) return@LaunchedEffect
+                portableAccountRuntime.refresh()
+                if (settings.m5Binding != null) {
+                    pairingLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                        portableAccountRuntime.retryIncompleteProfile(
+                            networkAvailability(context.getSystemService(android.net.ConnectivityManager::class.java))
+                        )
+                    }
+                }
             }
             LaunchedEffect(portableAccountRuntime, settings.portableAccountId, settings.activeServerProfileId,
                 settings.activeUserId, settings.m5Binding?.bindingCommitId, resumeHome) {
@@ -1229,7 +1237,9 @@ private fun OfflineLibraryScreen(
     ) {
         refreshDeveloperModeApproval()
     }
-    val (ownerProvisioningCoordinator, ownerProvisioningState) = rememberOwnerProvisioning(binding, settings)
+    val (ownerProvisioningCoordinator, ownerProvisioningState) = rememberOwnerProvisioning(
+        binding?.takeIf { it.canQueryOwnerLists(settings, pairingRuntimeState.pairing) }, settings,
+    )
     val publicInvitationPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -1281,30 +1291,6 @@ private fun OfflineLibraryScreen(
             ?.let(pairingRuntime::exchangeInvitation)
     }
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(binding, lifecycleOwner) {
-        val active = binding ?: return@LaunchedEffect
-        val scheduler = AutPlayRuntime.syncScheduler(context)
-        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                try {
-                    scheduler.enqueueIfIdle(app.autplay.work.DeferredWorkRequest(
-                        app.autplay.work.DeferredWorkKind.SYNC,
-                        app.autplay.work.DeferredWorkSubject.Device(active.deviceId),
-                        active.serverProfileId,
-                    ))
-                    val owner = portableAccountUi.runtime.store.ownership()
-                    if (owner?.accountId == active.userId.value) {
-                        app.autplay.work.PortableAccountWork.enqueue(context, owner.accountId, active.serverProfileId.value)
-                    }
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // Room retains intent and the next bounded foreground tick can retry.
-                }
-                delay(5_000L)
-            }
-        }
-    }
     val navigation = rememberAutPlayNavigationState(initialDestination)
     val (socialRuntime, socialState) = rememberMainSocialUi(binding, settings, waveCoordinator, navigation)
     val coreProductRepository = remember(context) { CoreProductRepository(AutPlayRuntime.database(context)) }
@@ -1445,7 +1431,11 @@ private fun OfflineLibraryScreen(
             sliceRepository.observePlaylistOrderConflicts(activeProfileId)
         } else kotlinx.coroutines.flow.flowOf(emptyList())
     }.collectAsState(initial = emptyList())
-    val syncStatus = repositorySnapshot.syncStatus
+    val accountSync = rememberAccountSync(
+        binding, settings, settingsStore, syncScheduler, portableAccountUi.runtime.store,
+        pairingRuntime, repositorySnapshot.syncStatus,
+    )
+    val syncStatus = accountSync.status
     val waveLibrarySyncing = binding != null && syncStatus.lastErrorCode == null &&
         syncStatus.bootstrapState in setOf("NOT_STARTED", "BOOTSTRAPPING", "RESET_REQUIRED")
     LaunchedEffect(stableError, libraryEntries, binding) {
@@ -2433,7 +2423,7 @@ private fun OfflineLibraryScreen(
         selectedTrackRefId = { selectedTrackRefId },
         sliceRepository = sliceRepository,
         chooseTrackDownload = chooseTrackDownload,
-        syncScheduler = syncScheduler,
+        accountSync = accountSync,
         resolvePlaylistOrder = { expected, choice ->
             val owner = binding
             owner != null && sliceRepository.resolvePlaylistOrder(owner, expected, choice)
@@ -2552,6 +2542,8 @@ private fun OfflineLibraryScreen(
                 hasPairingCheckpoint = settings.m5Binding != null,
                 pairing = pairingRuntimeState.pairing,
                 sync = syncStatus,
+                issue = pairingRuntimeState.connectionIssue,
+                profileFailure = portableAccountUi.state.status.profileFailure,
             ),
             preparingDownloads = preparingDownloads.keys.toSet(),
             historyState = historyState.copy(current = queueProjection?.takeIf {
@@ -2658,14 +2650,25 @@ private data class OfflineActivityLaunchers(
     val startServerImport: ManagedActivityResultLauncher<Array<String>, Uri?>,
 )
 
+/** Sona advertises enrollment management only to owners/admins. The API still authorizes each request. */
+internal fun ClientEventBinding.canQueryOwnerLists(settings: NonSecretSettings, pairing: PairingState): Boolean {
+    if (settings.accountSignedOut) return false
+    val checkpoint = settings.m5Binding ?: return true // Legacy sessions do not expose signed capabilities.
+    val connected = pairing as? PairingState.Connected ?: return false
+    return connected.snapshot.bindingCommitId == checkpoint.bindingCommitId &&
+        connected.snapshot.serverProfileId == serverProfileId && connected.snapshot.apiOrigin == settings.serverBaseUrl &&
+        connected.capabilities.userId == userId && connected.capabilities.deviceId == deviceId &&
+        "createEnrollmentInvitation" in connected.capabilities.supportedOperations
+}
+
 @Composable
 private fun rememberOwnerProvisioning(binding: ClientEventBinding?, settings: NonSecretSettings):
     Pair<OwnerProvisioningCoordinator?, OwnerProvisioningUiState> {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val activeProfileId = binding?.serverProfileId?.value
     val ownerProvisioningCoordinator = remember(
-        activeProfileId,
+        binding,
+        settings.m5Binding?.bindingCommitId,
         settings.serverBaseUrl,
         context,
     ) {

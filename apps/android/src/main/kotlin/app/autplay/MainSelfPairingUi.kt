@@ -31,6 +31,8 @@ import app.autplay.application.social.SocialResult
 import app.autplay.application.social.normalizeSocialPublicId
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.NonSecretSettingsStore
+import app.autplay.data.settings.VerifiedProfileLogin
+import app.autplay.data.settings.profileBindingKey
 import app.autplay.domain.ServerProfileId
 import app.autplay.ui.profilepairing.SelfPairingActions
 import app.autplay.ui.profilepairing.SelfPairingCard
@@ -61,7 +63,8 @@ internal suspend fun completePhoneOnboarding(
         require(current.matchesPhoneBinding(intent) && current.deviceId == before.deviceId &&
             current.m5Binding?.sessionFamilyId == before.m5Binding?.sessionFamilyId) { "SELF_PAIRING_BINDING_PENDING" }
         require(current.portableAccountId == null || current.pendingPublicId == id) { "ACCOUNT_IDENTITY_CONFLICT" }
-        current.copy(onboardingRevision = ONBOARDING_REVISION, pendingPublicId = id)
+        current.copy(onboardingRevision = ONBOARDING_REVISION, pendingPublicId = id,
+            verifiedProfileLogin = VerifiedProfileLogin(id, requireNotNull(current.profileBindingKey())))
     }
 }
 

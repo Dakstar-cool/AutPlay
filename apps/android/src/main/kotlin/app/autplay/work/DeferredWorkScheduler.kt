@@ -7,12 +7,15 @@ import androidx.work.BackoffPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
 import androidx.work.OneTimeWorkRequest
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.await
 import app.autplay.domain.DeviceId
 import app.autplay.domain.LocalId
 import app.autplay.domain.ServerProfileId
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Kinds of finite deferred work owned by WorkManager, never media byte transfer. */
 enum class DeferredWorkKind {
@@ -51,34 +54,55 @@ data class DeferredWorkRequest(
 interface DeferredWorkScheduler {
     suspend fun enqueue(request: DeferredWorkRequest)
 
+    /** Join existing work, or advance a delayed retry when there is a network. */
+    suspend fun enqueueManual(request: DeferredWorkRequest, networkAvailable: Boolean) = enqueue(request)
+
     /** Re-evaluates constraints for already queued unique work after a policy change. */
     suspend fun reconcile(request: DeferredWorkRequest) = enqueue(request)
 }
+
+// Shared across the foreground poll, manual taps and worker instances. Never hold across I/O
+// with Sona. The worker rechecks its admission after an overlapping backoff replacement.
+internal val syncWorkAdmission = Mutex()
 
 /** WorkManager adapter which passes only typed stable IDs through input [Data]. */
 class WorkManagerDeferredWorkScheduler(
     private val workManager: WorkManager,
     private val workerClass: Class<out ListenableWorker>,
 ) : DeferredWorkScheduler {
-    override suspend fun enqueue(request: DeferredWorkRequest) {
+    // Keep an edit committed while a worker is draining durable even across a manual retry.
+    override suspend fun enqueue(request: DeferredWorkRequest) = syncWorkAdmission.withLock {
         enqueue(request, ExistingWorkPolicy.APPEND_OR_REPLACE)
     }
 
     /** Foreground polling must not accumulate a chain while offline or while sync is running. */
-    suspend fun enqueueIfIdle(request: DeferredWorkRequest) {
-        val legacyRestriction = request.kind == DeferredWorkKind.SYNC &&
-            workManager.getWorkInfosForUniqueWorkFlow(request.uniqueName()).first().any {
-                !it.state.isFinished && it.constraints.requiredNetworkType == NetworkType.UNMETERED
-            }
-        // Replace a pre-upgrade Wi-Fi-only request once; the journal intent remains in Room.
-        enqueue(request, if (legacyRestriction) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP)
-    }
+    suspend fun enqueueIfIdle(request: DeferredWorkRequest) = scheduleIfNeeded(request, advanceRetry = false)
 
-    override suspend fun reconcile(request: DeferredWorkRequest) {
-        // One-time unique work has no UPDATE policy. Replacing it is safe because sync intent
-        // lives in Room; it also cancels a running worker whose network policy just changed.
-        enqueue(request, ExistingWorkPolicy.REPLACE)
-    }
+    /** Upgrade queued Wi-Fi-only work without starting a second pass if it has already finished. */
+    internal suspend fun restoreNetworkPolicy(request: DeferredWorkRequest) =
+        scheduleIfNeeded(request, advanceRetry = false, existingOnly = true)
+
+    override suspend fun enqueueManual(request: DeferredWorkRequest, networkAvailable: Boolean) =
+        scheduleIfNeeded(request, advanceRetry = networkAvailable)
+
+    private suspend fun scheduleIfNeeded(request: DeferredWorkRequest, advanceRetry: Boolean, existingOnly: Boolean = false) =
+        syncWorkAdmission.withLock {
+            val active = workManager.getWorkInfosForUniqueWorkFlow(request.uniqueName())
+                .first().filterNot { it.state.isFinished }
+            if (active.isEmpty()) {
+                if (!existingOnly) enqueue(request, ExistingWorkPolicy.KEEP)
+                return@withLock
+            }
+            // Blocked successors represent edits already in Room. If the head is waiting for
+            // backoff, a fresh sync can drain them all. Never replace a running exchange.
+            if (request.kind != DeferredWorkKind.SYNC || active.any { it.state == WorkInfo.State.RUNNING }) return@withLock
+            val queued = active.singleOrNull { it.state == WorkInfo.State.ENQUEUED } ?: return@withLock
+            val legacyRestriction = queued.constraints.requiredNetworkType == NetworkType.UNMETERED
+            val delayed = queued.runAttemptCount > 0 && queued.nextScheduleTimeMillis > System.currentTimeMillis()
+            if (legacyRestriction || (advanceRetry && delayed)) enqueue(request, ExistingWorkPolicy.REPLACE)
+        }
+
+    override suspend fun reconcile(request: DeferredWorkRequest) = enqueueIfIdle(request)
 
     private suspend fun enqueue(request: DeferredWorkRequest, policy: ExistingWorkPolicy) {
         val workRequest = OneTimeWorkRequest.Builder(workerClass)
