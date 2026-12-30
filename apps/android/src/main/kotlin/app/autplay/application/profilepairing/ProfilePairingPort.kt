@@ -30,6 +30,26 @@ enum class PairingConnectionFailure { DNS, TLS, TIMEOUT, TRANSPORT, HTTP, RESPON
 
 internal fun Int.isUnavailableStatus() = this == 408 || this in 502..504
 
+/** Rotation has no pairing X-Request-ID. Preserve its actual failure without fabricating a diagnostic ID. */
+internal fun java.io.IOException.rotationIssue(): PairingConnectionIssue {
+    val failure = when (this) {
+        is SessionRotationUnavailable -> PairingConnectionFailure.HTTP
+        is javax.net.ssl.SSLException -> PairingConnectionFailure.TLS
+        is java.net.UnknownHostException -> PairingConnectionFailure.DNS
+        is java.io.InterruptedIOException -> PairingConnectionFailure.TIMEOUT
+        else -> PairingConnectionFailure.TRANSPORT
+    }
+    return PairingConnectionIssue(failure, requestId = "", status = (this as? SessionRotationUnavailable)?.status)
+}
+
+/** Re-probing a session is less privileged than bypassing an unreachable server during logout. */
+internal fun PairingConnectionIssue.canRecheckBinding() = when {
+    failure == PairingConnectionFailure.TLS || failure == PairingConnectionFailure.RESPONSE -> false
+    status != null && status !in 200..299 -> status == 408 || status == 429 || status in 500..599
+    else -> failure == PairingConnectionFailure.DNS || failure == PairingConnectionFailure.TIMEOUT ||
+        failure == PairingConnectionFailure.TRANSPORT
+}
+
 internal fun java.io.IOException.isServerUnreachable() = when (this) {
     is SessionRotationUnavailable -> status.isUnavailableStatus()
     is java.net.UnknownHostException, is java.net.SocketException,

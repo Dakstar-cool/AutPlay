@@ -74,6 +74,13 @@ class SelfPairingQr(
     )))
 
     companion object {
+        /** Classifies the wire format only. It never grants trust or bypasses parse(). */
+        internal fun hasPhoneFormat(payload: ByteArray): Boolean = runCatching {
+            val value = SelfPairingJson.parse(payload, 4096)
+            value.keys == MEMBERS && value.text("format") == "autplay-self-device-pairing" &&
+                value.integer("version") == 1L
+        }.getOrDefault(false)
+
         fun parse(
             payload: ByteArray,
             now: Instant = Instant.now(),

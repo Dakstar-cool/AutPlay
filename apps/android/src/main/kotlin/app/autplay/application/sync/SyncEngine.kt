@@ -18,12 +18,21 @@ import app.autplay.data.local.entity.RecommendationInteractionFactEntity
 import app.autplay.data.local.entity.SyncConflictEntity
 import app.autplay.data.local.entity.SyncCursorEntity
 import app.autplay.data.local.entity.SyncRuntimeStatusEntity
+import app.autplay.data.security.BindingAuthorityWriteGate
 import app.autplay.data.security.SessionRequiredException
 import app.autplay.data.local.entity.SyncBootstrapStateEntity
 import app.autplay.data.local.entity.TombstoneEntity
 import app.autplay.data.local.entity.AggregateRedirectEntity
 import app.autplay.domain.LocalId
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.UnknownHostException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 import kotlin.math.min
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.CancellationException
@@ -45,6 +54,8 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.JsonPrimitive
 
+enum class SyncWorkState { IDLE, QUEUED, RUNNING, RETRY, FAILED }
+
 /** Bounded, payload-free state rendered by the Sync Status surface. */
 data class SyncStatus(
     val pending: Int,
@@ -54,13 +65,26 @@ data class SyncStatus(
     val bootstrapState: String,
     val lastErrorCode: String? = null,
     val lastAttemptAtMs: Long? = null,
+    val work: SyncWorkState = SyncWorkState.IDLE,
+    val accountWork: SyncWorkState = SyncWorkState.IDLE,
+    val networkAvailable: Boolean = true,
+    val enqueueFailed: Boolean = false,
 ) {
-    val serverUnavailable: Boolean get() {
-        val code = lastErrorCode ?: return false
-        if (code == "NETWORK_UNAVAILABLE" || code == "SESSION_REQUIRED") return true
-        val httpStatus = code.removePrefix("SYNC_HTTP_").toIntOrNull() ?: return false
-        return httpStatus == 401 || httpStatus == 403 || httpStatus == 408 || httpStatus in 500..599
-    }
+    val sessionRequired: Boolean get() = lastErrorCode == "SESSION_REQUIRED" ||
+        lastErrorCode == "DEVICE_REVOKED" || lastErrorCode == "SYNC_HTTP_401"
+    val accessDenied: Boolean get() = lastErrorCode == "SYNC_HTTP_403"
+    val trustError: Boolean get() = lastErrorCode == "SYNC_TRUST_ERROR"
+    val timedOut: Boolean get() = lastErrorCode == "NETWORK_TIMEOUT" || lastErrorCode == "SYNC_HTTP_408"
+    val serverUnavailable: Boolean get() = lastErrorCode == "NETWORK_UNAVAILABLE"
+}
+
+/** A dropped socket or a deadline says nothing about the validity of the session. */
+internal fun syncNetworkErrorCode(error: IOException): String = when {
+    error is InterruptedIOException || error.cause is InterruptedIOException -> "NETWORK_TIMEOUT"
+    error is SSLPeerUnverifiedException || error is SSLHandshakeException -> "SYNC_TRUST_ERROR"
+    error is UnknownHostException || error is ConnectException || error is NoRouteToHostException ->
+        "NETWORK_UNAVAILABLE"
+    else -> "NETWORK_INTERRUPTED"
 }
 
 /** Transport values deliberately retain unknown event strings for safe deferred persistence. */
@@ -69,10 +93,12 @@ data class RemoteEvent(val eventId: String, val sequence: Long, val eventType: S
 data class PullPage(val nextCursor: String, val hasMore: Boolean, val events: List<RemoteEvent>, val personalLibraryVersion: Int = 0)
 data class BootstrapPage(val snapshotId: String, val nextPageToken: String?, val snapshotCursor: String?, val hasMore: Boolean, val events: List<RemoteEvent>, val personalLibraryVersion: Int = 0)
 
-enum class SyncRunOutcome { COMPLETE, CONTINUE, RETRY }
+enum class SyncRunOutcome { COMPLETE, CONTINUE, RETRY, SUPERSEDED }
 
 /** The port makes process-death and timeout behavior testable without a real network. */
 interface SyncTransport {
+    /** Local settings only. Also called under BindingAuthorityWriteGate before publishing an outcome. */
+    suspend fun checkCurrentBinding() = Unit
     suspend fun bind(binding: ClientEventBinding)
     suspend fun push(binding: ClientEventBinding, events: List<OfflineJournalEventEntity>): List<SyncAck>
     suspend fun pull(binding: ClientEventBinding, cursor: String?): PullPage
@@ -100,22 +126,48 @@ class SyncCoordinator(
 
     suspend fun runForWorker(initialBinding: ClientEventBinding): SyncRunOutcome {
         val initialCursor = requireCursor(initialBinding)
-        val attemptStartedAt = nowMs()
+        check(database.journalDao().lineageById(initialCursor.journalLineageId)?.userId == initialBinding.userId.value) {
+            "SYNC_PROFILE_NOT_ACTIVE"
+        }
         val profile = initialBinding.serverProfileId.value
-        val previousStatus = database.syncDao().runtimeStatus(profile)
-        val lastSuccess = lastSuccessfulExchange(previousStatus, initialCursor.lastSyncAtMs)
-        suspend fun recordAttempt(error: String? = null, successAt: Long? = lastSuccess) =
-            database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(profile, error, attemptStartedAt, successAt))
+        val key = database to profile
+        val attempt = Any()
+        val attemptStartedAt = BindingAuthorityWriteGate.serialized {
+            transport.checkCurrentBinding()
+            val started = nowMs()
+            latestAttempts[key] = attempt
+            started
+        }
+        var lineage = initialCursor.journalLineageId
+        fun checkLatest() = check(latestAttempts[key] === attempt) { "SYNC_ATTEMPT_SUPERSEDED" }
+
+        suspend fun recordAttempt(error: String? = null, completed: Boolean = false): Boolean =
+            BindingAuthorityWriteGate.serialized {
+                if (latestAttempts[key] !== attempt) return@serialized false
+                transport.checkCurrentBinding()
+                database.withWriteTransaction {
+                    val dao = database.syncDao()
+                    val cursor = dao.cursor(profile)
+                    if (cursor == null || cursor.journalLineageId != lineage) return@withWriteTransaction false
+                    val successAt = if (completed) nowMs() else dao.runtimeStatus(profile)?.lastSuccessAtMs
+                    if (completed) dao.upsertCursor(cursor.copy(lastSyncAtMs = successAt))
+                    dao.upsertRuntimeStatus(SyncRuntimeStatusEntity(profile, error, attemptStartedAt, successAt))
+                    true
+                }
+            }
 
         try {
             val binding = try {
                 transport.bind(initialBinding)
                 initialBinding
             } catch (reset: MusicResetRequiredException) {
+                checkLatest()
                 val recovery = recoverMusicReset ?: throw reset
                 recovery(initialBinding).also { transport.bind(it) }
             }
+            checkLatest()
             val cursor = requireCursor(binding)
+            lineage = cursor.journalLineageId
             database.withWriteTransaction {
                 requireCurrentJournal(cursor)
                 database.journalDao().recoverUnboundJournal(cursor.journalLineageId)
@@ -123,16 +175,19 @@ class SyncCoordinator(
             var pushed: Int
             var pushBatches = 0
             do {
+                checkLatest()
                 pushed = push(binding, cursor)
                 pushBatches++
             } while (pushed == PUSH_BATCH_LIMIT && pushBatches < MAX_PUSH_DRAIN_BATCHES)
             var hasMore: Boolean
             var pages = 0
             do {
+                checkLatest()
                 val refreshed = requireCursor(binding)
-                val outcome = if (refreshed.bootstrapState != "READY") bootstrap(binding, refreshed) else pull(binding, refreshed)
+                val outcome = if (refreshed.bootstrapState != "READY") bootstrap(binding, refreshed, ::checkLatest)
+                    else pull(binding, refreshed, ::checkLatest)
                 if (outcome.retryReason != null) {
-                    recordAttempt(outcome.retryReason)
+                    if (!recordAttempt(outcome.retryReason)) return SyncRunOutcome.SUPERSEDED
                     return SyncRunOutcome.RETRY
                 }
                 hasMore = outcome.hasMore
@@ -140,7 +195,7 @@ class SyncCoordinator(
             } while (hasMore && pages < MAX_DRAIN_PAGES)
             if (hasMore) {
                 // A healthy bounded page drain must not enter WorkManager's exponential retry.
-                recordAttempt()
+                if (!recordAttempt()) return SyncRunOutcome.SUPERSEDED
                 return SyncRunOutcome.CONTINUE
             }
             compact(binding)
@@ -148,23 +203,26 @@ class SyncCoordinator(
             // until both pending intents and in-flight leases have drained.
             val pending = database.journalDao().observePendingCount(cursor.journalLineageId).first() > 0
             if (pending) {
-                recordAttempt("PUSH_DRAIN_PENDING")
+                if (!recordAttempt("PUSH_DRAIN_PENDING")) return SyncRunOutcome.SUPERSEDED
                 return SyncRunOutcome.RETRY
             }
-            recordAttempt(successAt = nowMs())
+            if (!recordAttempt(completed = true)) return SyncRunOutcome.SUPERSEDED
             afterSync(binding)
             return SyncRunOutcome.COMPLETE
         } catch (error: CancellationException) {
             throw error
-        } catch (error: java.io.IOException) {
-            recordAttempt("NETWORK_UNAVAILABLE")
-            throw error
-        } catch (error: IllegalStateException) {
-            recordAttempt(error.message?.take(100) ?: "SYNC_ERROR")
-            throw error
         } catch (error: Exception) {
-            recordAttempt("SYNC_ERROR")
+            if (latestAttempts[key] !== attempt) return SyncRunOutcome.SUPERSEDED
+            if (error.message == "SYNC_PROFILE_NOT_ACTIVE") throw error
+            val code = when (error) {
+                is IOException -> syncNetworkErrorCode(error)
+                is IllegalStateException -> error.message?.takeIf(STABLE_ERROR::matches)
+                else -> null
+            }
+            if (!recordAttempt(code ?: "SYNC_ERROR")) return SyncRunOutcome.SUPERSEDED
             throw error
+        } finally {
+            latestAttempts.remove(key, attempt)
         }
     }
 
@@ -210,7 +268,8 @@ class SyncCoordinator(
             throw error
         } catch (error: Exception) {
             database.withWriteTransaction {
-                if (error is IllegalStateException && error.message in setOf("SYNC_PROFILE_NOT_ACTIVE", "SYNC_NETWORK_POLICY_BLOCKED")) {
+                if (error is IllegalStateException &&
+                    error.message in setOf("SYNC_PROFILE_NOT_ACTIVE", "SYNC_NETWORK_POLICY_BLOCKED", "SYNC_HTTP_403")) {
                     journal.releaseCancelledLease(cursor.journalLineageId, lease)
                 } else {
                     val connectionLost = error is java.io.IOException
@@ -262,13 +321,15 @@ class SyncCoordinator(
         return leased.size
     }
 
-    private suspend fun pull(binding: ClientEventBinding, cursor: SyncCursorEntity): DrainOutcome {
+    private suspend fun pull(binding: ClientEventBinding, cursor: SyncCursorEntity, checkLatest: () -> Unit): DrainOutcome {
         val page = try {
             transport.pull(binding, cursor.opaqueCursor)
         } catch (_: InvalidCursorException) {
+            checkLatest()
             resetSnapshot(cursor)
             return DrainOutcome(false, "SNAPSHOT_RESTART_PENDING")
         }
+        checkLatest()
         if (minOf(2, page.personalLibraryVersion) > cursor.personalLibraryVersion) {
             resetSnapshot(cursor)
             return DrainOutcome(true)
@@ -286,12 +347,13 @@ class SyncCoordinator(
         }
     }
 
-    private suspend fun bootstrap(binding: ClientEventBinding, cursor: SyncCursorEntity): DrainOutcome {
+    private suspend fun bootstrap(binding: ClientEventBinding, cursor: SyncCursorEntity, checkLatest: () -> Unit): DrainOutcome {
         val pending = database.journalDao().nextPending(cursor.journalLineageId, Long.MAX_VALUE, PUSH_BATCH_LIMIT).size
         val bootstrap = database.syncDao().bootstrapState(binding.serverProfileId.value)
         val page = try {
             transport.bootstrap(binding, bootstrap?.snapshotId, bootstrap?.pageToken, pending)
         } catch (error: InvalidBootstrapSnapshotException) {
+            checkLatest()
             // The server expires materialized snapshots. Keep already applied projections and
             // local Journal facts, but restart this incomplete snapshot from a fresh first page.
             if (bootstrap?.snapshotId == null) throw error
@@ -306,6 +368,7 @@ class SyncCoordinator(
             }
             return DrainOutcome(false, "SNAPSHOT_RESTART_PENDING")
         }
+        checkLatest()
         if (page.events.any { !isProjectionSupported(it) }) {
             database.withWriteTransaction {
                 requireCurrentJournal(cursor)
@@ -327,7 +390,6 @@ class SyncCoordinator(
                 opaqueCursor = if (page.hasMore) cursor.opaqueCursor else page.snapshotCursor,
                 bootstrapSnapshotId = page.snapshotId,
                 bootstrapState = if (page.hasMore) "BOOTSTRAPPING" else "READY",
-                lastSyncAtMs = if (page.hasMore) cursor.lastSyncAtMs else nowMs(),
                 updatedAtMs = nowMs(),
             ))
             true
@@ -358,7 +420,7 @@ class SyncCoordinator(
             database.syncDao().upsertCursor(cursor.copy(
                 opaqueCursor = page.nextCursor,
                 lastPulledServerSequence = maxOf(cursor.lastPulledServerSequence, page.events.maxOfOrNull { it.sequence } ?: cursor.lastPulledServerSequence),
-                lastSyncAtMs = nowMs(), updatedAtMs = nowMs(),
+                updatedAtMs = nowMs(),
             ))
             null
         }
@@ -1019,10 +1081,18 @@ class SyncCoordinator(
         }
     }
 
-    private suspend fun requireCursor(binding: ClientEventBinding): SyncCursorEntity =
-        checkNotNull(database.syncDao().cursor(binding.serverProfileId.value)) { "SYNC_CURSOR_NOT_BOUND" }
+    private suspend fun requireCursor(binding: ClientEventBinding): SyncCursorEntity {
+        val cursor = checkNotNull(database.syncDao().cursor(binding.serverProfileId.value)) { "SYNC_CURSOR_NOT_BOUND" }
+        check(cursor.deviceId == binding.deviceId.value &&
+            (binding.journalEpoch == null || binding.journalEpoch.value == cursor.journalEpoch)) { "SYNC_JOURNAL_CHANGED" }
+        return cursor
+    }
 
     private companion object {
+        // Direct import sync can overlap the unique worker. A late response cannot publish over
+        // the newer attempt, including two attempts started within the same clock millisecond.
+        val latestAttempts = ConcurrentHashMap<Pair<AutPlayDatabase, String>, Any>()
+        val STABLE_ERROR = Regex("[A-Z][A-Z0-9_]{2,99}")
         const val LEGACY_PROFILE = "legacy-unscoped"
         const val MAX_DRAIN_PAGES = 10
         const val MAX_PUSH_DRAIN_BATCHES = 5
@@ -1047,12 +1117,6 @@ class SyncCoordinator(
 
 private data class DrainOutcome(val hasMore: Boolean, val retryReason: String? = null)
 
-private fun lastSuccessfulExchange(runtime: SyncRuntimeStatusEntity?, cursorSyncAt: Long?): Long? =
-    runtime?.lastSuccessAtMs ?: cursorSyncAt?.takeIf {
-        val attemptedAt = runtime?.lastAttemptAtMs
-        attemptedAt == null || it < attemptedAt
-    }
-
 /** Pure deterministic retry policy covered by host tests; immutable event ID/hash are never changed. */
 object SyncAttemptPolicy {
     const val MAX_ATTEMPTS = 8
@@ -1072,14 +1136,17 @@ class SyncStatusRepository(private val database: AutPlayDatabase) {
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun observe(binding: ClientEventBinding): Flow<SyncStatus> =
         database.syncDao().observeCursor(binding.serverProfileId.value).flatMapLatest { cursor ->
-            if (cursor == null) flowOf(SyncStatus(0, 0, 0, null, "NOT_BOUND"))
+            if (cursor == null || cursor.deviceId != binding.deviceId.value ||
+                (binding.journalEpoch != null && binding.journalEpoch.value != cursor.journalEpoch) ||
+                database.journalDao().lineageById(cursor.journalLineageId)?.userId != binding.userId.value
+            ) flowOf(SyncStatus(0, 0, 0, null, "NOT_BOUND"))
             else combine(
                 database.journalDao().observePendingCount(cursor.journalLineageId),
                 database.journalDao().observeDeadLetterCount(cursor.journalLineageId),
                 database.syncDao().observeOpenConflictCount(binding.serverProfileId.value),
                 database.syncDao().observeRuntimeStatus(binding.serverProfileId.value),
             ) { pending, dead, conflicts, runtime ->
-                SyncStatus(pending, dead, conflicts, lastSuccessfulExchange(runtime, cursor.lastSyncAtMs),
+                SyncStatus(pending, dead, conflicts, runtime?.lastSuccessAtMs,
                     cursor.bootstrapState, runtime?.lastErrorCode, runtime?.lastAttemptAtMs)
             }
         }

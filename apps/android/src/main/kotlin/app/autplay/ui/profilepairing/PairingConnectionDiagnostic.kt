@@ -20,5 +20,7 @@ internal fun PairingConnectionDiagnostic(issue: PairingConnectionIssue) {
             ?: stringResource(R.string.pairing_diagnostic_response)
     }
     Text(message, color = MaterialTheme.colorScheme.error)
-    Text(stringResource(R.string.pairing_diagnostic_id, issue.requestId), style = MaterialTheme.typography.bodySmall)
+    if (issue.requestId.isNotBlank()) {
+        Text(stringResource(R.string.pairing_diagnostic_id, issue.requestId), style = MaterialTheme.typography.bodySmall)
+    }
 }

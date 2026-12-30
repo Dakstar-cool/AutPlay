@@ -1,0 +1,11 @@
+<resources>
+    <string name="account_profile_loading">Loading profile…</string>
+    <string name="account_profile_refreshing">Refreshing profile…</string>
+    <string name="account_profile_refresh">Refresh profile</string>
+    <string name="account_profile_delayed">Couldn’t load the profile. Check your connection and try again.</string>
+    <string name="account_profile_session">Sign in again to load the profile.</string>
+    <string name="account_profile_denied">The server denied access to the profile.</string>
+    <string name="account_profile_mismatch">The profile on the server belongs to a different account.</string>
+    <string name="account_profile_invalid">Couldn’t verify the profile received from the server.</string>
+    <string name="account_profile_trust">Couldn’t verify the secure connection to the server.</string>
+</resources>

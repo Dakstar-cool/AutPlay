@@ -2,6 +2,8 @@ package app.autplay.work
 
 import app.autplay.application.server.mergeUploadProgress
 import app.autplay.application.server.vaultUploadIntentId
+import app.autplay.application.sync.SyncStatus
+import app.autplay.application.sync.syncNetworkErrorCode
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.data.local.entity.VaultUploadIntentEntity
 import java.io.IOException
@@ -74,6 +76,30 @@ class ServerWorkerPoliciesTest {
             SyncWorkerErrorDisposition.CANCEL,
             syncWorkerErrorDisposition(CancellationException("cancelled")),
         )
+    }
+
+    @Test
+    fun timeoutSessionAccessAndTrustAreIndependentOfReachability() {
+        val success = SyncStatus(0, 0, 0, 1_000L, "READY")
+        val timeout = java.net.SocketTimeoutException()
+        val delayed = success.copy(lastErrorCode = syncNetworkErrorCode(timeout))
+        assertTrue(delayed.timedOut)
+        assertTrue(success.copy(lastErrorCode = "SYNC_HTTP_408").timedOut)
+        assertEquals(SyncWorkerErrorDisposition.RETRY, syncWorkerErrorDisposition(timeout))
+        assertFalse(delayed.serverUnavailable)
+        assertFalse(delayed.sessionRequired)
+        assertEquals("NETWORK_INTERRUPTED", syncNetworkErrorCode(java.io.EOFException()))
+        assertTrue(success.copy(lastErrorCode = syncNetworkErrorCode(java.net.ConnectException())).serverUnavailable)
+        val tls = javax.net.ssl.SSLPeerUnverifiedException("fixture")
+        assertTrue(success.copy(lastErrorCode = syncNetworkErrorCode(tls)).trustError)
+        assertEquals(SyncWorkerErrorDisposition.FAILURE, syncWorkerErrorDisposition(tls))
+        for (code in listOf("SESSION_REQUIRED", "SYNC_HTTP_401", "SYNC_HTTP_403", "DEVICE_REVOKED")) {
+            val rejected = success.copy(lastErrorCode = code)
+            assertFalse(rejected.serverUnavailable)
+            assertEquals(code == "SYNC_HTTP_403", rejected.accessDenied)
+            assertEquals(code != "SYNC_HTTP_403", rejected.sessionRequired)
+            assertEquals(SyncWorkerErrorDisposition.FAILURE, syncWorkerErrorDisposition(IllegalStateException(code)))
+        }
     }
 
     @Test

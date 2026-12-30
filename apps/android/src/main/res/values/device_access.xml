@@ -11,6 +11,8 @@
     <string name="device_show_all">Show all devices (%1$d)</string>
     <string name="device_show_fewer">Collapse list</string>
     <string name="device_access_manage">Manage access</string>
+    <string name="device_access_manage_hint">Unlink this phone or end all sessions</string>
+    <string name="device_access_details_unavailable">Device details aren’t available yet</string>
     <string name="device_access_here">This phone</string>
     <string name="device_access_everywhere">All devices</string>
     <string name="account_sign_out_server">Your current server session will end. This phone will stay on the device list. Your library and history will be kept.</string>
@@ -20,7 +22,9 @@
     <string name="device_access_confirm_revoke">Revoke</string>
     <string name="device_access_confirm_unlink">Unlink</string>
     <string name="device_access_confirm_logout_all">End all</string>
-    <string name="device_access_unconfirmed">Could not confirm the result. Check your ID, password and connection status.</string>
+    <string name="device_access_unconfirmed">Could not confirm the result. Check your username, password and connection status.</string>
+    <string name="device_access_credentials">The username or password doesn’t match the account on this phone. Check both and try again.</string>
+    <string name="device_access_check_result">The server didn’t confirm the result. Check your connection and the device list before trying again.</string>
     <string name="device_access_working">Working…</string>
     <string name="account_sign_out_offline_help">Can’t reach the server?</string>
     <string name="account_sign_out_unavailable">The server is unreachable. Enter your password again to retry, or sign out of the server later.</string>

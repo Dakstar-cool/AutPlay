@@ -6,6 +6,8 @@ import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.SessionCredentialEnvelope
 import app.autplay.data.security.SessionCredentialEnvelopeCodec
 import app.autplay.data.settings.NonSecretSettingsStore
+import app.autplay.data.settings.VerifiedProfileLogin
+import app.autplay.data.settings.profileBindingKey
 import app.autplay.application.accountrecovery.hasAccountRecoveryPendingRecipient
 import app.autplay.application.selfpairing.hasSelfDevicePairingPendingRecipient
 import java.util.Base64
@@ -29,6 +31,25 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
         finishRemovalLocked()
         persistMissingOwnershipCutoff()
         val document = read() ?: return@serialized null
+        // A crash between a root write and detach must not publish the replacement as a login.
+        val pending = credentials.read(CredentialJournalSlots.portableEnrollment)
+        if (pending != null) try {
+            if (runCatching { decodePending(pending).isRotation() }.getOrDefault(true)) return@serialized document
+        } finally { pending.fill(0) }
+        val marker = settings.settings.first()
+        if (marker.activeUserId != null && marker.activeUserId.value != document.accountId) return@serialized null
+        if (marker.portableAccountId != null) {
+            if (marker.portableAccountId != document.accountId ||
+                marker.pendingPublicId != null && marker.pendingPublicId != document.publicId) return@serialized null
+            if (marker.portableAccountKeyThumbprint != document.keyThumbprint) {
+                // Offline reset can crash after writing the new root and before updating its marker.
+                // Only a verified predecessor can explain this mismatch.
+                val interrupted = marker.accountSignedOut && lineage()?.use { history ->
+                    history.predecessors.any { it.document.keyThumbprint == marker.portableAccountKeyThumbprint }
+                } == true
+                if (!interrupted) return@serialized null
+            }
+        }
         publishIdentity(document)
         document
     }
@@ -78,7 +99,8 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
     suspend fun canRotateOffline(): Boolean = BindingAuthorityWriteGate.serialized {
         val envelope = readEnvelope() ?: return@serialized false
         val current = settings.settings.first()
-        if (current.activeServerProfileId != null || current.m5Binding != null ||
+        if (current.activeServerProfileId != null || current.m5Binding != null || current.activeUserId != null ||
+            current.deviceId != null || current.signedInDeviceKeys.isNotEmpty() || current.onboardingRegistrationOrigin != null ||
             current.m5PendingExchangeCheckpoint != null || current.m5AdmissionCheckpoint != null ||
             credentials.hasPortableAccountPendingEnrollment() || credentials.hasPublicAccessPendingRegistration() ||
             credentials.hasSelfDevicePairingPendingRecipient() || credentials.hasAccountRecoveryPendingRecipient()) return@serialized false
@@ -87,6 +109,10 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
 
     /** Persist before contacting a server: an unknown result must never permit an offline reset. */
     suspend fun markServerEnrollmentAttempted(expectedDocument: PortableAccountDocument? = null) = BindingAuthorityWriteGate.serialized {
+        markServerEnrollmentAttemptedLocked(expectedDocument)
+    }
+
+    internal suspend fun markServerEnrollmentAttemptedLocked(expectedDocument: PortableAccountDocument?) {
         val envelope = requireNotNull(readEnvelope()) { "ACCOUNT_SECRET_UNAVAILABLE" }
         val current = document(envelope)
         require(expectedDocument == null || current.fields == expectedDocument.fields) { "ACCOUNT_CONTEXT_CHANGED" }
@@ -114,7 +140,7 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
             previous.document.keyThumbprint != replacement.document.keyThumbprint) { "ACCOUNT_IDENTITY_CONFLICT" }
         val envelope = readEnvelope()
         val current = envelope?.let(::document)
-        require(current == null || current.accountId == previous.document.accountId && current.publicId == previous.document.publicId) { "ACCOUNT_IDENTITY_CONFLICT" }
+        require(current == null || current.fields == previous.document.fields) { "ACCOUNT_IDENTITY_CONFLICT" }
         val lineage = current?.let { PortableAccountLineage.parse(it, envelope.portableAccountLineage) }
         return try {
             val entries = mergePredecessors(previous.predecessors + lineage?.predecessors.orEmpty() +
@@ -142,14 +168,17 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
     private suspend fun commitOfflineRotationLocked(previous: PortableAccountDocument, replacement: PortableAccountDocument, recovery: ByteArray) {
         requireNoCompetingEnrollment()
         val current = settings.settings.first()
-        require(current.activeServerProfileId == null && current.m5Binding == null && current.activeUserId == null) { "ACCOUNT_SERVER_ROTATION_REQUIRED" }
+        require(current.activeServerProfileId == null && current.m5Binding == null && current.activeUserId == null &&
+            current.deviceId == null && current.signedInDeviceKeys.isEmpty() && current.onboardingRegistrationOrigin == null) {
+            "ACCOUNT_SERVER_ROTATION_REQUIRED"
+        }
         val envelope = readEnvelope()
         val existing = envelope?.let(::document)
-        require(existing == null || existing.fields == previous.fields) { "ACCOUNT_CONTEXT_CHANGED" }
+        current.requireRestoreOwner(previous, existing)
         if (existing != null) PortableAccountLineage.parse(existing, envelope.portableAccountLineage).use {
             require(!it.everEnrolled) { "ACCOUNT_SERVER_ROTATION_REQUIRED" }
         }
-        commitRotationLocked(previous, replacement, recovery, existing == null, importedSinceMs = null)
+        commitRotationLocked(previous, replacement, recovery, existing == null, importedSinceMs = null, requireSignIn = true)
     }
 
     /** Read identity and cutoff together from the encrypted authority, never from UI markers. */
@@ -160,14 +189,17 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
     }
 
     /** A QR-authorized, pinned server binding may supply the encrypted passport without the password. */
-    suspend fun adoptFromAuthenticatedBinding(document: PortableAccountDocument, profile: app.autplay.domain.ServerProfileId, commit: String) =
+    suspend fun adoptFromAuthenticatedBinding(document: PortableAccountDocument, profile: app.autplay.domain.ServerProfileId,
+        commit: String, bindingKey: String) =
         BindingAuthorityWriteGate.serialized {
             val current = settings.settings.first()
             require(current.activeServerProfileId == profile && current.m5Binding?.bindingCommitId == commit &&
-                current.activeUserId?.value == document.accountId) { "ACCOUNT_CONTEXT_CHANGED" }
+                current.activeUserId?.value == document.accountId && current.profileBindingKey() == bindingKey) { "ACCOUNT_CONTEXT_CHANGED" }
             val previous = read()
             require(!credentials.hasPortableAccountPendingEnrollment()) { "ACCOUNT_CONNECTION_OUTCOME_PENDING" }
-            require(previous == null || previous.accountId == document.accountId) { "ACCOUNT_IDENTITY_CONFLICT" }
+            require(previous == null || previous.accountId == document.accountId && previous.publicId == document.publicId) {
+                "ACCOUNT_IDENTITY_CONFLICT"
+            }
             if (previous == null || !java.security.MessageDigest.isEqual(previous.encode(), document.encode())) {
                 val old = readEnvelope()
                 val ancestry = previous?.let { PortableAccountLineage.parse(it, old?.portableAccountLineage) }
@@ -186,7 +218,7 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
                     writeEnvelope(old.copy(portableAccountLineage = PortableAccountLineage(true, it.predecessors).encode(document)))
                 }
             }
-            publishIdentity(document)
+            publishIdentity(document, bindingKey = bindingKey)
         }
 
     /** Downloaded documents become local authority only after the password proves the key. */
@@ -216,14 +248,17 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
         }
     }
 
-    private suspend fun publishIdentity(document: PortableAccountDocument, registrationOrigin: String? = null) {
+    private suspend fun publishIdentity(document: PortableAccountDocument, registrationOrigin: String? = null,
+        bindingKey: String? = null) {
         settings.mutate { latest ->
+            if (bindingKey != null) require(latest.profileBindingKey() == bindingKey) { "ACCOUNT_CONTEXT_CHANGED" }
             require(latest.portableAccountId == null || latest.portableAccountId == document.accountId) { "ACCOUNT_IDENTITY_CONFLICT" }
             require(latest.activeUserId == null || latest.activeUserId.value == document.accountId) { "ACCOUNT_IDENTITY_CONFLICT" }
             if (registrationOrigin != null) {
                 require(!latest.accountSignedOut && latest.activeServerProfileId == null && latest.m5Binding == null) { "ACCOUNT_CONTEXT_CHANGED" }
             }
             latest.copy(portableAccountId = document.accountId, portableAccountKeyThumbprint = document.keyThumbprint,
+                verifiedProfileLogin = bindingKey?.let { VerifiedProfileLogin(document.publicId, it) } ?: latest.verifiedProfileLogin,
                 pendingPublicId = document.publicId, onboardingRegistrationOrigin = registrationOrigin ?: latest.onboardingRegistrationOrigin)
         }
     }
@@ -269,12 +304,24 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
         val current = settings.settings.first()
         require(current.m5Binding == null && current.activeUserId == null && current.activeServerProfileId == null &&
             (current.portableAccountId == null || current.portableAccountId == document.accountId)) { "ACCOUNT_CONTEXT_CHANGED" }
-        readEnvelope()?.let { saved ->
+        val saved = readEnvelope()
+        if (saved != null) {
             require(this.document(saved).fields == document.fields && saved.portableAccountRecoveryDocument == recovery) {
                 "ACCOUNT_IDENTITY_CONFLICT"
             }
-            return
         }
+        // An upgrade can mark education complete without an ID. Publishing this provisional
+        // ID must not open Home before a verified binding or an explicit offline sign-in.
+        if (current.onboardingRevision != 0 && current.pendingPublicId == null && current.portableAccountId == null) {
+            settings.mutate { latest ->
+                require(!latest.accountSignedOut && latest.activeServerProfileId == null && latest.m5Binding == null &&
+                    latest.activeUserId == null && latest.portableAccountId == null && latest.pendingPublicId == null) {
+                    "ACCOUNT_CONTEXT_CHANGED"
+                }
+                latest.copy(onboardingRevision = 0)
+            }
+        }
+        if (saved != null) return
         require(current.portableAccountId == null) { "ACCOUNT_SECRET_UNAVAILABLE" }
         val encoded = document.encode()
         try {
@@ -305,9 +352,71 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
 
     suspend fun verify(login: String, password: CharArray): Boolean = withContext(Dispatchers.Default) {
         val document = read() ?: return@withContext false
-        if (app.autplay.application.social.normalizeSocialPublicId(login) != document.publicId) return@withContext false
-        try { PortableAccountCrypto.unlock(document, password).use { true } }
+        verifyDocument(document, login, password)
+    }
+
+    internal fun verifyDocument(document: PortableAccountDocument, login: String, password: CharArray): Boolean {
+        if (app.autplay.application.social.normalizeSocialPublicId(login) != document.publicId) return false
+        return try { PortableAccountCrypto.unlock(document, password).use { true } }
         catch (_: IllegalArgumentException) { false }
+    }
+
+    internal suspend fun hasUnsavedRecovery(): Boolean = readEnvelope()?.portableAccountRecoveryDocument != null
+
+    internal suspend fun inspectRecoveryFile(bytes: ByteArray): String = parseRestoreFile(bytes).use { file ->
+        BindingAuthorityWriteGate.serialized {
+            requireNoCompetingEnrollment()
+            settings.settings.first().requireRestoreOwner(file.document, read())
+            file.document.publicId
+        }
+    }
+
+    /** One picker invocation, in memory only. Neither the password nor archive crosses the picker. */
+    internal class CopyGrant(
+        val accountId: String, val thumbprint: String, val commit: String?, val signedOut: Boolean,
+    ) {
+        val used = java.util.concurrent.atomic.AtomicBoolean()
+    }
+
+    internal suspend fun authorizeCopy(publicId: String, password: CharArray): CopyGrant {
+        val before = settings.settings.first()
+        val root = requireNotNull(read()) { "ACCOUNT_SECRET_UNAVAILABLE" }
+        require(verifyDocument(root, publicId, password)) { "ACCOUNT_AUTHENTICATION_FAILED" }
+        return BindingAuthorityWriteGate.serialized {
+            val current = settings.settings.first()
+            requireNoCompetingEnrollment()
+            require(current.accountSignedOut == before.accountSignedOut &&
+                current.m5Binding?.bindingCommitId == before.m5Binding?.bindingCommitId &&
+                root.fields == read()?.fields && current.pendingPublicId == root.publicId &&
+                current.portableAccountId == root.accountId && current.portableAccountKeyThumbprint == root.keyThumbprint &&
+                (current.activeUserId == null || current.activeUserId.value == root.accountId) &&
+                hasUnsavedRecovery()) { "ACCOUNT_CONTEXT_CHANGED" }
+            CopyGrant(root.accountId, root.keyThumbprint, current.m5Binding?.bindingCommitId, current.accountSignedOut)
+        }
+    }
+
+    internal suspend fun <T> withRecoveryCopy(grant: CopyGrant, use: (ByteArray) -> T): T {
+        require(grant.used.compareAndSet(false, true)) { "ACCOUNT_CONTEXT_CHANGED" }
+        val bytes = BindingAuthorityWriteGate.serialized {
+            requireNoCompetingEnrollment()
+            val current = settings.settings.first()
+            val envelope = requireNotNull(readEnvelope())
+            val root = document(envelope)
+            require(grant.accountId == root.accountId && grant.thumbprint == root.keyThumbprint &&
+                current.portableAccountId == grant.accountId && current.portableAccountKeyThumbprint == grant.thumbprint &&
+                current.pendingPublicId == root.publicId && current.accountSignedOut == grant.signedOut &&
+                current.m5Binding?.bindingCommitId == grant.commit &&
+                (current.activeUserId == null || current.activeUserId.value == grant.accountId)) { "ACCOUNT_CONTEXT_CHANGED" }
+            requireNotNull(envelope.portableAccountRecoveryDocument).toByteArray(Charsets.UTF_8)
+        }
+        return try {
+            parseRestoreFile(bytes).use {
+                require(it.document.accountId == grant.accountId && it.document.keyThumbprint == grant.thumbprint) {
+                    "ACCOUNT_CONTEXT_CHANGED"
+                }
+            }
+            use(bytes)
+        } finally { bytes.fill(0) }
     }
 
     suspend fun recoveryExport(): ByteArray? = readEnvelope()?.portableAccountRecoveryDocument?.toByteArray(Charsets.UTF_8)
@@ -321,14 +430,15 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
     suspend fun acknowledgeRecoveryCode(saved: CharArray) = BindingAuthorityWriteGate.serialized {
         val envelope = requireNotNull(readEnvelope())
         val bytes = requireNotNull(envelope.portableAccountRecoveryDocument).toByteArray(Charsets.UTF_8)
-        val code = PortableRecoveryFile.decodeCode(saved)
         try {
-            PortableRecoveryFile.parse(bytes).use {
-                require(java.security.MessageDigest.isEqual(it.code, code)) { "ACCOUNT_RECOVERY_SAVE_FAILED" }
-                // A short code restores only the current root; its ancestor archive still needs export.
-                if (it.predecessors.isEmpty()) writeEnvelope(envelope.copy(portableAccountRecoveryDocument = null))
-            }
-        } finally { bytes.fill(0); code.fill(0) }
+            val code = PortableRecoveryFile.decodeCode(saved)
+            try {
+                PortableRecoveryFile.parse(bytes).use {
+                    require(java.security.MessageDigest.isEqual(it.code, code)) { "ACCOUNT_RECOVERY_SAVE_FAILED" }
+                    // A code does not confirm that the recovery archive was written and read back.
+                }
+            } finally { code.fill(0) }
+        } finally { bytes.fill(0) }
     }
 
     /** Only called after a verified server rotation receipt; the pending command remains until detach. */
@@ -337,18 +447,22 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
         commitRotationLocked(previous, replacement, recovery, everEnrolled = true, importedSinceMs = importedSinceMs)
     }
 
-    private suspend fun commitRotationLocked(previous: PortableAccountDocument, replacement: PortableAccountDocument, recovery: ByteArray?,
-        everEnrolled: Boolean, importedSinceMs: Long?) {
+    internal suspend fun commitRotationLocked(previous: PortableAccountDocument, replacement: PortableAccountDocument, recovery: ByteArray?,
+        everEnrolled: Boolean, importedSinceMs: Long?, requireSignIn: Boolean = recovery != null) {
         require(previous.accountId == replacement.accountId && previous.publicId == replacement.publicId &&
             previous.keyThumbprint != replacement.keyThumbprint) { "ACCOUNT_IDENTITY_CONFLICT" }
         require(importedSinceMs == null || importedSinceMs >= 0) { "ACCOUNT_CONTEXT_CHANGED" }
         val old = readEnvelope()
         val current = old?.let(::document)
-        require(current == null || current.accountId == previous.accountId &&
-            current.keyThumbprint in setOf(previous.keyThumbprint, replacement.keyThumbprint)) { "ACCOUNT_IDENTITY_CONFLICT" }
+        require(current == null || current.fields == previous.fields || current.fields == replacement.fields) { "ACCOUNT_IDENTITY_CONFLICT" }
         val now = settings.settings.first()
         require((now.activeUserId == null || now.activeUserId.value == previous.accountId) &&
-            (now.portableAccountId == null || now.portableAccountId == previous.accountId)) { "ACCOUNT_CONTEXT_CHANGED" }
+            (now.portableAccountId == null || now.portableAccountId == previous.accountId) &&
+            (now.pendingPublicId == null || now.pendingPublicId == previous.publicId) &&
+            (now.portableAccountKeyThumbprint == null || now.portableAccountKeyThumbprint == previous.keyThumbprint ||
+                current?.fields == replacement.fields && now.portableAccountKeyThumbprint == replacement.keyThumbprint)) {
+            "ACCOUNT_CONTEXT_CHANGED"
+        }
         if (recovery == null) {
             require(old != null && current?.fields == replacement.fields) { "ACCOUNT_RECOVERY_INVALID" }
             PortableAccountLineage.parse(replacement, old.portableAccountLineage).use {
@@ -366,12 +480,23 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
                 val fullRecovery = PortableRecoveryFile.encode(replacement, file.code, merged)
                 try {
                     val encoded = replacement.encode()
-                    try { writeEnvelope(SessionCredentialEnvelope("portable-account", null, 0,
-                        portableAccountDocument = encoded.toString(Charsets.UTF_8),
-                        portableAccountRecoveryDocument = fullRecovery.toString(Charsets.UTF_8),
-                        portableAccountStandaloneSinceMs = old?.portableAccountStandaloneSinceMs ?: importedSinceMs ?: System.currentTimeMillis(),
-                        portableAccountLineage = PortableAccountLineage(everEnrolled || saved?.everEnrolled == true, merged).encode(replacement))) }
-                    finally { encoded.fill(0) }
+                    try {
+                        // Close access before a crash can expose the new ID through recoverIdentity,
+                        // including upgrades whose onboarding revision is already complete.
+                        if (requireSignIn) settings.mutate { latest ->
+                            require(latest.activeServerProfileId == now.activeServerProfileId &&
+                                latest.m5Binding?.bindingCommitId == now.m5Binding?.bindingCommitId &&
+                                latest.activeUserId == now.activeUserId && latest.portableAccountId == now.portableAccountId &&
+                                latest.portableAccountKeyThumbprint == now.portableAccountKeyThumbprint &&
+                                latest.pendingPublicId == now.pendingPublicId) { "ACCOUNT_CONTEXT_CHANGED" }
+                            latest.copy(accountSignedOut = true, onboardingRegistrationOrigin = null)
+                        }
+                        writeEnvelope(SessionCredentialEnvelope("portable-account", null, 0,
+                            portableAccountDocument = encoded.toString(Charsets.UTF_8),
+                            portableAccountRecoveryDocument = fullRecovery.toString(Charsets.UTF_8),
+                            portableAccountStandaloneSinceMs = old?.portableAccountStandaloneSinceMs ?: importedSinceMs ?: System.currentTimeMillis(),
+                            portableAccountLineage = PortableAccountLineage(everEnrolled || saved?.everEnrolled == true, merged).encode(replacement)))
+                    } finally { encoded.fill(0) }
                 } finally { fullRecovery.fill(0) }
             } finally { saved?.close() }
         }
@@ -380,6 +505,7 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
     }
 
     suspend fun acknowledgeRecoveryExport(saved: ByteArray) = BindingAuthorityWriteGate.serialized {
+        requireNoCompetingEnrollment()
         val envelope = requireNotNull(readEnvelope())
         val expected = requireNotNull(envelope.portableAccountRecoveryDocument).toByteArray(Charsets.UTF_8)
         try { check(java.security.MessageDigest.isEqual(expected, saved)) { "ACCOUNT_RECOVERY_SAVE_FAILED" } }

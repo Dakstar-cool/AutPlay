@@ -71,8 +71,12 @@ internal fun DeviceAccessMenu(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            AutPlayPlatformIcon(AutPlayIcon.Privacy, null, Modifier.size(20.dp), MaterialTheme.colorScheme.primary)
-            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            AutPlayPlatformIcon(AutPlayIcon.Privacy, null, Modifier.size(20.dp), MaterialTheme.colorScheme.error)
+            Column(Modifier.weight(1f).padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(R.string.device_access_manage_hint),
+                    style = MaterialTheme.typography.bodySmall, color = AutPlayTokens.colors.mutedText)
+            }
             AccessArrow()
         }
     }
@@ -139,8 +143,7 @@ private fun AccessDivider() {
 
 @Composable
 private fun AccessOption(action: ProfileRemoteAction, busy: Boolean, onClick: (ProfileRemoteAction) -> Unit) {
-    val tint = if (action == ProfileRemoteAction.REVOKE_CURRENT_DEVICE) MaterialTheme.colorScheme.error
-        else MaterialTheme.colorScheme.primary
+    val tint = MaterialTheme.colorScheme.error
     Row(
         Modifier.fillMaxWidth().heightIn(min = 56.dp)
             .clickable(enabled = !busy, role = Role.Button) { onClick(action) }

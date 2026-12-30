@@ -131,7 +131,7 @@ class PortableAccountCryptoTest {
 
     @Test fun closedSecretCannotSignAndPasswordRulesAllowPassphrases() {
         assertFalse(PortableAccountCrypto.validPassword("short".toCharArray()))
-        assertFalse(PortableAccountCrypto.validPassword("aaaaaaaaaaaaaaaa".toCharArray()))
+        assertTrue(PortableAccountCrypto.validPassword("aaaaaaaaaaaaaaaa".toCharArray()))
         assertTrue(PortableAccountCrypto.validPassword("длинная фраза для входа!".toCharArray()))
         PortableAccountCrypto.create("owner", password).use { created ->
             val unlocked = PortableAccountCrypto.unlock(created.document, password)
@@ -140,16 +140,16 @@ class PortableAccountCryptoTest {
         }
     }
 
-    @Test fun sevenCodePointsRequirePunctuationOrSymbolButNotWhitespace() {
-        assertTrue(PortableAccountCrypto.validPassword("abc123!".toCharArray()))
-        assertFalse(PortableAccountCrypto.validPassword("abc12!".toCharArray()))
-        assertFalse(PortableAccountCrypto.validPassword("abc1234".toCharArray()))
-        assertFalse(PortableAccountCrypto.validPassword("abc123 ".toCharArray()))
-        assertFalse(PortableAccountCrypto.validPassword("abc123\n".toCharArray()))
-        assertTrue(PortableAccountCrypto.validPassword(("a".repeat(127) + "!").toCharArray()))
-        assertFalse(PortableAccountCrypto.validPassword(("a".repeat(128) + "!").toCharArray()))
-        PortableAccountCrypto.create("minimum", "abc123!".toCharArray()).use {
-            PortableAccountCrypto.unlock(it.document, "abc123!".toCharArray()).close()
+    @Test fun newPasswordsNeedOnlyEightUnicodeCodePoints() {
+        for (tooShort in listOf("abc123!", "1234567", "123456🎧")) {
+            assertFalse(PortableAccountCrypto.validPassword(tooShort.toCharArray()))
+        }
+        for (valid in listOf("12345678", "aaaaaaaa", "музыкана", "1234567🎧", "a".repeat(129))) {
+            assertTrue(PortableAccountCrypto.validPassword(valid.toCharArray()))
+        }
+        val minimum = "abcdefgh".toCharArray()
+        PortableAccountCrypto.create("minimum", minimum).use {
+            PortableAccountCrypto.unlock(it.document, minimum).close()
         }
     }
 
@@ -158,7 +158,7 @@ class PortableAccountCryptoTest {
         val document = PortableAccountDocument.parse(bytes)
         val legacy = "coffee rain snowy garden".toCharArray()
         try {
-            assertFalse(PortableAccountCrypto.validPassword(legacy))
+            assertTrue(PortableAccountCrypto.validPassword(legacy))
             PortableAccountCrypto.unlock(document, legacy).use {
                 assertEquals("legacy_fixture", it.document.publicId)
             }

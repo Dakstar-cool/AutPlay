@@ -121,7 +121,6 @@ import app.autplay.application.sync.WaveAnswerAuthority
 import app.autplay.application.server.ServerFeatureRepository
 import app.autplay.application.server.ServerFeatureStateRepository
 import app.autplay.application.wave.WaveCoordinator
-import app.autplay.application.profilepairing.PairingFailure
 import app.autplay.application.profilepairing.PairingFlowSnapshot
 import app.autplay.application.profilepairing.PairingState
 import app.autplay.application.profilepairing.OkHttpProfilePairingPort
@@ -217,7 +216,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlin.math.ceil
 import kotlinx.coroutines.CoroutineScope
-import app.autplay.application.portableaccount.hasPortableAccountPendingEnrollment
+import app.autplay.application.accountrecovery.hasAccountRecoveryPendingRecipient
+import app.autplay.application.selfpairing.SelfPairingRecipientState
+import app.autplay.application.selfpairing.hasSelfDevicePairingPendingRecipient
 import app.autplay.application.portableaccount.PendingAccountConnection
 import app.autplay.application.portableaccount.PortableAccountRuntime.Enrollment
 import kotlinx.coroutines.CancellationException
@@ -524,6 +525,7 @@ internal fun AutPlayBootstrap(
                     deviceKeys = pairingDeviceKeys,
                     appVersion = BuildConfig.VERSION_NAME,
                     allowUnsafeDevelopmentHttp = allowUnsafePairingHttp,
+                    client = app.autplay.data.network.ServerHttpClients.capabilities,
                 )
             }
             val pairingRuntime = remember(
@@ -566,15 +568,14 @@ internal fun AutPlayBootstrap(
             val pairingRuntimeState by pairingRuntime.state.collectAsState()
             val pairingLifecycle = LocalLifecycleOwner.current.lifecycle
             LaunchedEffect(pairingRuntime, pairingLifecycle, settings.m5Binding?.bindingCommitId, settings.accountSignedOut) {
-                if (settings.m5Binding == null || settings.accountSignedOut) return@LaunchedEffect
+                val commit = settings.m5Binding?.bindingCommitId ?: return@LaunchedEffect
+                if (settings.accountSignedOut) return@LaunchedEffect
                 pairingLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     var previouslyOffline = false
                     networkAvailability(context.getSystemService(android.net.ConnectivityManager::class.java)).collect { online ->
                         val reconnected = previouslyOffline && online
                         previouslyOffline = !online
-                        if (reconnected && pairingRuntime.state.value.pairing == PairingState.Blocked(PairingFailure.SERVER_UNAVAILABLE)) {
-                            pairingRuntime.recoverAndRefresh()
-                        }
+                        if (reconnected) pairingRuntime.recoverUnavailableBinding(commit)
                     }
                 }
             }
@@ -607,7 +608,7 @@ internal fun AutPlayBootstrap(
                     selfPairingTransport,
                 )
             }
-            val selfPairingRecipient = remember(settingsStore, pairingRuntime, pairingPort, selfPairingTransport) {
+            val selfPairingRecipient = remember(settingsStore, pairingRuntime, pairingPort, selfPairingTransport, context) {
                 app.autplay.application.selfpairing.SelfPairingRecipientRuntime(
                     credentials = pairingCredentialStore,
                     keys = pairingDeviceKeys,
@@ -620,6 +621,8 @@ internal fun AutPlayBootstrap(
                         settingsStore.settings.first().let { current ->
                             current.activeServerProfileId != null || current.activeUserId != null ||
                                 current.deviceId != null || current.m5Binding != null ||
+                                current.onboardingRegistrationOrigin != null ||
+                                (!hasCompletedOnboarding(current) && current.portableAccountId != null) ||
                                 current.m5PendingExchangeCheckpoint != null || current.m5AdmissionCheckpoint != null
                         }
                     },
@@ -633,6 +636,11 @@ internal fun AutPlayBootstrap(
                         accountId != null && app.autplay.data.settings.signedInDeviceKeyScope(
                             identity.serverInstanceId, identity.thumbprint, app.autplay.domain.UserId(accountId),
                         ) in current.signedInDeviceKeys
+                    },
+                    onDurableBinding = { intent ->
+                        completePhoneOnboarding(settingsStore, intent) { profile ->
+                            AutPlayRuntime.socialPort(context, intent.identity.apiOrigin).ownPublicId(profile)
+                        }
                     },
                 )
             }
@@ -725,10 +733,17 @@ internal fun AutPlayBootstrap(
                 )
             }
             val onboardingComplete = hasCompletedOnboarding(settings)
+            var journalChecked by remember(portableAccountRuntime) { mutableStateOf(false) }
+            val rotationPending = portableAccountUi.state.status.pendingRotation != null
+            val resumeHome = journalChecked && onboardingComplete && !rotationPending
             var onboardingChecked by remember(portableAccountRuntime, onboardingComplete) { mutableStateOf(false) }
+            var startupIssue by remember(portableAccountRuntime, onboardingComplete) { mutableStateOf<Int?>(null) }
+            var startupAttempt by remember { mutableStateOf(0) }
             val selfPairingUi = rememberSelfPairingUi(
                 selfPairingSource, selfPairingRecipient, pairingRuntimeState.pairing,
-                publicRegistrationState, binding != null, onboardingComplete || settings.accountSignedOut,
+                publicRegistrationState, binding != null, resumeHome,
+                externallyBlocked = !journalChecked || startupIssue != null || portableAccountUi.state.status.pendingEnrollment ||
+                    settings.onboardingRegistrationOrigin != null || !onboardingComplete && settings.portableAccountId != null,
             )
             LaunchedEffect(
                 admissionRuntime,
@@ -736,27 +751,65 @@ internal fun AutPlayBootstrap(
                 portableAccountRuntime,
                 admissionRecoveryBootstrap,
                 onboardingComplete,
+                startupAttempt,
             ) {
-                if (!onboardingComplete) {
-                    val pending = pairingCredentialStore.hasPortableAccountPendingEnrollment()
-                    if (pending && !settings.accountSignedOut) {
-                        portableAccountRuntime.resume()
-                    } else if (pending || (!settings.accountSignedOut && settings.m5Binding == null)) {
-                        // Local creation writes the encrypted profile before publishing its settings.
-                        portableAccountRuntime.refresh()
-                    }
-                    if (!settings.accountSignedOut && !portableAccountRuntime.state.value.pendingEnrollment) {
-                        val current = settingsStore.settings.first()
-                        if (current.m5Binding != null && current.portableAccountId != null &&
-                            current.portableAccountId == current.activeUserId?.value) {
-                            current.pendingPublicId?.let { completeOnboarding(settingsStore, it) }
-                        }
-                    }
+                // A rotation can survive a process death on either side of sign-out. It has
+                // no session receipt and can only be retried from the recovery screen.
+                val journal = try {
+                    portableAccountRuntime.inspectPending()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    startupIssue = R.string.portable_account_operation_failed
+                    return@LaunchedEffect
+                }
+                journalChecked = true
+                if (journal.pendingRotation != null) {
                     onboardingChecked = true
                     return@LaunchedEffect
                 }
+                if (!onboardingComplete) {
+                    try {
+                        val pending = journal.pendingEnrollment
+                        if (pairingCredentialStore.hasAccountRecoveryPendingRecipient()) {
+                            startupIssue = R.string.account_start_recovery_pending
+                            return@LaunchedEffect
+                        }
+                        if (pending && pairingCredentialStore.hasSelfDevicePairingPendingRecipient()) {
+                            startupIssue = R.string.self_pairing_busy
+                            return@LaunchedEffect
+                        }
+                        if (!pending) {
+                            // An encrypted claim/exchange owns startup, even without a local ID.
+                            selfPairingRecipient.resume()
+                            if (selfPairingRecipient.state.value != SelfPairingRecipientState.Idle) {
+                                onboardingChecked = true
+                                return@LaunchedEffect
+                            }
+                        }
+                        if (pending && !settings.accountSignedOut) {
+                            portableAccountRuntime.resume()
+                        } else if (pending || settings.m5Binding == null) {
+                            // Local creation writes the encrypted profile before publishing its settings.
+                            portableAccountRuntime.refresh()
+                        }
+                        if (!settings.accountSignedOut && !portableAccountRuntime.state.value.pendingEnrollment) {
+                            val current = settingsStore.settings.first()
+                            if (current.m5Binding != null && current.portableAccountId != null &&
+                                current.portableAccountId == current.activeUserId?.value) {
+                                current.pendingPublicId?.let { completeOnboarding(settingsStore, it) }
+                            }
+                        }
+                        onboardingChecked = true
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        startupIssue = R.string.portable_account_operation_failed
+                    }
+                    return@LaunchedEffect
+                }
                 portableAccountRuntime.store.recoverIdentity()
-                if (portableAccountUi.state.status.pendingEnrollment || pairingCredentialStore.hasPortableAccountPendingEnrollment()) {
+                if (journal.pendingEnrollment) {
                     portableAccountRuntime.resume()
                     return@LaunchedEffect
                 }
@@ -779,12 +832,21 @@ internal fun AutPlayBootstrap(
                     }
                 }
             }
-            LaunchedEffect(portableAccountRuntime, settings.m5Binding?.bindingCommitId, onboardingComplete) {
-                if (onboardingComplete) portableAccountRuntime.refresh()
+            LaunchedEffect(portableAccountRuntime, pairingLifecycle, settings.m5Binding?.bindingCommitId,
+                settings.activeServerProfileId, settings.activeUserId, settings.serverBaseUrl, resumeHome) {
+                if (!resumeHome) return@LaunchedEffect
+                portableAccountRuntime.refresh()
+                if (settings.m5Binding != null) {
+                    pairingLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                        portableAccountRuntime.retryIncompleteProfile(
+                            networkAvailability(context.getSystemService(android.net.ConnectivityManager::class.java))
+                        )
+                    }
+                }
             }
             LaunchedEffect(portableAccountRuntime, settings.portableAccountId, settings.activeServerProfileId,
-                settings.activeUserId, settings.m5Binding?.bindingCommitId, onboardingComplete) {
-                if (!onboardingComplete) return@LaunchedEffect
+                settings.activeUserId, settings.m5Binding?.bindingCommitId, resumeHome) {
+                if (!resumeHome) return@LaunchedEffect
                 val owner = portableAccountRuntime.store.ownership() ?: return@LaunchedEffect
                 try {
                     portableAccountData.persistOwnership(owner.accountId, null, owner.standaloneSinceMs)
@@ -798,8 +860,8 @@ internal fun AutPlayBootstrap(
                 catch (_: Exception) { pairingSafeError = "ACCOUNT_SCOPE_IDENTITY_CONFLICT" }
             }
             var waveCoordinator by remember { mutableStateOf<WaveCoordinator?>(null) }
-            LaunchedEffect(binding, onboardingComplete, settings.serverBaseUrl, settings.accountSignedOut) {
-                val eligible = binding != null && onboardingComplete && !settings.accountSignedOut
+            LaunchedEffect(binding, resumeHome, settings.serverBaseUrl, settings.accountSignedOut) {
+                val eligible = binding != null && resumeHome && !settings.accountSignedOut
                 if (!eligible) {
                     AutPlayRuntime.releaseWaveCoordinator()
                 }
@@ -812,13 +874,45 @@ internal fun AutPlayBootstrap(
                 val checkForUpdate = rememberAndroidUpdatePrompt()
                 Surface(modifier = Modifier.fillMaxSize()) {
                     var offlineSignIn by rememberSaveable(settings.accountSignedOut) { mutableStateOf(false) }
+                    var returnServer by remember(onboardingComplete) { mutableStateOf<String?>(null) }
+                    var returnId by remember(onboardingComplete) { mutableStateOf<String?>(null) }
+                    var returnToSignIn by remember(onboardingComplete) { mutableStateOf(false) }
                     val accountStatus = portableAccountUi.state.status
-                    if (!onboardingComplete && !onboardingChecked && !accountStatus.pendingEnrollment && accountStatus.error == null) {
+                    val phoneActive = selfPairingUi.state.recipient != SelfPairingRecipientState.Idle &&
+                        selfPairingUi.state.recipient != SelfPairingRecipientState.Connected
+                    val issue = startupIssue
+                    if (issue != null) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Column(Modifier.verticalScroll(rememberScrollState()).padding(24.dp)) {
+                                Text(stringResource(issue))
+                                Button(onClick = { startupIssue = null; startupAttempt++ }) {
+                                    Text(stringResource(R.string.onboarding_check_connection))
+                                }
+                            }
+                        }
+                    } else if (!journalChecked) {
                         Box(contentAlignment = Alignment.Center) { Text(BOOTSTRAP_LABEL) }
-                    } else if (!accountStatus.pendingEnrollment && settings.accountSignedOut && offlineSignIn && settings.portableAccountId != null) {
+                    } else if (portableAccountUi.showRestore) {
+                        val result = (portableAccountUi.restore.page as? RestorePage.Copy)?.result
+                        AccountRestoreScreen(
+                            account = portableAccountUi,
+                            settings = settings,
+                            allowUnsafeServerQr = allowUnsafePairingHttp,
+                            onReturnToSignIn = { server, publicId ->
+                                returnServer = server
+                                returnId = publicId
+                                if (result != null) offlineSignIn = result.server == null
+                            },
+                        )
+                    } else if (!onboardingComplete && !onboardingChecked && !phoneActive && !accountStatus.pendingEnrollment) {
+                        Box(contentAlignment = Alignment.Center) { Text(BOOTSTRAP_LABEL) }
+                    } else if (!accountStatus.pendingEnrollment && !phoneActive && settings.accountSignedOut && offlineSignIn && settings.portableAccountId != null) {
                         app.autplay.ui.profilepairing.AccountSignInScreen(
                             publicId = settings.pendingPublicId.orEmpty(),
                             onBackToServer = { offlineSignIn = false },
+                            onForgotPassword = {
+                                portableAccountUi.restore.open(returnServer ?: settings.serverBaseUrl, settings.pendingPublicId)
+                            },
                             signIn = portableAccountRuntime::signInLocal,
                         )
                     } else if (!onboardingComplete) {
@@ -829,7 +923,14 @@ internal fun AutPlayBootstrap(
                             AutPlayDialog(
                                 onDismissRequest = { reply.complete(false) },
                                 title = { Text(stringResource(R.string.profile_connection_trust)) },
-                                text = { Text(listOf(server.apiOrigin, server.streamOrigin).distinct().joinToString("\n")) },
+                                text = {
+                                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                                        Text(stringResource(R.string.account_start_account_server, server.apiOrigin))
+                                        if (server.streamOrigin != server.apiOrigin) {
+                                            Text(stringResource(R.string.account_start_music_server, server.streamOrigin))
+                                        }
+                                    }
+                                },
                                 confirmButton = { Button(onClick = { reply.complete(true) }) { Text(stringResource(R.string.profile_trust_server)) } },
                                 dismissButton = { TextButton(onClick = { reply.complete(false) }) { Text(stringResource(R.string.profile_cancel)) } },
                             )
@@ -860,8 +961,13 @@ internal fun AutPlayBootstrap(
                         }
                         val registrationOrigin = settings.onboardingRegistrationOrigin?.takeIf { savedPublicId != null }
                         WelcomeOnboardingScreen(
-                            initialPublicId = settings.pendingPublicId,
-                            initialServer = registrationOrigin ?: settings.serverBaseUrl,
+                            initialPublicId = accountStatus.publicId ?: settings.pendingPublicId ?: returnId,
+                            initialServer = registrationOrigin ?: returnServer ?: settings.serverBaseUrl,
+                            preferSignIn = returnToSignIn,
+                            onRecoverAccount = { server, publicId, fromSignIn ->
+                                returnToSignIn = fromSignIn
+                                portableAccountUi.restore.open(server, publicId)
+                            },
                             startWithSignIn = settings.accountSignedOut || (accountStatus.publicId != null && savedPublicId == null),
                             pendingEnrollment = accountStatus.pendingEnrollment,
                             pendingConnection = accountStatus.pendingConnection,
@@ -880,11 +986,12 @@ internal fun AutPlayBootstrap(
                             serverSignInError = { portableAccountRuntime.state.value.error },
                             serverConnectionIssue = { pairingRuntime.state.value.connectionIssue },
                             allowUnsafeServerQr = allowUnsafePairingHttp,
-                            signInFooter = {
-                                if (settings.accountSignedOut && settings.portableAccountId == null) {
-                                    app.autplay.ui.profilepairing.SelfPairingCard(selfPairingUi.state, selfPairingUi.actions)
-                                }
+                            onConnectPhone = selfPairingUi.actions.scan.takeIf {
+                                selfPairingUi.state.canScan && accountStatus.publicId == null && settings.portableAccountId == null
                             },
+                            phoneContent = if (phoneActive) {
+                                { usePassword -> FirstRunPhone(selfPairingUi, usePassword) }
+                            } else null,
                             createAccount = portableAccountRuntime::create,
                             existingAccount = { origin, publicId, password ->
                                 connectAccount(origin, publicId, password, Enrollment.SIGN_IN)
@@ -1130,7 +1237,9 @@ private fun OfflineLibraryScreen(
     ) {
         refreshDeveloperModeApproval()
     }
-    val (ownerProvisioningCoordinator, ownerProvisioningState) = rememberOwnerProvisioning(binding, settings)
+    val (ownerProvisioningCoordinator, ownerProvisioningState) = rememberOwnerProvisioning(
+        binding?.takeIf { it.canQueryOwnerLists(settings, pairingRuntimeState.pairing) }, settings,
+    )
     val publicInvitationPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -1182,30 +1291,6 @@ private fun OfflineLibraryScreen(
             ?.let(pairingRuntime::exchangeInvitation)
     }
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(binding, lifecycleOwner) {
-        val active = binding ?: return@LaunchedEffect
-        val scheduler = AutPlayRuntime.syncScheduler(context)
-        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                try {
-                    scheduler.enqueueIfIdle(app.autplay.work.DeferredWorkRequest(
-                        app.autplay.work.DeferredWorkKind.SYNC,
-                        app.autplay.work.DeferredWorkSubject.Device(active.deviceId),
-                        active.serverProfileId,
-                    ))
-                    val owner = portableAccountUi.runtime.store.ownership()
-                    if (owner?.accountId == active.userId.value) {
-                        app.autplay.work.PortableAccountWork.enqueue(context, owner.accountId, active.serverProfileId.value)
-                    }
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // Room retains intent and the next bounded foreground tick can retry.
-                }
-                delay(5_000L)
-            }
-        }
-    }
     val navigation = rememberAutPlayNavigationState(initialDestination)
     val (socialRuntime, socialState) = rememberMainSocialUi(binding, settings, waveCoordinator, navigation)
     val coreProductRepository = remember(context) { CoreProductRepository(AutPlayRuntime.database(context)) }
@@ -1346,7 +1431,11 @@ private fun OfflineLibraryScreen(
             sliceRepository.observePlaylistOrderConflicts(activeProfileId)
         } else kotlinx.coroutines.flow.flowOf(emptyList())
     }.collectAsState(initial = emptyList())
-    val syncStatus = repositorySnapshot.syncStatus
+    val accountSync = rememberAccountSync(
+        binding, settings, settingsStore, syncScheduler, portableAccountUi.runtime.store,
+        pairingRuntime, repositorySnapshot.syncStatus,
+    )
+    val syncStatus = accountSync.status
     val waveLibrarySyncing = binding != null && syncStatus.lastErrorCode == null &&
         syncStatus.bootstrapState in setOf("NOT_STARTED", "BOOTSTRAPPING", "RESET_REQUIRED")
     LaunchedEffect(stableError, libraryEntries, binding) {
@@ -2278,6 +2367,8 @@ private fun OfflineLibraryScreen(
             pairing = pairingRuntimeState.pairing,
             connectionIssue = pairingRuntimeState.connectionIssue,
             unreachableServerOrigin = pairingRuntimeState.unreachableServerOrigin,
+            boundServerOrigin = settings.serverBaseUrl?.takeIf { binding != null && !settings.accountSignedOut },
+            syncStatus = syncStatus.takeIf { binding != null && !settings.accountSignedOut },
             selfPairing = selfPairingUi.state,
             portableAccount = portableAccountUi.state,
             publicAccountRegistration = publicRegistrationState.takeIf { binding == null },
@@ -2335,7 +2426,7 @@ private fun OfflineLibraryScreen(
         selectedTrackRefId = { selectedTrackRefId },
         sliceRepository = sliceRepository,
         chooseTrackDownload = chooseTrackDownload,
-        syncScheduler = syncScheduler,
+        accountSync = accountSync,
         resolvePlaylistOrder = { expected, choice ->
             val owner = binding
             owner != null && sliceRepository.resolvePlaylistOrder(owner, expected, choice)
@@ -2454,6 +2545,8 @@ private fun OfflineLibraryScreen(
                 hasPairingCheckpoint = settings.m5Binding != null,
                 pairing = pairingRuntimeState.pairing,
                 sync = syncStatus,
+                issue = pairingRuntimeState.connectionIssue,
+                profileFailure = portableAccountUi.state.status.profileFailure,
             ),
             preparingDownloads = preparingDownloads.keys.toSet(),
             historyState = historyState.copy(current = queueProjection?.takeIf {
@@ -2560,14 +2653,25 @@ private data class OfflineActivityLaunchers(
     val startServerImport: ManagedActivityResultLauncher<Array<String>, Uri?>,
 )
 
+/** Sona advertises enrollment management only to owners/admins. The API still authorizes each request. */
+internal fun ClientEventBinding.canQueryOwnerLists(settings: NonSecretSettings, pairing: PairingState): Boolean {
+    if (settings.accountSignedOut) return false
+    val checkpoint = settings.m5Binding ?: return true // Legacy sessions do not expose signed capabilities.
+    val connected = pairing as? PairingState.Connected ?: return false
+    return connected.snapshot.bindingCommitId == checkpoint.bindingCommitId &&
+        connected.snapshot.serverProfileId == serverProfileId && connected.snapshot.apiOrigin == settings.serverBaseUrl &&
+        connected.capabilities.userId == userId && connected.capabilities.deviceId == deviceId &&
+        "createEnrollmentInvitation" in connected.capabilities.supportedOperations
+}
+
 @Composable
 private fun rememberOwnerProvisioning(binding: ClientEventBinding?, settings: NonSecretSettings):
     Pair<OwnerProvisioningCoordinator?, OwnerProvisioningUiState> {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val activeProfileId = binding?.serverProfileId?.value
     val ownerProvisioningCoordinator = remember(
-        activeProfileId,
+        binding,
+        settings.m5Binding?.bindingCommitId,
         settings.serverBaseUrl,
         context,
     ) {

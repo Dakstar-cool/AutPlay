@@ -3,10 +3,46 @@ package app.autplay
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 import app.autplay.application.profilepairing.OriginNormalizer
+import app.autplay.application.selfpairing.SelfPairingIdentity
+import app.autplay.application.selfpairing.SelfPairingQr
+import app.autplay.ui.signInServerOriginFromQr
+import java.time.Instant
 
 class EnrollmentQrScannerTest {
+    @Test
+    fun wrongPurposeOnlyReturnsGuidanceAndNeverAnOriginFromInsideThePhoneCode() {
+        val server = "https://mobile.test:8443"
+        val id = "11111111-1111-4111-8111-111111111111"
+        val phone = SelfPairingQr(
+            id, SelfPairingIdentity(id, 1, "b".repeat(64), server, server),
+            Instant.parse("2024-01-01T00:00:00Z"), "A".repeat(43).toByteArray(),
+        ).use { it.encode().toString(Charsets.UTF_8) }
+        assertEquals(R.string.account_start_use_phone_qr, qrPurposeMismatch(QrScanPurpose.Server, phone))
+        assertEquals(R.string.account_start_use_server_qr, qrPurposeMismatch(QrScanPurpose.Phone, server))
+        assertNull(signInServerOriginFromQr(phone))
+        assertNull(qrPurposeMismatch(QrScanPurpose.Phone, phone))
+        assertNull(qrPurposeMismatch(QrScanPurpose.Server, server))
+        for (purpose in listOf(QrScanPurpose.AccountInvitation, QrScanPurpose.DeviceInvitation, QrScanPurpose.Generic)) {
+            assertNull(qrPurposeMismatch(purpose, phone))
+            assertNull(qrPurposeMismatch(purpose, server))
+        }
+    }
+
+    @Test
+    fun ambiguousInputsAreNotClassifiedAsServerOrPhone() {
+        for (value in listOf(
+            """{"format":"autplay-self-device-pairing"}""", """{"invitation_secret":"fixture"}""",
+            "https://user:password@server.test", "https://server.test/?secret=fixture", "x".repeat(4097),
+        )) {
+            assertNull(qrPurposeMismatch(QrScanPurpose.Server, value))
+            assertNull(qrPurposeMismatch(QrScanPurpose.Phone, value))
+            assertNull(signInServerOriginFromQr(value))
+        }
+    }
+
     @Test
     fun decodesServerAddressGeneratedByAdminWebWithItsPortPreserved() {
         val rows = requireNotNull(javaClass.getResourceAsStream("/server-connection-qr.txt"))

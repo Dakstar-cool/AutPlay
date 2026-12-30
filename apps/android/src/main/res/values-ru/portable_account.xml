@@ -2,10 +2,10 @@
     <string name="account_statistics_description">История прослушиваний аккаунта со всех подключённых устройств. Обновляется при открытии профиля или по кнопке «Обновить».</string>
     <string name="portable_account_title">Аккаунт</string>
     <string name="portable_account_summary">Создание и восстановление</string>
-    <string name="portable_account_login">Логин / ID</string>
+    <string name="portable_account_login">Логин</string>
     <string name="portable_account_password">Пароль</string>
     <string name="portable_account_password_repeat">Повторите пароль</string>
-    <string name="portable_account_password_rules">7–128 символов и хотя бы один спецсимвол, например !, @ или _. Пробел не считается.</string>
+    <string name="portable_account_password_rules">Минимум 8 символов</string>
     <string name="portable_account_create">Создать аккаунт</string>
     <string name="portable_account_connect">Подключить этот аккаунт</string>
     <string name="portable_account_sign_in">Войти в существующий аккаунт</string>
@@ -19,9 +19,9 @@
     <string name="portable_account_import_file">Выбрать файл восстановления</string>
     <string name="portable_account_file_ready">Файл проверен — выбрать другой</string>
     <string name="portable_account_recovery_code">Код восстановления</string>
-    <string name="portable_account_new_password">Новый пароль (7–128 символов, включая спецсимвол)</string>
+    <string name="portable_account_new_password">Новый пароль</string>
     <string name="portable_account_reset">Сбросить пароль и отозвать старый доступ</string>
-    <string name="portable_account_recovery_scope">Выберите файл восстановления или введите ID и код. Восстановление сохраняет UUID и создаёт новый ключ. Сброс через сервер завершает все сеансы на выбранном сервере. Подключайтесь к другим серверам с текущим паролем, чтобы обновить их прежние ключи. Сохраняйте новый файл после каждого сброса.</string>
+    <string name="portable_account_recovery_scope">Выберите файл восстановления или введите логин и код. Восстановление сохраняет UUID и создаёт новый ключ. Сброс через сервер завершает все сеансы на выбранном сервере. Подключайтесь к другим серверам с текущим паролем, чтобы обновить их прежние ключи. Сохраняйте новый файл после каждого сброса.</string>
     <string name="portable_account_recovery_local">Будет восстановлен локальный доступ. Серверные копии не отзываются без подключения. При входе с текущим паролем приложение сможет обновить сервер, где ещё действует сохранённый прежний ключ.</string>
     <string name="portable_account_restore_local">Восстановить локальный аккаунт</string>
     <string name="portable_account_history_full">В истории восстановления уже восемь прежних ключей. Сброс остановлен, ключи не удалены. Сохраните текущий файл восстановления.</string>
@@ -29,5 +29,5 @@
     <string name="portable_account_recovery_trust">Откройте подключение к серверу и подтвердите доверенный сервер перед восстановлением.</string>
     <string name="portable_account_expired">Предыдущее подключение истекло и закрыто. Выберите доверенный сервер и войдите заново.</string>
     <string name="portable_account_pending">Подключение ещё не подтверждено. Повторите проверку, когда сервер будет доступен. Вводить адрес заново не нужно.</string>
-    <string name="portable_account_operation_failed">Не удалось завершить операцию. Проверьте ID, пароль и подключение к серверу. Нельзя привязать аккаунт с другой идентичностью.</string>
+    <string name="portable_account_operation_failed">Не удалось завершить операцию. Проверьте логин, пароль и подключение к серверу. Нельзя привязать аккаунт с другой идентичностью.</string>
 </resources>

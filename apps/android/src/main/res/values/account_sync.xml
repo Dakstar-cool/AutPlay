@@ -1,0 +1,25 @@
+<resources>
+    <string name="sync_repair_queue">Repair sync queue and listening history</string>
+    <string name="account_server_actions">Server actions</string>
+    <string name="account_sync_action">Sync now</string>
+    <string name="account_sync_details">Sync details</string>
+    <string name="account_sync_denied">Access denied</string>
+    <string name="account_sync_trust_error">Server identity could not be verified</string>
+    <string name="account_sync_enqueue_failed">Could not queue sync. Tap to try again.</string>
+    <string name="account_sync_running">Syncing…</string>
+    <string name="account_sync_queued">Queued</string>
+    <string name="account_sync_waiting_network">Waiting for a network. Sync will resume automatically.</string>
+    <string name="account_sync_permission">You do not have permission to sync.</string>
+    <string name="account_sync_untrusted">Check the server identity before syncing.</string>
+    <string name="account_sync_retry">Sync is delayed. We’ll retry automatically.</string>
+    <string name="account_sync_delay">Sync is delayed. Tap to try again.</string>
+    <string name="account_sync_loading">Checking sync status…</string>
+    <string name="account_sync_current">Up to date</string>
+    <string name="account_sync_today">Last synced today at %1$s</string>
+    <string name="account_sync_review">Review</string>
+    <string name="account_sync_verify_session">Check session</string>
+    <string name="account_transfer_queued">Account data is queued.</string>
+    <string name="account_transfer_running">Syncing account data…</string>
+    <string name="account_transfer_retry">Account data is delayed. We’ll retry automatically.</string>
+    <string name="account_transfer_failed">Could not sync account data.</string>
+</resources>

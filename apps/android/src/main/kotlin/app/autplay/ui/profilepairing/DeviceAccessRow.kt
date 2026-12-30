@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -49,6 +50,38 @@ import java.time.format.FormatStyle
 import java.util.Date
 
 private const val DEVICE_PREVIEW_LIMIT = 4
+
+/** A connection can be verified before the server provides any registration or session details. */
+@Composable
+internal fun CurrentPhoneSummary(label: String?) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        DeviceIcon(current = true)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                if (label.isNullOrBlank()) stringResource(R.string.device_access_here)
+                else stringResource(R.string.device_this_phone, label),
+                style = MaterialTheme.typography.titleSmall,
+            )
+            Text(stringResource(R.string.device_access_details_unavailable),
+                style = MaterialTheme.typography.bodySmall, color = AutPlayTokens.colors.mutedText)
+        }
+    }
+}
+
+@Composable
+private fun DeviceIcon(current: Boolean) {
+    val tint = if (current) MaterialTheme.colorScheme.primary else AutPlayTokens.colors.mutedText
+    Box(
+        Modifier.size(36.dp).background(tint.copy(alpha = .12f), MaterialTheme.shapes.medium),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(painterResource(R.drawable.ic_autplay_mobile), null, Modifier.size(22.dp), tint)
+    }
+}
 
 @Composable
 private fun registrationDate(device: DeviceSummary): String? {
@@ -131,7 +164,7 @@ private fun DeviceDetails(
         Modifier.fillMaxWidth().padding(bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        device.lastSeenAtMs?.let { time ->
+        device.lastSeenAtMs?.takeIf { it > 0 }?.let { time ->
             val date = remember(locale, time) {
                 DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, locale).format(Date(time))
             }
@@ -144,7 +177,10 @@ private fun DeviceDetails(
         SettingsHint(stringResource(if (device.authorizationCount == 0) R.string.device_no_sessions_hint
             else R.string.profile_authorizations_explained))
         if (canRevoke) {
-            OutlinedButton(onClick = onRevoke, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+            OutlinedButton(
+                onClick = onRevoke, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) {
                 Text(stringResource(R.string.device_disconnect))
             }
         }
@@ -176,15 +212,7 @@ internal fun DeviceAccessRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (subtitle != null) {
-                    val tint = if (current) MaterialTheme.colorScheme.primary else AutPlayTokens.colors.mutedText
-                    Box(
-                        Modifier.size(36.dp).background(tint.copy(alpha = .12f), MaterialTheme.shapes.medium),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(painterResource(R.drawable.ic_autplay_mobile), null, Modifier.size(22.dp), tint)
-                    }
-                }
+                if (subtitle != null) DeviceIcon(current)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(title, style = MaterialTheme.typography.titleSmall)
                     subtitle?.let {

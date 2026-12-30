@@ -97,6 +97,7 @@ data class NonSecretSettings(
     val signedInDeviceKeys: Map<String, String> = emptyMap(),
     /** First-run registration retained without a binding. Only prefill the form, never grant trust. */
     val onboardingRegistrationOrigin: String? = null,
+    val verifiedProfileLogin: VerifiedProfileLogin? = null,
 )
 
 internal fun signedInDeviceKeyScope(serverInstanceId: String, serverThumbprint: String, accountId: UserId): String =
@@ -238,6 +239,9 @@ class DataStoreNonSecretSettingsStore(
             ?: preferences.remove(ONBOARDING_REGISTRATION_ORIGIN)
         settings.pendingPublicId?.let { preferences[PENDING_PUBLIC_ID] = it }
             ?: preferences.remove(PENDING_PUBLIC_ID)
+        settings.currentProfileLogin()?.let {
+            preferences[VERIFIED_PROFILE_LOGIN] = "${it.bindingKey}:${it.publicId}"
+        } ?: preferences.remove(VERIFIED_PROFILE_LOGIN)
         preferences[ACCOUNT_SIGNED_OUT] = settings.accountSignedOut
         preferences[SIGNED_IN_DEVICE_KEYS] = settings.signedInDeviceKeys.entries.map { (scope, alias) -> "$scope|$alias" }.toSet()
         settings.portableAccountId?.let { preferences[PORTABLE_ACCOUNT_ID] = it }
@@ -322,6 +326,9 @@ class DataStoreNonSecretSettingsStore(
         onboardingRevision = preferences[ONBOARDING_REVISION_KEY] ?: 0,
         onboardingRegistrationOrigin = preferences[ONBOARDING_REGISTRATION_ORIGIN],
         pendingPublicId = preferences[PENDING_PUBLIC_ID],
+        verifiedProfileLogin = preferences[VERIFIED_PROFILE_LOGIN]?.let {
+            VerifiedProfileLogin(it.substringAfter(':'), it.substringBefore(':'))
+        },
         portableAccountId = preferences[PORTABLE_ACCOUNT_ID],
         accountSignedOut = preferences[ACCOUNT_SIGNED_OUT] ?: false,
         portableAccountKeyThumbprint = preferences[PORTABLE_ACCOUNT_KEY_THUMBPRINT],
@@ -436,6 +443,7 @@ class DataStoreNonSecretSettingsStore(
     private companion object {
         val ONBOARDING_REGISTRATION_ORIGIN = stringPreferencesKey("onboarding_registration_origin")
         val PENDING_PUBLIC_ID = stringPreferencesKey("pending_public_id")
+        val VERIFIED_PROFILE_LOGIN = stringPreferencesKey("verified_profile_login")
         val ACCOUNT_SIGNED_OUT = booleanPreferencesKey("account_signed_out")
         val SIGNED_IN_DEVICE_KEYS = stringSetPreferencesKey("signed_in_device_keys")
         val PORTABLE_ACCOUNT_ID = stringPreferencesKey("portable_account_id")

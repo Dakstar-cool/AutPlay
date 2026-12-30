@@ -48,6 +48,8 @@ class OkHttpSyncTransport(
         .build()
     private val sessionCredentials = RefreshingSessionCredentials(baseUrl, credentials, client, m5Rotation = m5Rotation, beforeRequest = beforeRequest)
 
+    override suspend fun checkCurrentBinding() = beforeRequest()
+
     internal suspend fun musicResetStatus(binding: ClientEventBinding): MusicResetStatus =
         musicResetStatus(execute(binding.serverProfileId, "/account/music-reset", null).jsonObject)
 
@@ -176,7 +178,8 @@ class OkHttpSyncTransport(
                 result = executeOnce(requestClient, url, body, access, put)
             }
             val (status, text) = result
-            if (status == 401 || status == 403) throw SessionRequiredException()
+            checkCurrentBinding()
+            if (status == 401) throw SessionRequiredException()
             val errorCode = if (status in 400..499) runCatching {
                 val root = Json.parseToJsonElement(text).jsonObject
                 (root["error"]?.jsonObject ?: root)["code"]?.jsonPrimitive?.content

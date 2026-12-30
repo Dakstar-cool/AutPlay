@@ -2,6 +2,7 @@ package app.autplay.ui
 
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
@@ -17,6 +18,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
 import app.autplay.R
 
 @Composable
@@ -40,6 +42,7 @@ internal fun AccountPasswordField(
         enabled = enabled,
         isError = isError,
         singleLine = true,
+        shape = RoundedCornerShape(16.dp),
         supportingText = supportingText,
         visualTransformation = if (visible && enabled) VisualTransformation.None else PasswordVisualTransformation(),
         keyboardOptions = keyboardOptions,

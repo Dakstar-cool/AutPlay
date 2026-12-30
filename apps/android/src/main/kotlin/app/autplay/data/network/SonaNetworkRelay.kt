@@ -3,6 +3,7 @@ package app.autplay.data.network
 import android.annotation.SuppressLint
 import android.content.Context
 import android.net.ConnectivityManager
+import app.autplay.BuildConfig
 import app.autplay.application.accountrecovery.accountDeletionVetoes
 import app.autplay.application.profilepairing.OriginNormalizer
 import app.autplay.data.security.AndroidKeystoreCredentialStore
@@ -185,6 +186,12 @@ internal class SonaNetworkRelay private constructor(
             }
         }
 
-        fun forCall(call: Call): EventListener = instance?.listener(call) ?: EventListener.NONE
+        fun forCall(call: Call): EventListener {
+            val listener = instance?.listener(call) ?: return EventListener.NONE
+            if (BuildConfig.DEBUG && BuildConfig.APPLICATION_ID.startsWith("app.autplay.qa")) {
+                call.request().timingOperation()?.let { return listener + SonaCallTiming(it) }
+            }
+            return listener
+        }
     }
 }

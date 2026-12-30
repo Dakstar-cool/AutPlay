@@ -109,8 +109,20 @@ internal fun SettingsProductScreen(
             val status by check.state.collectAsState()
             if (status.enabled) SettingsPageSurface { UpgradeCheckResults(status, check::stop) }
             SettingsPageSurface(stringResource(R.string.settings_account_connection)) {
-                key(settings.activeServerProfileId, settings.activeUserId, checkConnection != null) {
+                if (checkConnection != null) {
+                    val stream = settings.streamBaseUrl?.takeIf { it.isNotBlank() && it != settings.serverBaseUrl }
+                    settings.m5TrustEvidence?.serverLabelHint
+                        ?.takeIf { it.isNotBlank() && it != settings.serverBaseUrl && it != stream }
+                        ?.let { Text(stringResource(R.string.profile_server_named, it)) }
+                    stream?.let { Text(stringResource(R.string.server_change_stream, it)) }
+                }
+                key(settings.activeServerProfileId, settings.activeUserId, settings.m5Binding?.bindingCommitId, checkConnection != null) {
                     AccountConnectionCheck(checkConnection, lastSyncAtMs) { onNavigate(UiDestination.SettingsAccount) }
+                }
+                if (checkConnection != null) {
+                    OutlinedButton(onClick = { onNavigate(UiDestination.SyncStatus) }, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.account_sync_details))
+                    }
                 }
             }
             if (checkConnection != null || settings.developerMode) {
@@ -399,8 +411,16 @@ private fun AccountConnectionCheck(check: (suspend () -> Unit)?, lastSyncAtMs: L
                     } catch (_: app.autplay.data.security.SessionRequiredException) {
                         status = R.string.settings_account_sign_in_again
                     } catch (error: app.autplay.application.server.ServerFeatureHttpException) {
-                        status = if (error.status == 503) R.string.settings_account_service_unavailable
-                            else R.string.settings_account_check_failed
+                        status = when (error.status) {
+                            401 -> R.string.settings_account_sign_in_again
+                            403 -> R.string.account_sync_denied
+                            503 -> R.string.settings_account_service_unavailable
+                            else -> R.string.settings_account_check_failed
+                        }
+                    } catch (_: javax.net.ssl.SSLPeerUnverifiedException) {
+                        status = R.string.account_sync_trust_error
+                    } catch (_: javax.net.ssl.SSLHandshakeException) {
+                        status = R.string.account_sync_trust_error
                     } catch (_: java.io.IOException) {
                         status = R.string.settings_account_check_network
                     } catch (_: Exception) {
