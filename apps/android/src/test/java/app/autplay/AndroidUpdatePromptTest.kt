@@ -33,9 +33,9 @@ class AndroidUpdatePromptTest {
             }
         """.trimIndent()).jsonObject
 
-    @Test fun offersCurrentProductionApkToBothRecentStableVersions() {
+    @Test fun offersCurrentProductionApkToRecentInstallations() {
         val latest = stableRelease(BuildConfig.VERSION_NAME)
-        for ((installed, code) in listOf("1.1.9" to 58, "1.1.10" to 59)) {
+        for ((installed, code) in listOf("1.1.9" to 58, "1.1.10" to 59, "1.1.11" to 60)) {
             assertTrue(BuildConfig.VERSION_CODE > code)
             assertEquals(BuildConfig.VERSION_NAME, androidUpdateFromLatestRelease(latest, installed)?.version)
         }
