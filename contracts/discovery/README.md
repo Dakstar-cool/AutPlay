@@ -11,7 +11,7 @@ all A1C actions for one owner; divergent reuse fails with `operation_conflict`.
 The schemas deliberately omit owner input. Runtime derives owner from the authenticated Web actor
 and revalidates it at every application and worker boundary.
 
-## Personal releases in 1.1.11
+## Personal releases in 1.1.12
 
 The [personal release watcher](../../docs/operations/ARTIST_RELEASES.md)
 runs in the continuous Vault bridge when the owner enables it. It checks

@@ -1,7 +1,7 @@
 # Disposable PostgreSQL, CPU runtime and optional P12 GPU profile
 
-For Sona 1.1.11, begin with the [release notes](../../docs/release/RELEASE_NOTES_1.1.11.md)
-and the [upgrade from 1.1.9 or 1.1.10](../../docs/operations/CI_RELEASE.md#upgrade-1111).
+For Sona 1.1.12, begin with the [release notes](../../docs/release/RELEASE_NOTES_1.1.12.md)
+and the [upgrade from 1.1.11](../../docs/operations/CI_RELEASE.md#upgrade-1112).
 The release archive contains the CPU server image for Linux x86-64.
 Use the [deployment guide](../../docs/operations/DEPLOYMENT.md) for a persistent installation.
 
@@ -54,8 +54,8 @@ Check that the tag is free on the test host. Use Compose 2.24.4 or newer for
 the release overlay. It removes the server build instructions.
 
 ```sh
-docker load --input autplay-server-v1.1.11.docker.tar.gz
-export AUTPLAY_SERVER_IMAGE=autplay-server:v1.1.11
+docker load --input autplay-server-v1.1.12.docker.tar.gz
+export AUTPLAY_SERVER_IMAGE=autplay-server:v1.1.12
 docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml -f deploy/compose/compose.release.yaml --profile runtime config --quiet
 ```
 
@@ -217,7 +217,7 @@ administrator session. The administrative API publication is always literal `127
 separate mobile API contains no administrative Web routes. Cleartext admin Web remains forbidden
 outside literal loopback.
 
-For 1.1.11, sign in as OWNER or ADMIN and open `/admin/connection-history`.
+For 1.1.12, sign in as OWNER or ADMIN and open `/admin/connection-history`.
 Check the version filter with and without `X-AutPlay-Android-Version`. Confirm
 that the mobile API returns HTTP 404 for this page. The
 [diagnostics guide](../../docs/operations/OBSERVABILITY.md#connection-history-in-1110)
@@ -266,7 +266,7 @@ Confirm that the agent acknowledges the request before treating the timer as
 active. The agent and participating downloaders share the budget directory.
 The API uses the private control spool and needs no access to the budget database.
 
-The 1.1.11 agent rotates the starting source across eligible providers for each track.
+The 1.1.12 agent rotates the starting source across eligible providers for each track.
 The first turn starts at Hitmo when enabled. Admin receives the base order. Set
 `ACQUISITION_SOURCE_ORDER=ordered` for fixed order. The independent search bar
 uses the private `search` subdirectory of the control root. Set
@@ -322,7 +322,7 @@ Internet lookup. Other accounts use the native path. The catalogue requires a fr
 heartbeat with integer version 1 for `catalogue_version`, `catalogue_execution_version`
 and `catalogue_cancel_version`. An older agent keeps the native path.
 
-Before switching 1.1.11 traffic, run `python -m autplay.entrypoints.check_acquisition_agent`
+Before switching 1.1.12 traffic, run `python -m autplay.entrypoints.check_acquisition_agent`
 in the candidate API environment with the existing control directory mounted. This
 read-only check fails for stale or incompatible agents and missing rollout sources.
 For a rollout with rotation and search enabled, add `--require-round-robin`

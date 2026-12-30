@@ -1,6 +1,6 @@
 # AutPlay isolated GPU worker
 
-## Choosing a process for 1.1.11
+## Choosing a process for 1.1.12
 
 | Task | Process and inputs |
 | --- | --- |

@@ -1,4 +1,4 @@
-# PostgreSQL migrations for Sona 1.1.11
+# PostgreSQL migrations for Sona 1.1.12
 
 The single Alembic head is [`0100_diagnostic_history`](versions/0100_diagnostic_history.py).
 It follows [`0099_portable_kinds`](versions/0099_portable_kinds.py) from Sona 1.1.9.
@@ -8,7 +8,7 @@ revisions share the `0098` prefix.
 
 ## Rehearsing the upgrade
 
-Follow the [upgrade procedure for Sona 1.1.11](../../docs/operations/CI_RELEASE.md#upgrade-1111).
+Follow the [upgrade procedure for Sona 1.1.12](../../docs/operations/CI_RELEASE.md#upgrade-1112).
 Verify an [isolated restore](../../docs/operations/BACKUP_RESTORE.md#isolated-restore)
 of PostgreSQL and Vault before changing a persistent installation. Stop writers
 and record the account, queue and Vault state on the rehearsal copy.
@@ -22,7 +22,7 @@ uv run --project server --frozen alembic -c server/alembic.ini heads
 uv run --project server --frozen alembic -c server/alembic.ini current
 ```
 
-For a 1.1.10 installation already on `0100_diagnostic_history`, verify the
+For a 1.1.10 or 1.1.11 installation already on `0100_diagnostic_history`, verify the
 existing tables and preserve their rows. No further migration is required.
 
 For the 1.1.9 rehearsal, confirm `0099_portable_kinds` and run the following

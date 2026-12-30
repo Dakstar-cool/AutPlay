@@ -18,7 +18,7 @@ canonical JSON representation of the immutable client event with
 `request_hash` omitted.  It is an integrity/idempotency input, never an
 authorization credential.
 
-## Listening events in 1.1.11
+## Listening events in 1.1.12
 
 A completed play or a skip can update listening history without changing
 an explicit rating. Sona also tracks which plays count toward artist affinity.

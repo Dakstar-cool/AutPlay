@@ -25,6 +25,51 @@ A failed or empty request leaves the current
 queue intact. The chip never takes a preloaded ordinary ranking, samples random
 library tracks or recycles earlier songs to fill an empty page.
 
+## Large libraries in 1.1.12
+
+The [upgrade from 1.1.11](CI_RELEASE.md#upgrade-1112) keeps input schema 11,
+`cpu-baseline:10`, pack format and replay data. No library reset, retraining or
+index rebuild is required. Install the Sona update to get the server changes.
+
+- With the QA167 index available, ordinary Wave and pack requests compute
+  their candidate page and preference evidence from a common owner-specific
+  selection. Queue exclusions and offline availability apply only to the
+  page. The audio profile still uses the entire visible library. The separate
+  Unfamiliar selection still excludes known recordings before sampling.
+- Ranking and history preparation finish before the account row is locked.
+  Sona checks the active account and revalidates the consent revision and
+  independent evidence before saving a training capture. A withdrawal can
+  abort the transaction. A request without consent cannot save a capture.
+  Concurrent Web Admin login and device activity retain their access checks
+  and session limits.
+- In one API process a pack request waits up to two seconds for Wave requests
+  already running for that owner. This wait precedes database checkout.
+  Requests in different processes or with the pack already running may overlap.
+  The PostgreSQL statement timeout stays at five seconds.
+- Android skips a refresh when Home has a valid fresh pack. Otherwise the
+  worker has a five-second initial delay, checks the cache, waits for an
+  active Wave in that profile and confirms the binding before fetching.
+  A user can still start a Wave during a pack download. Ordinary ranking keeps
+  its four-second deadline and Unfamiliar keeps fifteen seconds per page.
+  The Unfamiliar compass stays on the wheel through themes, pairs and triples.
+
+Compare first and repeat requests with the same library, seeds, profile and
+consent. Check the returned order, scores and explanations. Start a pack
+during a Wave, then reverse the order. Record status and duration for both
+requests, and verify both histories when collection is enabled and authorized.
+Use disposable data for withdrawal and cold-buffer tests. Keep host cache,
+server duration, mobile network and time to first sound separate in the report.
+
+On the synthetic Linux fixture with 16,354 tracks and history collection
+enabled, all 40 ordinary Waves returned 50 items in 1.20–1.97 seconds.
+All 15 concurrent packs returned HTTP 200 in 2.52–3.03 seconds. The five
+series included both 2- and 2,048-dimensional embeddings. PostgreSQL buffers
+were cleared before each series. The operating system file cache could stay
+warm. These are FastAPI TestClient measurements without phone transport or
+playback. Five of six Windows requests exceeded two seconds. Check actual
+target latency and failures separately. Resource exhaustion, database outages
+and serialization failures can still result in HTTP 503.
+
 ## Large libraries in 1.1.11
 
 Sona now looks up the latest catalog edition for each candidate by recording ID.
@@ -47,7 +92,7 @@ New requests use input schema 11 (`audio_similarity_v11`) with `cpu-baseline:10`
 The change takes effect when Sona builds the next input. No data migration,
 retraining, library reset or change to the public pack format is required.
 Existing queues and packs retain their original order until replaced.
-Use Android 1.1.11 for new offline packs. The 1.1.10 acceptance build also
+Use Android 1.1.12 or 1.1.11 for new offline packs. The 1.1.10 acceptance build also
 supports these packs. Clients on 1.1.9 may reject
 candidate contribution ranks 1,001–1,024. The page size limit is unchanged.
 

@@ -10,7 +10,7 @@ device identities, playlists and recordings out of fixture files.
 | Pairing and access | The [pairing manifest](profile-pairing/v1/artifact-manifest.json) and [registration manifest](public-access/v1/artifact-manifest.json) pin the approved contract files. |
 | Discovery and recommendations | [Discovery scenarios](discovery/v1/scenario-vectors.json) and [recommendation scenarios](recommendations/v1/scenario-vectors.json) describe expected contract behavior. |
 
-Run `uv run --frozen pytest tests/contract` from the repository root. For 1.1.11
+Run `uv run --frozen pytest tests/contract` from the repository root. For 1.1.12
 the [Voice example](../../scripts/qa/fixtures/voice_wait.json) lives with its
 [offline analysis tool](../../scripts/qa/voice_wait.py). See the
 [acceptance guide](../e2e/README.md) for checks requiring a device or a server.

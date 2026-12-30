@@ -29,7 +29,7 @@ after changing the Rust interface.
 
 ## Recording checks during Vault recovery
 
-The [1.1.11 recovery tool](../../recover_vault.py) calls the server's
+The [1.1.12 recovery tool](../../recover_vault.py) calls the server's
 [recording comparison](../../../server/src/autplay/domain/recording_upgrade.py)
 when checking an existing file against eligible recordings. The extension
 can accelerate fingerprint alignment. The server still checks the receipt,

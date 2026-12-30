@@ -12,7 +12,7 @@ Choose the document that matches the action on the phone.
   or the [profile pairing flow](../openapi/README.md#other-boundaries).
 - To join a shared listening room as a guest, use a [room invitation](../../docs/development/WAVE_ROOMS.md).
 - To close an existing session on an unavailable previous server, Android
-  1.1.11 uses a [deferred logout request](../openapi/README.md#deferred-logout).
+  1.1.12 uses a [deferred logout request](../openapi/README.md#deferred-logout).
 
 An account invitation is a secret application document. Keep it out of HTTP
 paths, queries, URL fragments, the clipboard, logs, diagnostics, screenshots
