@@ -28,11 +28,11 @@
     <string name="onboarding_saved_profile">Account @%1$s is saved on this phone. Enter its password. We’ll check whether this account exists on the selected Sona server and register the same account there if needed.</string>
     <string name="onboarding_continue_connection">Continue connecting</string>
     <string name="onboarding_saved_expired">The request expired. Check the Sona address and enter the saved account password to continue.</string>
-    <string name="onboarding_saved_conflict">This ID belongs to another account on this server. Choose a different server or open the saved account offline.</string>
+    <string name="onboarding_saved_conflict">This username belongs to another account on this server. Choose a different server or open the saved account offline.</string>
     <string name="onboarding_saved_limit">This server has reached its account limit. Try again later or open the saved account offline.</string>
     <string name="onboarding_registration_closed">Registration is closed on this server.</string>
     <string name="onboarding_account_limit">This server has reached its account limit. Sign in to an existing account or choose a different server.</string>
-    <string name="onboarding_id_taken">This ID is already taken on the server. Choose a different ID or sign in to your account.</string>
+    <string name="onboarding_id_taken">This username is already taken on the server. Choose a different username or sign in to your account.</string>
     <string name="onboarding_listen_offline">Listen without a server</string>
     <string name="onboarding_local_title">Local profile</string>
     <string name="onboarding_change_connection">Choose another way to start</string>

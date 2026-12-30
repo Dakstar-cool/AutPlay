@@ -4,10 +4,10 @@
     <string name="account_restore_pending">The reply was lost or this phone did not finish saving the result. Check your connection and retry the same request. This will not change the password or key a second time.</string>
     <string name="account_restore_retry">Retry saved request</string>
     <string name="account_restore_working">Checking…</string>
-    <string name="account_restore_bad_file">Could not verify the file. Choose the latest complete recovery file or enter your ID and code.</string>
+    <string name="account_restore_bad_file">Could not verify the file. Choose the latest complete recovery file or enter your username and code.</string>
     <string name="account_restore_bad_code">The code does not match. Enter all 43 case-sensitive characters or choose the latest file.</string>
-    <string name="account_restore_wrong_owner">The account or key does not match. Check the ID and server and choose the latest file for this profile. Data on this phone is intact.</string>
-    <string name="account_restore_no_document">No matching account document was found on this Sona. Check the ID and server address or choose the current file.</string>
+    <string name="account_restore_wrong_owner">The account or key does not match. Check the username and server and choose the latest file for this profile. Data on this phone is intact.</string>
+    <string name="account_restore_no_document">No matching account document was found on this Sona. Check the username and server address or choose the current file.</string>
     <string name="account_restore_missing_owner">Could not verify the saved profile owner. Sign in to the same account on your Sona and try again.</string>
     <string name="account_restore_address_invalid">Check the Sona address. Enter a domain without a path or scan the server QR code.</string>
     <string name="account_restore_need_server">This profile needs a server. Enter your Sona address and confirm trust.</string>
@@ -16,9 +16,9 @@
     <string name="account_restore_expired">The request expired. Confirm the server again and restart recovery with the current file or code.</string>
     <string name="account_restore_unavailable">Could not reach Sona. Check your connection and the server address, then try again.</string>
     <string name="account_restore_failed">Recovery could not finish. Check the server, file or code and try again.</string>
-    <string name="account_restore_intro">Choose your recovery file or enter your ID and code. You will set a new password for the same account. Save a new file after the reset.</string>
+    <string name="account_restore_intro">Choose your recovery file or enter your username and code. You will set a new password for the same account. Save a new file after the reset.</string>
     <string name="account_restore_picker_failed">Could not open the file picker. Check storage access and try again.</string>
-    <string name="account_restore_use_code">Enter ID and code</string>
+    <string name="account_restore_use_code">Enter username and code</string>
     <string name="account_restore_id_invalid">Use 3 to 24 Latin letters, digits or underscores.</string>
     <string name="account_restore_code_help">Enter all 43 characters without spaces. On a new phone the code needs your account document from a trusted Sona.</string>
     <string name="account_restore_choose_local">Restore on this phone only</string>

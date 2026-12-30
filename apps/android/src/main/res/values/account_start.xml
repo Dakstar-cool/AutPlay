@@ -25,9 +25,9 @@
     <string name="account_start_phone_rejected">The other phone declined the request. Get a new QR code on that phone.</string>
     <string name="account_start_phone_conflict">This account does not match the saved profile. Only its original owner can connect it.</string>
     <string name="account_start_phone_id_pending">Could not verify the account on Sona. Check your connection and resume the saved request.</string>
-    <string name="account_start_phone_id_required">This account has no ID on Sona yet. Set the ID on your first phone, then tap “Check and continue”.</string>
+    <string name="account_start_phone_id_required">Set a username for this Sona account on your first phone, then tap “Check and continue”.</string>
     <string name="account_start_phone_unsupported">This Sona server does not support phone QR codes. On the new phone, choose “Connect to Sona” and sign in with a password.</string>
-    <string name="account_start_wrong_account">If the account or digits do not match, cancel pairing on the first phone.</string>
+    <string name="account_start_wrong_account">If this is not your account, cancel pairing on the first phone.</string>
     <string name="account_start_quota_help">Disconnect an unused device from your other phone, then try again.</string>
     <string name="account_start_pending_help">Cancel the request on the first phone or wait for it to expire. Check the request status before signing in with a password.</string>
     <string name="account_start_rate_limit">Too many attempts. Wait a little and check again.</string>

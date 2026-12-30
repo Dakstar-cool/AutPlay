@@ -4,10 +4,10 @@
     <string name="account_restore_pending">Ответ от Sona не получен или телефон не успел сохранить результат. Проверьте подключение и повторите тот же запрос. Пароль и ключ повторно не меняются.</string>
     <string name="account_restore_retry">Повторить сохранённый запрос</string>
     <string name="account_restore_working">Выполняется проверка…</string>
-    <string name="account_restore_bad_file">Не удалось проверить файл. Выберите целый файл последнего восстановления или введите ID и код.</string>
+    <string name="account_restore_bad_file">Не удалось проверить файл. Выберите целый файл последнего восстановления или введите логин и код.</string>
     <string name="account_restore_bad_code">Код не подходит. Введите все 43 символа с учётом регистра или выберите последний файл.</string>
-    <string name="account_restore_wrong_owner">Аккаунт или ключ не совпадает. Проверьте ID и сервер, выберите последний файл этого профиля. Данные на телефоне сохранены.</string>
-    <string name="account_restore_no_document">На этой Sona не найден подходящий документ аккаунта. Проверьте ID и адрес сервера или выберите актуальный файл.</string>
+    <string name="account_restore_wrong_owner">Аккаунт или ключ не совпадает. Проверьте логин и сервер, выберите последний файл этого профиля. Данные на телефоне сохранены.</string>
+    <string name="account_restore_no_document">На этой Sona не найден подходящий документ аккаунта. Проверьте логин и адрес сервера или выберите актуальный файл.</string>
     <string name="account_restore_missing_owner">Не удалось проверить владельца сохранённого профиля. Войдите в этот же аккаунт на своей Sona и повторите попытку.</string>
     <string name="account_restore_address_invalid">Проверьте адрес Sona. Укажите домен без пути или отсканируйте QR-код сервера.</string>
     <string name="account_restore_need_server">Для этого профиля нужен сервер. Укажите адрес своей Sona и подтвердите доверие.</string>
@@ -16,9 +16,9 @@
     <string name="account_restore_expired">Срок запроса истёк. Подтвердите сервер заново и повторите восстановление с актуальным файлом или кодом.</string>
     <string name="account_restore_unavailable">Не удалось связаться с Sona. Проверьте сеть и адрес, затем повторите попытку.</string>
     <string name="account_restore_failed">Не удалось завершить восстановление. Проверьте сервер, файл или код и повторите попытку.</string>
-    <string name="account_restore_intro">Выберите файл восстановления или введите ID и код. Вы зададите новый пароль для того же аккаунта. После сброса сохраните новый файл.</string>
+    <string name="account_restore_intro">Выберите файл восстановления или введите логин и код. Вы зададите новый пароль для того же аккаунта. После сброса сохраните новый файл.</string>
     <string name="account_restore_picker_failed">Не удалось открыть выбор файла. Проверьте доступ к хранилищу и повторите попытку.</string>
-    <string name="account_restore_use_code">Ввести ID и код</string>
+    <string name="account_restore_use_code">Ввести логин и код</string>
     <string name="account_restore_id_invalid">Укажите от 3 до 24 латинских букв, цифр или знаков подчёркивания.</string>
     <string name="account_restore_code_help">Введите 43 символа без пробелов. На новом телефоне для кода нужен документ аккаунта с доверенной Sona.</string>
     <string name="account_restore_choose_local">Восстановить только на телефоне</string>

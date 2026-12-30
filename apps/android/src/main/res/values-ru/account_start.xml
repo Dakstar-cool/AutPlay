@@ -25,9 +25,9 @@
     <string name="account_start_phone_rejected">Подключение отклонено. Запросите новый QR-код на другом телефоне.</string>
     <string name="account_start_phone_conflict">Это другой аккаунт. Сохранённый профиль можно подключить только к его владельцу.</string>
     <string name="account_start_phone_id_pending">Не удалось проверить аккаунт на Sona. Проверьте соединение и продолжите сохранённый запрос.</string>
-    <string name="account_start_phone_id_required">У аккаунта пока нет ID на Sona. Настройте ID на первом телефоне, затем нажмите «Проверить и продолжить».</string>
+    <string name="account_start_phone_id_required">На первом телефоне задайте логин для этого аккаунта на Sona. Затем нажмите «Проверить и продолжить».</string>
     <string name="account_start_phone_unsupported">На этой Sona подключение по QR-коду телефона недоступно. На новом телефоне выберите «Подключить Sona» и войдите по паролю.</string>
-    <string name="account_start_wrong_account">Если аккаунт или цифры не совпадают, отмените подключение на первом телефоне.</string>
+    <string name="account_start_wrong_account">Если это не ваш аккаунт, отмените подключение на первом телефоне.</string>
     <string name="account_start_quota_help">На другом телефоне отключите ненужное устройство и повторите попытку.</string>
     <string name="account_start_pending_help">Отмените запрос на первом телефоне или дождитесь истечения срока. Проверьте состояние запроса, прежде чем войти по паролю.</string>
     <string name="account_start_rate_limit">Слишком много попыток. Подождите и повторите проверку.</string>

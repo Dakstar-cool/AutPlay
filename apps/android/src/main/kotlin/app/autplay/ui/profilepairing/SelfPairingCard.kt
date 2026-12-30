@@ -26,6 +26,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -162,11 +163,15 @@ internal fun SelfPairingCard(state: SelfPairingUiState, actions: SelfPairingActi
                     Expiry(recipient.status.expiresAt)
                 }
                 is SelfPairingRecipientState.AwaitingAccountConfirmation -> {
-                    Text(stringResource(R.string.self_pairing_account, requireNotNull(recipient.status.accountLabel)), style = MaterialTheme.typography.titleSmall)
-                    ComparisonCode(requireNotNull(recipient.status.comparisonCode))
-                    Text(stringResource(R.string.self_pairing_hint))
+                    val accountId = requireNotNull(recipient.status.accountId)
+                    // Sona prefixes a registered login with @. A legacy display name is not a login.
+                    val display = requireNotNull(recipient.status.accountLabel)
+                    Text(stringResource(R.string.account_start_account_server, recipient.apiOrigin),
+                        style = MaterialTheme.typography.bodyMedium)
                     Expiry(recipient.status.expiresAt)
-                    Button(onClick = { actions.confirmAccount(requireNotNull(recipient.status.accountId)) }) { Text(stringResource(R.string.self_pairing_account_confirm)) }
+                    Button(onClick = { actions.confirmAccount(accountId) }, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.self_pairing_account_confirm, display), textAlign = TextAlign.Center)
+                    }
                     Text(stringResource(R.string.account_start_wrong_account), style = MaterialTheme.typography.bodySmall)
                 }
                 is SelfPairingRecipientState.Blocked -> {

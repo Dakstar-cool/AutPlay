@@ -30,7 +30,7 @@ sealed interface SelfPairingRecipientState {
     data object Working : SelfPairingRecipientState
     data class AwaitingTrust(val serverLabel: String, val identity: SelfPairingIdentity, val expiresAt: Instant) : SelfPairingRecipientState
     data class WaitingForApproval(val status: SelfPairingStatus) : SelfPairingRecipientState
-    data class AwaitingAccountConfirmation(val status: SelfPairingStatus) : SelfPairingRecipientState
+    data class AwaitingAccountConfirmation(val status: SelfPairingStatus, val apiOrigin: String) : SelfPairingRecipientState
     data class Finished(val status: String) : SelfPairingRecipientState
     data class Blocked(val code: String, val pending: Boolean) : SelfPairingRecipientState
     data object Connected : SelfPairingRecipientState
@@ -245,18 +245,19 @@ class SelfPairingRecipientRuntime(
         val status = validateStatus(pending, result)
         val updated = JsonObject(pending + ("stage" to JsonPrimitive("WAITING")))
         store.write(ROLE, updated)
-        present(status)
+        present(status, identity(pending))
     }
 
     private suspend fun pollPending(pending: JsonObject) {
         if (lastPoll?.plusSeconds(2)?.isAfter(now()) == true) return
         lastPoll = now()
         val claim = claim(pending)
-        val request = SelfPairingProof.request("poll", identity(pending), pending.text("ceremony_id"), mapOf(
+        val server = identity(pending)
+        val request = SelfPairingProof.request("poll", server, pending.text("ceremony_id"), mapOf(
             "claim_id" to JsonPrimitive(claim.text("claim_id")), "claim_request_sha256" to JsonPrimitive(claim.text("request_sha256")),
         ), keys, pending.text("key_alias"), now())
         val secret = pending.text("poll_secret").toByteArray(Charsets.US_ASCII)
-        try { present(validateStatus(pending, transport.recipient(identity(pending), "poll", pending.text("ceremony_id"), secret, request))) }
+        try { present(validateStatus(pending, transport.recipient(server, "poll", pending.text("ceremony_id"), secret, request)), server) }
         finally { request.fill(0); secret.fill(0) }
     }
 
@@ -366,9 +367,9 @@ class SelfPairingRecipientRuntime(
         return status
     }
 
-    private fun present(status: SelfPairingStatus) {
+    private fun present(status: SelfPairingStatus, server: SelfPairingIdentity) {
         mutable.value = when {
-            status.state == "APPROVED" -> SelfPairingRecipientState.AwaitingAccountConfirmation(status)
+            status.state == "APPROVED" -> SelfPairingRecipientState.AwaitingAccountConfirmation(status, server.apiOrigin)
             status.state == "EXCHANGED" -> SelfPairingRecipientState.Blocked("SELF_PAIRING_RESUME_REQUIRED", pending = true)
             status.terminal -> SelfPairingRecipientState.Finished(status.state)
             else -> SelfPairingRecipientState.WaitingForApproval(status)

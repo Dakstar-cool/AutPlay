@@ -2,7 +2,7 @@
     <string name="account_statistics_description">Account listening history from all connected devices. Refreshes when you open your profile or tap Refresh.</string>
     <string name="portable_account_title">Account</string>
     <string name="portable_account_summary">Create or recover an account</string>
-    <string name="portable_account_login">Login / ID</string>
+    <string name="portable_account_login">Username</string>
     <string name="portable_account_password">Password</string>
     <string name="portable_account_password_repeat">Repeat password</string>
     <string name="portable_account_password_rules">At least 8 characters</string>
@@ -21,7 +21,7 @@
     <string name="portable_account_recovery_code">Recovery code</string>
     <string name="portable_account_new_password">New password</string>
     <string name="portable_account_reset">Reset password and revoke old access</string>
-    <string name="portable_account_recovery_scope">Choose a recovery file, or enter your ID and recovery code. Recovery keeps the account UUID and creates a new key. An online reset signs out all devices on the selected server. Connect to other servers using the current password to update their old keys. Save the new recovery file after each reset.</string>
+    <string name="portable_account_recovery_scope">Choose a recovery file, or enter your username and recovery code. Recovery keeps the account UUID and creates a new key. An online reset signs out all devices on the selected server. Connect to other servers using the current password to update their old keys. Save the new recovery file after each reset.</string>
     <string name="portable_account_recovery_local">This restores local access. Server copies are not revoked offline. When you connect with the current password, the app can update a server that still uses a retained previous key.</string>
     <string name="portable_account_restore_local">Restore local account</string>
     <string name="portable_account_history_full">The recovery history already contains eight previous keys. No key was removed and the reset was stopped. Keep your current recovery file.</string>
@@ -29,5 +29,5 @@
     <string name="portable_account_recovery_trust">Open the server connection screen and confirm the trusted server before recovery.</string>
     <string name="portable_account_expired">The previous connection expired and was released. Select and trust the server, then sign in again.</string>
     <string name="portable_account_pending">The connection is still unconfirmed. Retry when the server is available. You don’t need to enter the address again.</string>
-    <string name="portable_account_operation_failed">Account operation could not be completed. Check your ID, password and server connection. An account with a different identity cannot be linked.</string>
+    <string name="portable_account_operation_failed">Account operation could not be completed. Check your username, password and server connection. An account with a different identity cannot be linked.</string>
 </resources>
