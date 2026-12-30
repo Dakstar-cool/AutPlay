@@ -1050,6 +1050,34 @@ class ProfilePairingRuntime(
     } catch (cancelled: CancellationException) { throw cancelled }
     catch (_: Exception) { false }
 
+    /** Unlike ordinary HTTPS sign-in, a reset always stops for an explicit identity review. */
+    internal suspend fun reviewPortableRotationServer(rawOrigin: String): PairingFlowSnapshot? {
+        val current = settings.settings.first()
+        if (current.activeServerProfileId != null || current.m5Binding != null ||
+            current.m5PendingExchangeCheckpoint != null || current.m5AdmissionCheckpoint != null ||
+            pendingEnrollment != null || mutableState.value.pendingLifecycle != null) return null
+        val origin = runCatching { OriginNormalizer.normalize(enteredOrigin(rawOrigin), allowUnsafeDevelopmentHttp) }
+            .getOrNull() ?: error("ACCOUNT_SERVER_ADDRESS_INVALID")
+        if (!reserveM5FirstBind()) return null
+        val pending = pendingSnapshot(origin)
+        mutableState.value = ProfilePairingRuntimeState(pairing = PairingState.CheckingDiscovery(pending))
+        try {
+            val document = (port.discovery(origin) as? PairingNetworkResult.Success)?.value ?: return null
+            if (!isCurrentDiscovery(pending) || !document.isUsable()) {
+                document.identityPublicKeySpki.fill(0)
+                return null
+            }
+            val review = awaitingTrust(pending, document)
+            mutableState.value = review
+            return (review.pairing as PairingState.AwaitingTrust).snapshot
+        } finally {
+            if (isCurrentDiscovery(pending)) {
+                firstBindGate.release(FirstBindCeremonyOwner.M5)
+                mutableState.value = ProfilePairingRuntimeState()
+            }
+        }
+    }
+
     /** A rotation journal may exist, but no unrelated first-bind ceremony may own the session. */
     suspend fun preparePortableRotation(accountId: String, recovering: Boolean = false): Boolean {
         val root = credentials.encryptedPortableAccountDocument()
@@ -1058,7 +1086,8 @@ class ProfilePairingRuntime(
         val current = settings.settings.first()
         if ((current.portableAccountId != null && current.portableAccountId != accountId) ||
             (current.activeUserId != null && current.activeUserId.value != accountId)) return false
-        if (current.m5PendingExchangeCheckpoint != null || current.m5AdmissionCheckpoint != null) return false
+        if (current.m5PendingExchangeCheckpoint != null || current.m5AdmissionCheckpoint != null ||
+            mutableState.value.pendingLifecycle != null || pendingEnrollment != null) return false
         if (current.m5Binding != null) {
             if (current.activeUserId?.value != accountId || current.activeServerProfileId == null) return false
             return firstBindGate.reserve(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
@@ -1074,36 +1103,42 @@ class ProfilePairingRuntime(
     }
 
     /** Only the caller's authoritative expired outcome permits deleting its rotation journal. */
-    suspend fun releaseExpiredPortableRotation(accountId: String): Boolean = BindingAuthorityWriteGate.serialized {
+    suspend fun releaseExpiredPortableRotation(accountId: String): Boolean =
+        BindingAuthorityWriteGate.serialized { releaseExpiredPortableRotationLocked(accountId) }
+
+    internal suspend fun releaseExpiredPortableRotationLocked(accountId: String): Boolean {
         credentials.requireNoPortableEnrollment()
         val root = credentials.encryptedPortableAccountDocument()
         val current = settings.settings.first()
         if ((root != null && root.accountId != accountId) ||
             (current.portableAccountId != null && current.portableAccountId != accountId) ||
-            (current.activeUserId != null && current.activeUserId.value != accountId)) return@serialized false
-        if (!firstBindGate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) return@serialized false
+            (current.activeUserId != null && current.activeUserId.value != accountId)) return false
+        if (!firstBindGate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) return false
         firstBindGate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
         if (current.m5Binding == null) mutableState.value = ProfilePairingRuntimeState()
-        true
+        return true
     }
 
     /** Finish a confirmed rotation or an unsent journal write, retaining only live trusted discovery. */
-    suspend fun finishPortableRotationGate(accountId: String): Boolean = BindingAuthorityWriteGate.serialized {
+    suspend fun finishPortableRotationGate(accountId: String): Boolean =
+        BindingAuthorityWriteGate.serialized { finishPortableRotationGateLocked(accountId) }
+
+    internal suspend fun finishPortableRotationGateLocked(accountId: String): Boolean {
         credentials.requireNoPortableEnrollment()
         val root = credentials.encryptedPortableAccountDocument()
         val current = settings.settings.first()
         if ((root != null && root.accountId != accountId) ||
             (current.portableAccountId != null && current.portableAccountId != accountId) ||
-            (current.activeUserId != null && current.activeUserId.value != accountId)) return@serialized false
-        if (!firstBindGate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) return@serialized false
+            (current.activeUserId != null && current.activeUserId.value != accountId)) return false
+        if (!firstBindGate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) return false
         val awaiting = mutableState.value.pairing as? PairingState.AwaitingTrust
         if (current.m5Binding == null && awaiting != null && mutableState.value.trustConfirmed &&
             (awaiting.snapshot.expectedUserId == null || awaiting.snapshot.expectedUserId.value == accountId)) {
-            return@serialized firstBindGate.transfer(FirstBindCeremonyOwner.PORTABLE_ACCOUNT, FirstBindCeremonyOwner.M5)
+            return firstBindGate.transfer(FirstBindCeremonyOwner.PORTABLE_ACCOUNT, FirstBindCeremonyOwner.M5)
         }
         firstBindGate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
         if (current.m5Binding == null) mutableState.value = ProfilePairingRuntimeState()
-        true
+        return true
     }
 
     /** A verified, encrypted portable enrollment journal owns this ordinary binding commit. */
@@ -1150,19 +1185,25 @@ class ProfilePairingRuntime(
         expectedProfile: ServerProfileId,
         expectedCommit: String,
     ): Boolean = BindingAuthorityWriteGate.serialized {
-        val root = credentials.encryptedPortableAccountDocument() ?: return@serialized false
-        if (root.accountId != accountId) return@serialized false
+        if (!detachAfterPortableRootRotationLocked(accountId, expectedProfile, expectedCommit)) return@serialized false
+        firstBindGate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
+        true
+    }
+
+    internal suspend fun detachAfterPortableRootRotationLocked(
+        accountId: String, expectedProfile: ServerProfileId, expectedCommit: String,
+    ): Boolean {
+        val root = credentials.encryptedPortableAccountDocument() ?: return false
+        if (root.accountId != accountId) return false
         val current = settings.settings.first()
         if (current.m5Binding == null && current.activeServerProfileId == null && current.activeUserId == null) {
-            firstBindGate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
             mutableState.value = ProfilePairingRuntimeState()
-            return@serialized true
+            return true
         }
-        if (current.activeUserId?.value != accountId) return@serialized false
-        if (!clearLocalLocked(expectedProfile, expectedCommit)) return@serialized false
-        firstBindGate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
+        if (current.activeUserId?.value != accountId) return false
+        if (!clearLocalLocked(expectedProfile, expectedCommit, signOut = true)) return false
         mutableState.value = ProfilePairingRuntimeState()
-        true
+        return true
     }
 
     suspend fun completePortableEnrollment(

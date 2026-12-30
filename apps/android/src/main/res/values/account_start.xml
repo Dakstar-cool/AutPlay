@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="account_start_choice">Connect to Sona to access your server library, or listen to music on this phone.</string>
+    <string name="account_start_existing">Already have an account?</string>
+    <string name="account_start_second_phone">Connect a second phone</string>
+    <string name="account_start_recover">Recover account</string>
+    <string name="account_start_forgot">Forgot password?</string>
+    <string name="account_start_saved">Saved on this phone · @%1$s</string>
+    <string name="account_start_sign_in_sona">Sign in to Sona</string>
+    <string name="account_start_use_password">Sign in with a password</string>
+    <string name="account_start_local_id">Use this ID to sign in to your profile on this phone. You can set it up offline. The ID is not yet registered on Sona.</string>
+    <string name="account_start_id_rules">3–24 characters. Use letters A–Z, numbers and _</string>
+    <string name="account_start_password_rules">7–128 characters, including a symbol such as ! or _</string>
+    <string name="account_start_password_invalid">Use 7–128 characters with a symbol. Avoid repeated characters. Spaces do not count as symbols.</string>
+    <string name="account_start_account_server">Account server · %1$s</string>
+    <string name="account_start_music_server">Music server · %1$s</string>
+    <string name="account_start_keep_address">Keep previous address</string>
+    <string name="account_start_use_server_qr">This is a Sona address. Choose “Scan server QR code” to use it. Here, scan the code on your other phone.</string>
+    <string name="account_start_use_phone_qr">This is a phone QR code. Choose “Connect a second phone” at startup or “Scan phone QR code” in your account.</string>
+    <string name="account_start_rescan">Scan again</string>
+    <string name="account_start_phone_invalid">This code cannot connect a phone. Open the pairing QR code on your other phone and scan it again.</string>
+    <string name="account_start_phone_rejected">The other phone declined the request. Get a new QR code on that phone.</string>
+    <string name="account_start_phone_conflict">This account does not match the saved profile. Only its original owner can connect it.</string>
+    <string name="account_start_phone_id_pending">Could not verify the account on Sona. Check your connection and resume the saved request.</string>
+    <string name="account_start_phone_id_required">This account has no ID on Sona yet. Set the ID on your first phone, then tap “Check and continue”.</string>
+    <string name="account_start_phone_unsupported">This Sona server does not support phone QR codes. On the new phone, choose “Connect to Sona” and sign in with a password.</string>
+    <string name="account_start_wrong_account">If the account or digits do not match, cancel pairing on the first phone.</string>
+    <string name="account_start_quota_help">Disconnect an unused device from your other phone, then try again.</string>
+    <string name="account_start_pending_help">Cancel the request on the first phone or wait for it to expire. Check the request status before signing in with a password.</string>
+    <string name="account_start_rate_limit">Too many attempts. Wait a little and check again.</string>
+    <string name="account_start_scan_failed">Could not verify the server. Check your connection and scan the phone QR code again.</string>
+    <string name="account_start_recovery_pending">Account recovery is still in progress on this phone. Finish recovery before starting another connection.</string>
+</resources>

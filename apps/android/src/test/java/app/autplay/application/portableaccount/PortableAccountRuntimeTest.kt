@@ -1737,7 +1737,8 @@ class PortableAccountRuntimeTest {
                 finally { nextCode.fill('\u0000') }
                 assertTrue(h.runtime.state.value.pendingEnrollment)
                 h.restart()
-                assertTrue(h.runtime.resume())
+                h.runtime.refresh()
+                assertTrue(h.runtime.resumeRotation(requireNotNull(h.runtime.state.value.pendingRotation)))
                 assertEquals(firstRotations[0], firstRotations[1])
                 val current = requireNotNull(h.store.read())
                 assertEquals(original.accountId, current.accountId)
@@ -1807,7 +1808,25 @@ class PortableAccountRuntimeTest {
                     assertTrue(h.runtime.state.value.pendingEnrollment)
                     val exact = h.credentials.read(CredentialJournalSlots.portableEnrollment)
                     h.restart()
-                    assertTrue(h.runtime.resume())
+                    val target = requireNotNull(h.runtime.inspectPending().pendingRotation)
+                    assertNull(h.runtime.state.value.pendingConnection)
+                    assertFalse(h.runtime.resume())
+                    assertFalse(h.runtime.resumeRotation(target.copy(publicId = "different")))
+                    assertFalse(h.runtime.resumeRotation(target.copy(apiOrigin = "https://different.example")))
+                    assertFalse(h.runtime.resumeRotation(target.copy(operationId = "0".repeat(64))))
+                    assertFalse(h.runtime.recover("fixture_user", charArrayOf(), recovery, newPassword))
+                    assertEquals(1, requests.size)
+                    val entered = CompletableDeferred<Unit>()
+                    val proceed = CompletableDeferred<Unit>()
+                    val discovery = h.discover
+                    h.discover = { address -> entered.complete(Unit); proceed.await(); discovery(address) }
+                    val retry = async { h.runtime.resumeRotation(target) }
+                    try {
+                        withTimeout(5_000) { entered.await() }
+                        assertFalse(h.runtime.resumeRotation(target))
+                    } finally { proceed.complete(Unit) }
+                    assertTrue(retry.await())
+                    assertFalse(h.runtime.resumeRotation(target))
                     assertEquals(2, requests.size)
                     assertEquals(requests[0], requests[1])
                     val root = requireNotNull(h.store.read())
@@ -1818,10 +1837,256 @@ class PortableAccountRuntimeTest {
                     assertNull(h.credentials.read(CredentialJournalSlots.portableEnrollment))
                     assertFalse(h.gate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT))
                     assertNull(h.settings.settings.value.activeServerProfileId)
+                    assertTrue(h.settings.settings.value.accountSignedOut)
+                    assertFalse(hasCompletedOnboarding(h.settings.settings.value))
                     exact?.fill(0)
                 } finally { recovery.fill(0); newPassword.fill('\u0000') }
             }
         }
+    }
+
+    @Test fun migratedPhoneWithNoIdNeedsTrustedDocumentForCodeAndExplicitLoginAfterReset() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            h.settings.update(NonSecretSettings(onboardingRevision = ONBOARDING_REVISION))
+            val oldPassword = "fixture-old!".toCharArray()
+            val password = "fixture-new!".toCharArray()
+            try {
+                PortableAccountCrypto.create("fixture_user", oldPassword).use { account ->
+                    val id = account.document.publicId
+                    val code = Base64.getUrlEncoder().withoutPadding().encodeToString(account.recoveryCode).toCharArray()
+                    val wrong = "A".repeat(43).toCharArray()
+                    try {
+                        assertFalse(h.runtime.recover(id, code, null, password, RestoreDestination.Local))
+                        assertEquals("ACCOUNT_RECOVERY_DOCUMENT_REQUIRED", h.runtime.state.value.error)
+                        val serverReview = requireNotNull(h.runtime.reviewRestoreServer(h.origin))
+                        val destination = RestoreDestination.Server(serverReview)
+                        assertFalse(h.pairing.state.value.trustConfirmed)
+                        assertFalse(h.runtime.recover(id, code, null, password, destination))
+                        assertEquals(0, server.requestCount)
+                        assertTrue(h.runtime.confirmRestoreServer(serverReview))
+                        val complete = h.acceptRotation(server, account.document)
+                        assertFalse(h.runtime.recover(id, wrong, null, password, destination))
+                        assertEquals("ACCOUNT_RECOVERY_CODE_INVALID", h.runtime.state.value.error)
+                        assertNull(h.store.read())
+                        assertTrue(complete.isEmpty())
+                        assertTrue(h.runtime.recover(id, code, null, password, destination))
+                        assertEquals(1, complete.size)
+                        assertFalse(complete.single().contains("recovery_code"))
+                        assertTrue(h.settings.settings.value.accountSignedOut)
+                        assertFalse(hasCompletedOnboarding(h.settings.settings.value))
+                        assertNull(h.settings.settings.value.m5Binding)
+                        assertNull(h.settings.settings.value.activeUserId)
+                        assertEquals(account.document.accountId, h.store.read()?.accountId)
+                        assertTrue(h.runtime.state.value.recoveryUnsaved)
+                        h.restart()
+                        h.runtime.refresh()
+                        assertFalse(hasCompletedOnboarding(h.settings.settings.value))
+                        assertFalse(h.runtime.signInLocal(id, oldPassword))
+                        assertTrue(h.settings.settings.value.accountSignedOut)
+                        assertTrue(h.runtime.signInLocal(id, password))
+                        assertTrue(hasCompletedOnboarding(h.settings.settings.value))
+                        assertNull(h.settings.settings.value.m5Binding)
+                    } finally { code.fill('\u0000'); wrong.fill('\u0000') }
+                }
+            } finally { oldPassword.fill('\u0000'); password.fill('\u0000') }
+        }
+    }
+
+    @Test fun explicitServerDoesNotFallBackToLocalOrAcceptAnOldTrustConfirmation() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture-owner!".toCharArray()
+            try {
+                assertTrue(h.runtime.create("owner", password))
+                val original = requireNotNull(h.store.read())
+                val file = requireNotNull(h.store.recoveryExport())
+                try {
+                    val first = requireNotNull(h.runtime.reviewRestoreServer(h.origin))
+                    val second = requireNotNull(h.runtime.reviewRestoreServer(h.origin))
+                    assertFalse(h.runtime.confirmRestoreServer(first))
+                    assertTrue(h.runtime.confirmRestoreServer(second))
+                    assertFalse(h.runtime.recover("owner", charArrayOf(), file, password, RestoreDestination.Server(first)))
+                    assertEquals(0, server.requestCount)
+                    server.enqueue(errorResponse("account_server_unavailable").setResponseCode(503))
+                    assertFalse(h.runtime.recover("owner", charArrayOf(), file, password, RestoreDestination.Server(second)))
+                    assertEquals(1, server.requestCount)
+                    assertEquals(original.fields, h.store.read()?.fields)
+                    assertFalse(h.settings.settings.value.accountSignedOut)
+                    assertTrue(h.store.canRotateOffline())
+                    assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+                } finally { file.fill(0) }
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun activeOwnerCannotBeReplacedAndInterruptedDetachReplaysWithoutAnotherSession() = runBlocking {
+        withEnrolledAccount { server, h, owner, password ->
+            val saved = h.settings.settings.value
+            val file = requireNotNull(h.store.recoveryExport())
+            val nextPassword = "fixture-new!".toCharArray()
+            try {
+                val complete = h.acceptRotation(server, owner)
+                val before = server.requestCount
+                PortableAccountCrypto.create(owner.publicId, password).use { alien ->
+                    val wrongFile = PortableRecoveryFile.encode(alien.document, alien.recoveryCode)
+                    try {
+                        assertFalse(h.runtime.recover(owner.publicId, charArrayOf(), wrongFile, nextPassword))
+                        assertEquals("ACCOUNT_IDENTITY_CONFLICT", h.runtime.state.value.error)
+                    } finally { wrongFile.fill(0) }
+                }
+                assertEquals(before, server.requestCount)
+                assertEquals(saved.m5Binding, h.settings.settings.value.m5Binding)
+                h.credentials.failNextEnrollmentClear = true
+                assertFalse(h.runtime.recover(owner.publicId, charArrayOf(), file, nextPassword))
+                val rotated = requireNotNull(h.store.read())
+                assertNotEquals(owner.keyThumbprint, rotated.keyThumbprint)
+                assertTrue(h.settings.settings.value.accountSignedOut)
+                assertNull(h.settings.settings.value.m5Binding)
+                assertNull(h.credentials.read(requireNotNull(saved.activeServerProfileId)))
+                assertFalse(h.runtime.signInLocal(owner.publicId, nextPassword))
+                h.restart()
+                val pending = requireNotNull(h.runtime.inspectPending().pendingRotation)
+                assertTrue(h.runtime.resumeRotation(pending))
+                assertEquals(2, complete.size)
+                assertEquals(complete.first(), complete.last())
+                assertEquals(rotated.fields, h.store.read()?.fields)
+                assertTrue(h.settings.settings.value.accountSignedOut)
+                assertNull(h.settings.settings.value.m5Binding)
+                assertFalse(h.store.canRotateOffline())
+                assertTrue(h.runtime.state.value.recoveryUnsaved)
+            } finally { file.fill(0); nextPassword.fill('\u0000') }
+        }
+    }
+
+    @Test fun rotationCannotDetachAReplacementBindingOrRetryAgainstAnotherServerIdentity() = runBlocking {
+        withEnrolledAccount { server, h, owner, _ ->
+            val initial = h.settings.settings.value
+            val binding = requireNotNull(initial.m5Binding)
+            val file = requireNotNull(h.store.recoveryExport())
+            val next = "fixture-new!".toCharArray()
+            try {
+                val complete = h.acceptRotation(server, owner) { success ->
+                    runBlocking {
+                        h.settings.update(initial.copy(m5Binding = binding.copy(bindingCommitId = UUID.randomUUID().toString())))
+                    }
+                    success
+                }
+                assertFalse(h.runtime.recover(owner.publicId, charArrayOf(), file, next))
+                assertEquals("ACCOUNT_CONTEXT_CHANGED", h.runtime.state.value.error)
+                assertEquals(owner.fields, h.store.read()?.fields)
+                assertNotEquals(binding.bindingCommitId, h.settings.settings.value.m5Binding?.bindingCommitId)
+                assertNotNull(h.credentials.read(requireNotNull(initial.activeServerProfileId)))
+                val pending = requireNotNull(h.runtime.inspectPending().pendingRotation)
+                assertFalse(h.runtime.resumeRotation(pending))
+                assertEquals(1, complete.size)
+                h.settings.update(initial)
+                h.discover = { PairingNetworkResult.Success(h.alternateServer()) }
+                assertFalse(h.runtime.resumeRotation(pending))
+                assertEquals("ACCOUNT_SERVER_IDENTITY_CHANGED", h.runtime.state.value.error)
+                assertEquals(1, complete.size)
+                assertEquals(binding, h.settings.settings.value.m5Binding)
+                assertEquals(pending, h.runtime.state.value.pendingRotation)
+            } finally { file.fill(0); next.fill('\u0000') }
+        }
+    }
+
+    @Test fun rotationDoesNotCancelDeferredExitOrOpenTheSignedOutProfile() = runBlocking {
+        withEnrolledAccount { server, h, owner, password ->
+            h.rejectReauthentication = true
+            h.assertSignOutUnavailable(owner, password)
+            assertTrue(h.runtime.signOutDeferred(owner.publicId, password))
+            val job = h.logoutJobs.single()
+            val file = requireNotNull(h.store.recoveryExport())
+            val next = "fixture-new!".toCharArray()
+            try {
+                h.restart()
+                assertFalse(h.runtime.recover(owner.publicId, charArrayOf(), file, next, RestoreDestination.Local))
+                h.trust()
+                h.acceptRotation(server, owner)
+                assertTrue(h.runtime.recover(owner.publicId, charArrayOf(), file, next))
+                assertEquals(listOf(job), h.logoutJobs)
+                val deferred = requireNotNull(h.credentials.read(CredentialJournalSlots.deferredLogout(job)))
+                deferred.fill(0)
+                assertTrue(h.settings.settings.value.accountSignedOut)
+                assertNull(h.settings.settings.value.m5Binding)
+                assertTrue(h.runtime.signInLocal(owner.publicId, next))
+                assertTrue(h.cancellationAttempts.isEmpty())
+            } finally { file.fill(0); next.fill('\u0000') }
+        }
+    }
+
+    @Test fun lateRotationSuccessOrExpiryCannotWriteOverAnotherResetForTheSameOwner() = runBlocking {
+        for (expired in listOf(false, true)) MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture-old!".toCharArray()
+            val next = "fixture-new!".toCharArray()
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            try {
+                assertTrue(h.runtime.create("owner", password))
+                val original = requireNotNull(h.store.read())
+                val file = requireNotNull(h.store.recoveryExport())
+                try {
+                    h.trust()
+                    h.acceptRotation(server, original) { success ->
+                        entered.complete(Unit)
+                        runBlocking { withTimeout(20_000) { release.await() } }
+                        if (expired) errorResponse("account_challenge_expired") else success
+                    }
+                    val previous = h.runtime
+                    val late = async { previous.recover("owner", charArrayOf(), file, next) }
+                    withTimeout(20_000) { entered.await() }
+                    h.restart()
+                    h.runtime.refresh()
+                    val first = requireNotNull(h.runtime.state.value.pendingRotation)
+                    h.acceptRotation(server, original) { errorResponse("account_challenge_expired") }
+                    assertFalse(h.runtime.resumeRotation(first))
+                    assertNull(h.runtime.state.value.pendingRotation)
+                    h.trust()
+                    h.acceptRotation(server, original) { errorResponse("account_server_unavailable") }
+                    assertFalse(h.runtime.recover("owner", charArrayOf(), file, next))
+                    val newer = requireNotNull(h.runtime.state.value.pendingRotation)
+                    assertNotEquals(first.operationId, newer.operationId)
+                    release.complete(Unit)
+                    assertFalse(late.await())
+                    assertEquals("ACCOUNT_CONTEXT_CHANGED", previous.state.value.error)
+                    assertEquals(original.fields, h.store.read()?.fields)
+                    assertFalse(h.settings.settings.value.accountSignedOut)
+                    h.runtime.refresh()
+                    assertEquals(newer, h.runtime.state.value.pendingRotation)
+                    h.acceptRotation(server, original)
+                    assertTrue(h.runtime.resumeRotation(newer))
+                } finally { release.complete(Unit); file.fill(0) }
+            } finally { password.fill('\u0000'); next.fill('\u0000') }
+        }
+    }
+
+    private fun Harness.acceptRotation(server: MockWebServer, owner: PortableAccountDocument,
+        respond: (MockResponse) -> MockResponse = { it }): List<String> {
+        val bodies = CopyOnWriteArrayList<String>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/portable-accounts/login-challenge" -> json(challenge(owner, "LOGIN"))
+                "/portable-accounts/rotation-challenge" -> json(challenge(owner, "ROTATE"))
+                "/portable-accounts/complete" -> {
+                    val body = request.body.readUtf8()
+                    bodies += body
+                    val wire = Json.parseToJsonElement(body).jsonObject.getValue("request").jsonObject
+                    respond(json(buildJsonObject {
+                        put("account_id", owner.accountId)
+                        put("rotated", true)
+                        put("revision", 2)
+                        put("account", wire.getValue("replacement_account"))
+                    }))
+                }
+                else -> errorResponse("unexpected_request")
+            }
+        }
+        return bodies
     }
 
     private class Harness(server: MockWebServer, val credentials: MemoryCredentials = MemoryCredentials(),

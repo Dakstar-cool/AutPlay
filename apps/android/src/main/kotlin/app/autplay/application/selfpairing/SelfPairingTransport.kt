@@ -70,10 +70,9 @@ class OkHttpSelfPairingTransport(
             if (!response.isSuccessful) {
                 var code = when (response.code) {
                     409 -> "self_pairing_conflict"
-                    503 -> "capability_missing"
                     else -> "self_pairing_unavailable"
                 }
-                if (response.code == 409) {
+                if (response.code == 409 || response.code == 503) {
                     val source = response.body.source()
                     if (!source.request(4097)) {
                         val raw = source.readByteArray()
@@ -86,7 +85,11 @@ class OkHttpSelfPairingTransport(
                                 ?: document?.let {
                                     runCatching { it.text("error_code") }.getOrNull()
                                 }
-                            if (candidate in setOf("self_pairing_revision_conflict", "operation_conflict", "account_device_limit_reached", "self_pairing_key_already_bound")) code = requireNotNull(candidate)
+                            if (response.code == 503 && candidate == "capability_missing") code = candidate
+                            if (response.code == 409 && candidate in setOf("self_pairing_revision_conflict",
+                                    "operation_conflict", "account_device_limit_reached", "self_pairing_key_already_bound")) {
+                                code = requireNotNull(candidate)
+                            }
                         } finally { raw.fill(0) }
                     }
                 }

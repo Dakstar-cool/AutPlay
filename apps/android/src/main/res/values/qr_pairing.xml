@@ -2,9 +2,9 @@
     <string name="self_pairing_add_summary">Show a QR code and compare the digits on both phones</string>
     <string name="self_pairing_scan_summary">From the phone already signed in to your account</string>
     <string name="profile_device_invite_summary">Sign in to your account without comparing codes</string>
-    <string name="qr_phone_title">Connect this phone</string>
-    <string name="qr_phone_help">On your signed-in phone, open “Account and devices” and select “Connect my phone”.</string>
-    <string name="qr_server_title">Server address</string>
+    <string name="qr_phone_title">QR code from your other phone</string>
+    <string name="qr_phone_help">On your first phone, open “Account and devices” and select “Connect my phone”. If this option is missing, go back and sign in to Sona with your password.</string>
+    <string name="qr_server_title">Sona server QR code</string>
     <string name="qr_server_help">Scan the server QR code from your administrator.</string>
     <string name="qr_invite_title">Account invitation</string>
     <string name="qr_invite_help">Scan the invitation to create your own account on the server.</string>

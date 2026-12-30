@@ -1,0 +1,13 @@
+<resources>
+    <string name="account_overview_local">Локальный профиль</string>
+    <string name="account_overview_unverified">Связь с сервером не подтверждена</string>
+    <string name="account_overview_incomplete">Подключение не завершено</string>
+    <string name="account_overview_offline">Нет связи с сервером</string>
+    <string name="account_overview_check_network">Проверьте подключение к сети и адрес сервера, затем повторите попытку.</string>
+    <string name="account_overview_sign_in">Проверьте вход на сервер</string>
+    <string name="account_overview_id_unavailable">ID аккаунта недоступен</string>
+    <string name="account_overview_pending_id">Запрос для @%1$s</string>
+    <string name="account_overview_sync_requires_server">Синхронизация доступна после подключения</string>
+    <string name="account_overview_sync_unknown">Нет данных об успешной синхронизации</string>
+    <string name="account_overview_refresh_library">Нужно обновить копию медиатеки.</string>
+</resources>

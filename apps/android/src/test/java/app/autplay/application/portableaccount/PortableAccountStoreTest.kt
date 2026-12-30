@@ -132,6 +132,88 @@ class PortableAccountStoreTest {
         } finally { password.fill('\u0000') }
     }
 
+    @Test fun inspectedFileMustMatchTheOwnerAndTheExactCurrentRoot() = runBlocking {
+        val settings = MemorySettings()
+        val store = PortableAccountStore(MemoryCredentials(), settings)
+        val password = "fixture-secret!".toCharArray()
+        try {
+            val current = store.create("owner", password)
+            val actual = requireNotNull(store.recoveryExport())
+            try {
+                assertEquals("owner", store.inspectRecoveryFile(actual))
+                assertTrue(runCatching { store.inspectRecoveryFile(byteArrayOf(1, 2)) }.isFailure)
+                for (id in listOf(null, current.accountId)) {
+                    PortableAccountCrypto.create("owner", password, id).use { other ->
+                        val file = PortableRecoveryFile.encode(other.document, other.recoveryCode)
+                        try {
+                            assertTrue(runCatching { store.inspectRecoveryFile(file) }.isFailure)
+                            assertEquals(current.fields, store.read()?.fields)
+                        } finally { file.fill(0) }
+                    }
+                }
+                val rootless = PortableAccountStore(MemoryCredentials(), settings)
+                assertTrue(runCatching { rootless.inspectRecoveryFile(actual) }.isFailure)
+                assertNull(rootless.read())
+            } finally { actual.fill(0) }
+        } finally { password.fill('\u0000') }
+    }
+
+    @Test fun copyGrantIsSingleUseAndOnlyMatchingReadBackRemovesTheReminder() = runBlocking {
+        val settings = MemorySettings()
+        val store = PortableAccountStore(MemoryCredentials(), settings)
+        val password = "fixture-secret!".toCharArray()
+        val wrong = "fixture-wrong!".toCharArray()
+        try {
+            store.create("owner", password)
+            assertTrue(runCatching { store.authorizeCopy("owner", wrong) }.isFailure)
+            val stale = store.authorizeCopy("owner", password)
+            settings.update(settings.settings.value.copy(accountSignedOut = true))
+            var exposed = false
+            assertTrue(runCatching { store.withRecoveryCopy(stale) { exposed = true } }.isFailure)
+            assertFalse(exposed)
+            val code = requireNotNull(store.recoveryCodeExport())
+            try { store.acknowledgeRecoveryCode(code) } finally { code.fill('\u0000') }
+            assertTrue(store.hasUnsavedRecovery())
+            val permission = store.authorizeCopy("owner", password)
+            var buffer: ByteArray? = null
+            val copy = store.withRecoveryCopy(permission) { bytes -> buffer = bytes; bytes.copyOf() }
+            try {
+                assertTrue(requireNotNull(buffer).all { it == 0.toByte() })
+                assertTrue(runCatching { store.withRecoveryCopy(permission) { exposed = true } }.isFailure)
+                assertFalse(exposed)
+                assertTrue(runCatching { store.acknowledgeRecoveryExport(byteArrayOf(1, 2)) }.isFailure)
+                assertTrue(store.hasUnsavedRecovery())
+                store.acknowledgeRecoveryExport(copy)
+                assertFalse(store.hasUnsavedRecovery())
+                assertTrue(settings.settings.value.accountSignedOut)
+            } finally { copy.fill(0) }
+        } finally { password.fill('\u0000'); wrong.fill('\u0000') }
+    }
+
+    @Test fun rootlessFileImportNeverOpensHomeOnAnUpgradedPhoneEvenAfterRestart() = runBlocking {
+        val credentials = MemoryCredentials()
+        val settings = MemorySettings()
+        settings.update(NonSecretSettings(onboardingRevision = app.autplay.ONBOARDING_REVISION))
+        val store = PortableAccountStore(credentials, settings)
+        val password = "fixture-secret!".toCharArray()
+        try {
+            PortableAccountCrypto.create("owner", password).use { original ->
+                PortableAccountCrypto.create("owner", password, original.document.accountId).use { replacement ->
+                    PortableRecoveryFile.create(original.document, original.recoveryCode).use { file ->
+                        store.offlineRotate(original.document, replacement, file)
+                        val restarted = PortableAccountStore(credentials, settings)
+                        restarted.recoverIdentity()
+                        assertEquals(replacement.document.fields, restarted.read()?.fields)
+                        assertTrue(settings.settings.value.accountSignedOut)
+                        assertFalse(app.autplay.hasCompletedOnboarding(settings.settings.value))
+                        assertNull(settings.settings.value.m5Binding)
+                        assertFalse(restarted.canRotateOffline())
+                    }
+                }
+            }
+        } finally { password.fill('\u0000') }
+    }
+
     private class MemorySettings : NonSecretSettingsStore {
         override val settings = MutableStateFlow(NonSecretSettings())
         override suspend fun update(settings: NonSecretSettings) { this.settings.value = settings }

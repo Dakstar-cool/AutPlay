@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
@@ -33,25 +35,51 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import app.autplay.R
 import app.autplay.ui.AccountPasswordField
 import app.autplay.ui.AutPlayDialog
 import app.autplay.ui.SecureAccountWindow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
 internal fun AccountSignInScreen(
     publicId: String,
     onBackToServer: (() -> Unit)? = null,
+    onForgotPassword: (() -> Unit)? = null,
     signIn: suspend (String, CharArray) -> Boolean,
 ) {
     SecureAccountWindow(true)
-    var password by remember { mutableStateOf("") }
+    val focus = LocalFocusManager.current
+    var password by remember(publicId) { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
+    var failed by remember(publicId) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    BackHandler(enabled = onBackToServer != null) { if (!busy) onBackToServer?.invoke() }
+    fun leave(action: () -> Unit) {
+        if (busy) return
+        focus.clearFocus()
+        password = ""
+        failed = false
+        action()
+    }
+    fun submit() {
+        if (busy || password.isEmpty()) return
+        focus.clearFocus()
+        busy = true
+        failed = false
+        scope.launch {
+            val material = password.toCharArray()
+            password = ""
+            try { failed = !signIn(publicId, material) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { failed = true }
+            finally { material.fill('\u0000'); busy = false }
+        }
+    }
+    BackHandler(enabled = busy || onBackToServer != null) { onBackToServer?.let { leave(it) } }
     Column(
         Modifier.fillMaxSize().systemBarsPadding().imePadding().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -60,24 +88,23 @@ internal fun AccountSignInScreen(
         Text("@$publicId")
         AccountPasswordField(
             password, { password = it.take(256); failed = false }, R.string.portable_account_password,
-            modifier = Modifier.fillMaxWidth(), enabled = !busy,
+            modifier = Modifier.fillMaxWidth(), enabled = !busy, isError = failed,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { submit() }),
         )
-        if (failed) Text(stringResource(R.string.account_offline_password_invalid), color = MaterialTheme.colorScheme.error)
+        if (failed) Text(stringResource(R.string.account_offline_password_invalid), color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        if (onForgotPassword != null) {
+            TextButton(onClick = { leave(onForgotPassword) }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(stringResource(R.string.account_start_forgot))
+            }
+        }
         Button(
-            enabled = !busy && password.isNotEmpty(), modifier = Modifier.fillMaxWidth(),
-            onClick = {
-                val material = password.toCharArray()
-                password = ""
-                busy = true
-                failed = false
-                scope.launch {
-                    try { failed = !signIn(publicId, material) }
-                    finally { material.fill('\u0000'); busy = false }
-                }
-            },
+            enabled = !busy && password.isNotEmpty(), modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            onClick = { submit() },
         ) { Text(stringResource(R.string.account_sign_in)) }
         if (onBackToServer != null) {
-            TextButton(onClick = onBackToServer, enabled = !busy) { Text(stringResource(R.string.account_sign_in_server)) }
+            TextButton(onClick = { leave(onBackToServer) }, enabled = !busy) { Text(stringResource(R.string.account_sign_in_server)) }
         }
     }
 }

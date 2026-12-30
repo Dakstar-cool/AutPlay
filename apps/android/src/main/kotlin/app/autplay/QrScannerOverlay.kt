@@ -62,6 +62,15 @@ internal fun QrScannerOverlay(
     purpose: QrScanPurpose = QrScanPurpose.Generic,
     onCameraSettings: (() -> Unit)? = null,
     onCancel: () -> Unit,
+) = QrScannerOverlay(hintRes, purpose, onCameraSettings, null, onCancel)
+
+@Composable
+internal fun QrScannerOverlay(
+    @StringRes hintRes: Int,
+    purpose: QrScanPurpose,
+    onCameraSettings: (() -> Unit)?,
+    onRescan: (() -> Unit)?,
+    onCancel: () -> Unit,
 ) {
     AutPlaySystemBarIconAppearance(useDarkStatusBarIcons = false, useDarkNavigationBarIcons = false)
     // Keep the surroundings dark even in light mode, regardless of the live camera image.
@@ -78,7 +87,12 @@ internal fun QrScannerOverlay(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(painterResource(R.drawable.ic_autplay_scan), null, Modifier.size(36.dp), cameraColors.primary)
+                    val icon = when (purpose) {
+                        QrScanPurpose.Phone -> R.drawable.ic_autplay_mobile
+                        QrScanPurpose.Server -> R.drawable.ic_autplay_server
+                        else -> R.drawable.ic_autplay_scan
+                    }
+                    Icon(painterResource(icon), null, Modifier.size(36.dp), cameraColors.primary)
                     Text(stringResource(purpose.title), style = MaterialTheme.typography.headlineSmall,
                         textAlign = TextAlign.Center, color = cameraColors.onSurface, modifier = Modifier.semantics { heading() })
                     Text(help, style = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Center,
@@ -96,6 +110,12 @@ internal fun QrScannerOverlay(
                     if (hintRes == R.string.qr_scan_camera_permission_required && onCameraSettings != null) {
                         Button(onClick = onCameraSettings, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
                             Text(stringResource(R.string.qr_settings))
+                        }
+                    }
+                    if (onRescan != null && (hintRes == R.string.account_start_use_phone_qr ||
+                            hintRes == R.string.account_start_use_server_qr)) {
+                        Button(onClick = onRescan, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+                            Text(stringResource(R.string.account_start_rescan))
                         }
                     }
                     FilledTonalButton(onClick = onCancel, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {

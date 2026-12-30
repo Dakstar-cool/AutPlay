@@ -22,6 +22,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -40,6 +43,7 @@ internal data class SelfPairingUiState(
     val recipient: SelfPairingRecipientState = SelfPairingRecipientState.Idle,
     val canAddPhone: Boolean = false,
     val canScan: Boolean = false,
+    val unsupported: Boolean = false,
 )
 
 internal data class SelfPairingActions(
@@ -84,7 +88,12 @@ internal fun SelfPairingCard(state: SelfPairingUiState, actions: SelfPairingActi
             }
         }
     }
-    if (!state.canAddPhone && !state.canScan && state.source == SelfPairingSourceState.Idle && state.recipient == SelfPairingRecipientState.Idle) return
+    if (!state.canAddPhone && !state.canScan && state.source == SelfPairingSourceState.Idle &&
+        state.recipient == SelfPairingRecipientState.Idle) {
+        if (state.unsupported) Text(stringResource(R.string.account_start_phone_unsupported),
+            style = MaterialTheme.typography.bodyMedium)
+        return
+    }
     app.autplay.ui.PreferenceSurface {
         Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(stringResource(R.string.self_pairing_title), style = MaterialTheme.typography.titleMedium)
@@ -132,14 +141,18 @@ internal fun SelfPairingCard(state: SelfPairingUiState, actions: SelfPairingActi
             }
             when (val recipient = state.recipient) {
                 SelfPairingRecipientState.Idle -> if (state.canScan) {
-                    Button(onClick = actions.scan) { Text(stringResource(R.string.self_pairing_scan)) }
+                    Button(onClick = actions.scan) { QrActionLabel(R.string.self_pairing_scan) }
                 }
                 SelfPairingRecipientState.Working -> Text(stringResource(R.string.self_pairing_working))
                 is SelfPairingRecipientState.AwaitingTrust -> {
                     Text(stringResource(R.string.self_pairing_trust), style = MaterialTheme.typography.titleSmall)
                     Text(recipient.serverLabel)
-                    Text(recipient.identity.apiOrigin)
+                    Text(stringResource(R.string.account_start_account_server, recipient.identity.apiOrigin))
+                    if (recipient.identity.streamOrigin != recipient.identity.apiOrigin) {
+                        Text(stringResource(R.string.account_start_music_server, recipient.identity.streamOrigin))
+                    }
                     Text(recipient.identity.thumbprint.chunked(8).joinToString(" "), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    Expiry(recipient.expiresAt)
                     Button(onClick = actions.trust) { Text(stringResource(R.string.self_pairing_trust_confirm)) }
                     OutlinedButton(onClick = actions.dismissRecipient) { Text(stringResource(R.string.self_pairing_cancel)) }
                 }
@@ -150,16 +163,26 @@ internal fun SelfPairingCard(state: SelfPairingUiState, actions: SelfPairingActi
                 }
                 is SelfPairingRecipientState.AwaitingAccountConfirmation -> {
                     Text(stringResource(R.string.self_pairing_account, requireNotNull(recipient.status.accountLabel)), style = MaterialTheme.typography.titleSmall)
+                    ComparisonCode(requireNotNull(recipient.status.comparisonCode))
                     Text(stringResource(R.string.self_pairing_hint))
+                    Expiry(recipient.status.expiresAt)
                     Button(onClick = { actions.confirmAccount(requireNotNull(recipient.status.accountId)) }) { Text(stringResource(R.string.self_pairing_account_confirm)) }
+                    Text(stringResource(R.string.account_start_wrong_account), style = MaterialTheme.typography.bodySmall)
                 }
                 is SelfPairingRecipientState.Blocked -> {
-                    PairingError(recipient.code)
-                    Button(onClick = actions.retryRecipient) { Text(stringResource(R.string.self_pairing_retry)) }
-                    if (!recipient.pending) OutlinedButton(onClick = actions.dismissRecipient) { Text(stringResource(R.string.self_pairing_done)) }
+                    PairingError(recipient.code, recipient.pending)
+                    if (recipient.pending) {
+                        Button(onClick = actions.retryRecipient) { Text(stringResource(R.string.self_pairing_retry)) }
+                    } else {
+                        OutlinedButton(onClick = actions.dismissRecipient) { Text(stringResource(R.string.self_pairing_done)) }
+                    }
                 }
                 is SelfPairingRecipientState.Finished -> {
-                    Text(stringResource(if (recipient.status == "EXPIRED") R.string.self_pairing_expired else R.string.self_pairing_cancelled))
+                    Text(stringResource(when (recipient.status) {
+                        "EXPIRED" -> R.string.self_pairing_expired
+                        "REJECTED" -> R.string.account_start_phone_rejected
+                        else -> R.string.self_pairing_cancelled
+                    }))
                     OutlinedButton(onClick = actions.dismissRecipient) { Text(stringResource(R.string.self_pairing_done)) }
                 }
                 SelfPairingRecipientState.Connected -> {
@@ -186,16 +209,30 @@ private fun ComparisonCode(code: String) {
 }
 
 @Composable
-private fun PairingError(code: String) {
+private fun PairingError(code: String, pending: Boolean = true) {
     val message = when (code) {
         "SELF_PAIRING_SOURCE_CHANGED" -> R.string.self_pairing_source_changed
-        "FIRST_BIND_CEREMONY_BUSY", "SELF_PAIRING_ACTIVE_PROFILE_FORBIDDEN" -> R.string.self_pairing_busy
+        "FIRST_BIND_CEREMONY_BUSY", "SELF_PAIRING_ACTIVE_PROFILE_FORBIDDEN",
+        "ACCOUNT_CONNECTION_OUTCOME_PENDING" -> R.string.self_pairing_busy
         "account_device_limit_reached" -> R.string.self_pairing_limit
         "capability_missing" -> R.string.self_pairing_unavailable
         "SELF_PAIRING_SOURCE_CANCEL_REQUIRED" -> R.string.self_pairing_cancel_other
         "SELF_PAIRING_KEY_LOST" -> R.string.self_pairing_key_lost
-        "SELF_PAIRING_REUSE_SIGN_IN" -> R.string.self_pairing_reuse_sign_in
-        else -> R.string.self_pairing_error
+        "SELF_PAIRING_REUSE_SIGN_IN", "self_pairing_key_already_bound" -> R.string.self_pairing_reuse_sign_in
+        "SELF_PAIRING_EXPIRED", "SELF_PAIRING_QR_EXPIRED" -> R.string.self_pairing_expired
+        "SELF_PAIRING_QR_INVALID" -> R.string.account_start_phone_invalid
+        "SELF_PAIRING_SERVER_QR" -> R.string.account_start_use_server_qr
+        "SELF_PAIRING_IDENTITY_CHANGED" -> R.string.admission_identity_changed
+        "SELF_PAIRING_ID_PENDING", "SELF_PAIRING_BINDING_PENDING" -> R.string.account_start_phone_id_pending
+        "SELF_PAIRING_ID_REQUIRED" -> R.string.account_start_phone_id_required
+        "ACCOUNT_IDENTITY_CONFLICT" -> R.string.account_start_phone_conflict
+        "self_pairing_rate_limited" -> R.string.account_start_rate_limit
+        else -> if (pending) R.string.self_pairing_error else R.string.account_start_scan_failed
     }
-    Text(stringResource(message), color = MaterialTheme.colorScheme.error)
+    Text(stringResource(message), color = MaterialTheme.colorScheme.error,
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    if (code == "account_device_limit_reached") Text(stringResource(R.string.account_start_quota_help))
+    if (pending && code in setOf("capability_missing", "ACCOUNT_IDENTITY_CONFLICT", "self_pairing_key_already_bound")) {
+        Text(stringResource(R.string.account_start_pending_help), style = MaterialTheme.typography.bodySmall)
+    }
 }
