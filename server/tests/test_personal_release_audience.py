@@ -48,18 +48,24 @@ def db() -> Iterator[Session]:
             "library.listening_event(listening_event_id, user_id, user_track_ref_id, "
             "recording_id, started_at, played_ms, excluded_from_taste)",
             "library.user_track_ref(user_track_ref_id, user_id, recording_id, "
-            "resolution_status, deleted_at)",
-            "library.user_track_preference(user_track_ref_id, excluded_from_taste)",
+            "resolution_status, deleted_at, raw_artist, raw_title, raw_duration_ms)",
+            "library.library_entry(user_id, user_track_ref_id, removed_at)",
+            "library.user_track_preference(user_track_ref_id, excluded_from_taste, "
+            "preference, liked_at_ms, updated_at)",
+            "library.portable_taste_signal(user_id, user_track_ref_id, interaction, weight)",
             "library.track_metadata(user_track_ref_id, state, document)",
             "catalog.recording(recording_id, artist_credit_id, identity_status, deleted_at)",
-            "catalog.artist_credit(artist_credit_id, deleted_at)",
+            "catalog.release_track(recording_id, medium_id, artist_credit_id, deleted_at)",
+            "catalog.medium(medium_id, release_id, deleted_at)",
+            "catalog.release(release_id, deleted_at, artist_credit_id)",
+            "catalog.artist_credit(artist_credit_id, deleted_at, display_name)",
             "catalog.artist_credit_name(artist_credit_id, artist_id, credited_name)",
             "catalog.artist(artist_id, identity_status, deleted_at)",
             "catalog.browse_page(page_key, document)",
             "account.portable_record(user_id, record_id, kind, document)",
             "identity.source_provider(provider_id, provider_key, deleted_at)",
             "identity.external_reference(artist_id, external_id, external_entity_type, "
-            "provider_id, market_scope, deleted_at)",
+            "provider_id, market_scope, deleted_at, recording_id, release_id)",
         ):
             connection.exec_driver_sql(f"CREATE TABLE {table}")
         connection.exec_driver_sql(
@@ -71,9 +77,14 @@ def db() -> Iterator[Session]:
 def _track(db: Session, number: int, mbid: UUID | None = ARTIST, owner: UUID = OWNER) -> None:
     run = db.connection().exec_driver_sql
     key = UUID(int=number).hex
-    run("INSERT INTO library.user_track_ref VALUES (?,?,?,'RESOLVED',NULL)", (key, owner.hex, key))
+    run(
+        "INSERT INTO library.user_track_ref (user_track_ref_id,user_id,recording_id,"
+        "resolution_status,deleted_at) VALUES (?,?,?,'RESOLVED',NULL)",
+        (key, owner.hex, key),
+    )
+    run("INSERT INTO library.library_entry VALUES (?,?,NULL)", (owner.hex, key))
     run("INSERT INTO catalog.recording VALUES (?,?,'ACTIVE',NULL)", (key, key))
-    run("INSERT INTO catalog.artist_credit VALUES (?,NULL)", (key,))
+    run("INSERT INTO catalog.artist_credit VALUES (?,NULL,'Same name')", (key,))
     artist = run(
         "SELECT artist_id FROM identity.external_reference WHERE external_id=?", (str(mbid),)
     ).scalar()
@@ -83,7 +94,8 @@ def _track(db: Session, number: int, mbid: UUID | None = ARTIST, owner: UUID = O
     run("INSERT INTO catalog.artist VALUES (?,'ACTIVE',NULL)", (key,))
     if mbid:
         run(
-            "INSERT INTO identity.external_reference VALUES (?,?,'ARTIST',1,'GLOBAL',NULL)",
+            "INSERT INTO identity.external_reference (artist_id,external_id,external_entity_type,"
+            "provider_id,market_scope,deleted_at) VALUES (?,?,'ARTIST',1,'GLOBAL',NULL)",
             (key, str(mbid)),
         )
 
@@ -185,7 +197,9 @@ def test_rejects_cross_owner_stale_and_excluded_evidence(db: Session) -> None:
     _play(db, 105, 10, 3_600_000)
     assert release_audience_member(db, OWNER, ARTIST, NOW)
     db.connection().exec_driver_sql(
-        "INSERT INTO library.user_track_preference VALUES (?,true)", (UUID(int=10).hex,)
+        "INSERT INTO library.user_track_preference (user_track_ref_id,excluded_from_taste) "
+        "VALUES (?,true)",
+        (UUID(int=10).hex,),
     )
     assert release_audience_member(db, OWNER, ARTIST, NOW) is None
 
@@ -275,7 +289,8 @@ def test_ambiguous_live_reference_never_falls_back_to_metadata(db: Session) -> N
     _play(db, 100, 10, 3_600_000)
     run = db.connection().exec_driver_sql
     run(
-        "INSERT INTO identity.external_reference VALUES (?,?,'ARTIST',1,'GLOBAL',NULL)",
+        "INSERT INTO identity.external_reference (artist_id,external_id,external_entity_type,"
+        "provider_id,market_scope,deleted_at) VALUES (?,?,'ARTIST',1,'GLOBAL',NULL)",
         (UUID(int=10).hex, str(NAMESAKE)),
     )
     run(
