@@ -120,6 +120,73 @@ class OfflineRecommendationRepositoryTest {
     }
 
     @Test
+    fun offlineCleanupKeepsTheLastFallbackMillisecondAndPreservesImpressions() = runBlocking {
+        val repo = OfflineRecommendationRepository(database)
+        val dao = database.recommendationPackDao()
+        repo.storeVerifiedPack(pack(), BINDING, NOW)
+        LibraryVerticalSliceRepository(database).setPreference(
+            BINDING, LocalId(TRACK), LocalId(PREFERENCE_EVENT), "LIKED", false, null, NOW + 1,
+        )
+        val item = repo.loadHomeFeed(BINDING, NOW + 2).recommendationSections.values.flatten().single()
+        val impression = repo.recordPresentation(BINDING, LocalId(PACK), item, NOW + 3)
+        val eventId = impression.impressionEventId.value
+        val journal = requireNotNull(database.journalDao().event(eventId))
+        val lastFallback = EXPIRES + 86_400_000L
+        val stale = repo.loadHomeFeed(BINDING, lastFallback)
+        assertTrue(stale.isStaleFallback)
+        assertEquals(PACK, stale.packId)
+        assertEquals(1, dao.deltaCount(PROFILE, USER))
+
+        repeat(2) {
+            assertEquals(null, repo.loadHomeFeed(BINDING, lastFallback + 1).packId)
+            assertEquals(null, dao.pack(PACK, PROFILE, USER))
+            assertEquals(0, dao.deltaCount(PROFILE, USER))
+            assertEquals(PACK, dao.presentationByEventId(eventId)?.offlinePackId)
+            assertEquals(journal.payloadJson, database.journalDao().event(eventId)?.payloadJson)
+            assertEquals(2, database.journalDao().eventCount())
+        }
+    }
+
+    @Test
+    fun onlyVerifiedRefreshPrunesTheBoundOwnersExpiredPacks() = runBlocking {
+        val repo = OfflineRecommendationRepository(database)
+        val dao = database.recommendationPackDao()
+        repo.storeVerifiedPack(pack(), BINDING, NOW)
+        dao.upsert(pack(OTHER_USER, OTHER_DEVICE, EVENT_ONE, OTHER_REQUEST))
+        dao.upsert(pack(packId = EVENT_TWO).copy(serverProfileId = OTHER_PROFILE))
+        val later = EXPIRES + 86_400_001L
+        repo.loadHomeFeed(BINDING.copy(deviceId = DeviceId(OTHER_DEVICE)), later)
+        repo.loadHomeFeed(BINDING.copy(journalEpoch = LocalId(OTHER_REQUEST)), later)
+        val next = pack(packId = OTHER_PACK, requestId = OTHER_REQUEST, expiresAtMs = later + 60_000)
+        assertTrue(runCatching {
+            repo.storeVerifiedPack(next.copy(payloadSha256 = ByteArray(32)), BINDING, later)
+        }.isFailure)
+        assertEquals(PACK, dao.pack(PACK, PROFILE, USER)?.offlinePackId)
+
+        repo.storeVerifiedPack(next, BINDING, later)
+        assertEquals(listOf(OTHER_PACK), dao.latest(PROFILE, USER, 10).map { it.offlinePackId })
+        assertEquals(EVENT_ONE, dao.pack(EVENT_ONE, PROFILE, OTHER_USER)?.offlinePackId)
+        assertEquals(EVENT_TWO, dao.pack(EVENT_TWO, OTHER_PROFILE, USER)?.offlinePackId)
+        assertEquals(OTHER_PACK, repo.loadHomeFeed(BINDING, later).packId)
+    }
+
+    @Test
+    fun oldInstallationDrainsInBatchesWithoutEvictingFreshWaveCandidates() = runBlocking {
+        val repo = OfflineRecommendationRepository(database)
+        val dao = database.recommendationPackDao()
+        repo.storeVerifiedPack(pack(), BINDING, NOW)
+        repeat(16) { dao.upsert(pack(packId = LocalId.random().value)) }
+        val later = EXPIRES + 86_400_001L
+        val fresh = List(8) { LocalId.random().value }
+        for (id in fresh) dao.upsert(pack(packId = id, expiresAtMs = later + 60_000))
+
+        repo.loadHomeFeed(BINDING, later)
+        assertEquals(9, dao.latest(PROFILE, USER, 30).size)
+        repo.loadHomeFeed(BINDING, later)
+        assertEquals(fresh.toSet(), dao.latest(PROFILE, USER, 30).map { it.offlinePackId }.toSet())
+    }
+
+    @Test
     fun downloadedServerTrackWithoutLocalRecordingProjectionRemainsEligible() = runBlocking {
         val original = checkNotNull(database.libraryDao().trackRef(TRACK))
         database.libraryDao().upsertTrackRef(original.copy(localRecordingId = null))

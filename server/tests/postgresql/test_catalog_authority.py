@@ -110,11 +110,10 @@ def test_portable_page_keeps_one_snapshot_across_a_concurrent_put(
     body = {"account_id": str(actor.user_id), "records": [record]}
 
     class Reader(PortableAccountDataService):
-        @staticmethod
-        def _owner(session: Session, actor: Principal) -> UUID | None:
-            reset = data._owner(session, actor)
+        @classmethod
+        def _check_page_snapshot(cls, session: Session, actor: Principal) -> None:
+            super()._check_page_snapshot(session, actor)
             pool.submit(data.put, actor, body).result(timeout=5)
-            return reset
 
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:

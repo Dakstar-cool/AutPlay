@@ -13,9 +13,11 @@ import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.sync.SyncBindingInitializer
 import app.autplay.beginWaveSelection
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.entity.DownloadIntentEntity
 import app.autplay.data.local.entity.ListeningEventEntity
 import app.autplay.data.local.entity.UserTrackPreferenceEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
+import app.autplay.data.local.entity.WaveQuestionEntity
 import app.autplay.domain.DeviceId
 import app.autplay.domain.LocalId
 import app.autplay.domain.ServerProfileId
@@ -65,6 +67,93 @@ class PlaybackPersistenceRepositoryTest {
         assertEquals(previous, database.queueDao().activeSnapshotOnce())
         assertNull(database.queueDao().snapshot(id(405).value))
         assertNull(database.queueDao().entry(id(406).value))
+    }
+
+    @Test fun cleanupKeepsTheRestoredQueueAndItsRollbackBoundaryAcrossReopen() = runBlocking {
+        val repo = PlaybackPersistenceRepository(database)
+        val dao = database.queueDao()
+        database.libraryDao().upsertTrackRef(track(id(1), uuid(2)))
+        val download = DownloadIntentEntity(
+            uuid(3), uuid(1), null, uuid(4), "USER_DOWNLOAD", "ORIGINAL", "VAULT",
+            "COMPLETED", null, 1, 1, 1,
+        )
+        database.localAudioDao().upsertDownloadIntent(download)
+        for (i in 1..12) {
+            val entries = (1..3).map { NewPlaybackQueueEntry(id(100 * i + it), id(1), "LIBRARY", "LOCAL_THEN_VAULT") }
+            repo.activateQueue(id(i + 10), entries, "LIBRARY", null, null, "GENERAL", i.toLong(),
+                startEntryId = entries[1].queueEntryId, startPositionMs = 321)
+        }
+        assertEquals(0, dao.deleteObsoleteQueue(uuid(21))) // A worker for an earlier selection lost the race.
+        repeat(10) { assertEquals(1, dao.deleteObsoleteQueue(uuid(22))) }
+        assertEquals(0, dao.deleteObsoleteQueue(uuid(22)))
+        for (i in 1..10) {
+            assertNull(dao.snapshot(uuid(i + 10)))
+            assertTrue(dao.entries(uuid(i + 10), 3).isEmpty())
+        }
+        database.close()
+        database = AutPlayDatabase.open(context, databaseName)
+        val restored = requireNotNull(PlaybackPersistenceRepository(database).restoreActive())
+        assertEquals(uuid(22), restored.snapshot.queueSnapshotId)
+        assertEquals(321L, restored.snapshot.currentPositionMs)
+        assertEquals(1, restored.media.currentIndex)
+        assertEquals((1201..1203).map(::uuid), restored.entries.map { it.queueEntryId })
+        assertEquals(3, database.queueDao().entries(uuid(21), 3).size)
+        assertNotNull(database.libraryDao().trackRef(uuid(1)))
+        assertEquals(download, database.localAudioDao().downloadIntent(uuid(3)))
+    }
+
+    @Test fun cleanupRespectsRoomReturnsQuestionsOtherProfilesAndUnknownQueueTypes() = runBlocking {
+        val repo = PlaybackPersistenceRepository(database)
+        val dao = database.queueDao()
+        val profile = uuid(91)
+        database.libraryDao().upsertTrackRef(track(id(1), uuid(2), profile))
+        suspend fun activate(n: Int, type: String = "USER", owner: String = profile, back: String? = null) {
+            repo.activateQueue(id(n), listOf(NewPlaybackQueueEntry(id(n + 100), id(1), "LIBRARY", "LOCAL_THEN_VAULT")),
+                type, null, owner, "GENERAL", n.toLong(), roomReturnSnapshotId = back)
+        }
+        activate(10)
+        activate(11, "GUEST_WAVE", back = uuid(10))
+        activate(12)
+        database.libraryDao().setWaveQuestion(WaveQuestionEntity(
+            profile, uuid(12), 1, 0, 0, uuid(112), uuid(1), null, "GENERAL", 8,
+        ))
+        activate(13, owner = uuid(92))
+        activate(14, "FUTURE")
+        activate(15, "SEARCH")
+        activate(16, "PLAYLIST")
+        activate(17)
+        assertEquals(1, dao.deleteObsoleteQueue(uuid(17)))
+        assertEquals(0, dao.deleteObsoleteQueue(uuid(17)))
+        assertNull(dao.entry(uuid(115)))
+        for (n in listOf(10, 11, 12, 13, 14, 16, 17)) assertNotNull(dao.entry(uuid(n + 100)))
+        database.libraryDao().clearWaveQuestion(profile)
+        assertEquals(1, dao.deleteObsoleteQueue(uuid(17)))
+        assertNull(dao.entry(uuid(112)))
+    }
+
+    @Test fun unfinishedSessionOutlivesSeveralReplacementsUntilRecovered() = runBlocking {
+        val repo = PlaybackPersistenceRepository(database)
+        val dao = database.queueDao()
+        val owner = PlaybackSessionOwnerBinding(uuid(55), uuid(56), uuid(57))
+        database.libraryDao().upsertTrackRef(track(id(1), uuid(2), owner.serverProfileId))
+        suspend fun activate(n: Int) = repo.activateQueue(
+            id(n), listOf(NewPlaybackQueueEntry(id(n + 100), id(1), "ORGANIC", "LOCAL_THEN_VAULT")),
+            "USER", null, owner.serverProfileId, "GENERAL", n.toLong(),
+        )
+        activate(10)
+        val session = repo.startSession(id(110), 10, 11, owner)
+        repo.checkpoint(session, 90, 80, "OFF", "OFF", null, 12)
+        activate(13)
+        activate(14)
+        assertEquals(0, dao.deleteObsoleteQueue(uuid(14)))
+        assertEquals(session.listeningEventId.value, dao.snapshot(uuid(10))?.activeListeningEventId)
+        assertEquals(1, repo.recoverStaleInactiveSessions(15).size)
+        activate(16)
+        repeat(2) { assertEquals(1, dao.deleteObsoleteQueue(uuid(16))) }
+        assertNull(dao.entry(uuid(110)))
+        assertEquals(80L, database.historyDao().event(session.listeningEventId.value)?.playedMs)
+        assertEquals(1, database.journalDao().eventCount())
+        assertTrue(repo.recoverStaleInactiveSessions(17).isEmpty())
     }
 
     @Test fun myWaveReplacementRejectsChangedAuthorityWithoutWritingAndAcceptsOrdinaryQueues() = runBlocking {
@@ -198,6 +287,7 @@ class PlaybackPersistenceRepositoryTest {
             repo.activateQueue(wave.id, listOf(NewPlaybackQueueEntry(
                 LocalId.random(), id(1), "WAVE", "LOCAL_THEN_VAULT",
             )), "USER", wave.queueContext(null), profile, "GENERAL", 2, ordinaryReplacementGuard = guard)
+            database.queueDao().deleteObsoleteQueue(wave.id.value)
             repo.restoreAfterUnsentWave(wave.id, guard) { false }
             assertEquals(wave.id.value, database.queueDao().activeSnapshotOnce()?.queueSnapshotId)
             repo.restoreAfterUnsentWave(wave.id, guard) { true }

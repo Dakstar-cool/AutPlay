@@ -254,6 +254,7 @@ class HomeReleaseSectionTest {
                 setLocale(Locale.forLanguageTag(locale))
             })
             for ((state, message) in listOf(
+                HomeReleaseStatus.Empty to R.string.home_empty_releases,
                 HomeReleaseStatus.Updating to R.string.release_feed_updating,
                 HomeReleaseStatus.Delayed to R.string.release_feed_delayed,
                 HomeReleaseStatus.PartialDate to R.string.release_feed_partial_date,

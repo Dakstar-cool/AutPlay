@@ -214,7 +214,9 @@ class SocialService:
 
     def snapshot(self, principal: Principal, now: datetime) -> dict[str, object]:
         with self._sessions.begin() as s:
-            self._account(s, principal.user_id)
+            # The rate window already serializes snapshots for this owner,
+            # including the first creation of their default presence settings.
+            self._account(s, principal.user_id, shared=True)
             self._rate(s, "SNAPSHOT", str(principal.user_id), 60, now)
             friend_ids = (
                 s.execute(
@@ -951,7 +953,13 @@ class SocialService:
 
     def heartbeat(self, principal: Principal, operation_id: UUID, now: datetime) -> None:
         with self._sessions.begin() as s:
-            self._active_principal(s, principal, now)
+            # Serialize even the first INSERT, but only for this device. A slow
+            # heartbeat must not queue every other session or browser login.
+            s.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+                {"key": f"presence-heartbeat:{principal.device_id}"},
+            )
+            self._active_principal(s, principal, now, shared=True)
             row = s.get(
                 PresenceHeartbeatRow,
                 {"user_id": principal.user_id, "device_id": principal.device_id},
@@ -1386,15 +1394,17 @@ class SocialService:
                 raise SocialError("friend_request_unavailable") from error
         return UUID(str(b["target_account_id"]))
 
-    def _account(self, s: Session, u: UUID) -> UserAccountRow:
-        row = s.get(UserAccountRow, u, with_for_update=True)
+    def _account(self, s: Session, u: UUID, *, shared: bool = False) -> UserAccountRow:
+        row = s.get(UserAccountRow, u, with_for_update={"read": shared})
         if row is None or row.status != "ACTIVE" or row.deleted_at is not None:
             raise SocialError("friend_request_unavailable")
         return row
 
-    def _active_principal(self, s: Session, principal: Principal, now: datetime) -> UserSessionRow:
-        self._account(s, principal.user_id)
-        row = s.get(UserSessionRow, principal.session_id, with_for_update=True)
+    def _active_principal(
+        self, s: Session, principal: Principal, now: datetime, *, shared: bool = False
+    ) -> UserSessionRow:
+        self._account(s, principal.user_id, shared=shared)
+        row = s.get(UserSessionRow, principal.session_id, with_for_update={"read": shared})
         if (
             row is None
             or row.user_id != principal.user_id

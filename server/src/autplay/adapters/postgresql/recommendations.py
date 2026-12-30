@@ -72,7 +72,13 @@ from .recommendation_credits import (
     diversity_credit_keys,
     unstructured_credit_keys,
 )
-from .recommendation_rotation import LIKED_ROUNDS, RELEASE_ROTATION_INPUTS, SEEDED_ROUNDS
+from .recommendation_json import canonical_records
+from .recommendation_rotation import (
+    LIKED_ROUNDS,
+    RELEASE_ROTATION_INPUTS,
+    SEEDED_ROUNDS,
+    SHARED_ROTATION_INPUTS,
+)
 from .sona_native_capture import SqlAlchemySonaNativeCapture
 
 _MAX_SNAPSHOT_TRACKS = RECOMMENDATION_MAX_SNAPSHOT_TRACKS
@@ -83,6 +89,7 @@ _SNAPSHOT_CLEANUP_BATCH = 100
 class _CapturedSnapshot:
     snapshot: RecommendationInputSnapshot
     canonical_input: bytes
+    row: RecommendationInputSnapshotRow
 
 
 class SqlAlchemyRecommendationRuntime:
@@ -112,6 +119,7 @@ class SqlAlchemyRecommendationRuntime:
         unfamiliar_only: bool = False,
     ) -> RecommendationInputSnapshot:
         """Capture one bounded immutable ACL/catalog/history snapshot."""
+        self._purge_expired(user_id)
         with self._sessions() as session:
             # Keep the catalog/history rows and their watermark on one MVCC view.
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
@@ -126,6 +134,7 @@ class SqlAlchemyRecommendationRuntime:
                 page_size=page_size,
                 unfamiliar_only=unfamiliar_only,
             )
+            session.add(captured.row)
             session.commit()
             return captured.snapshot
 
@@ -133,8 +142,18 @@ class SqlAlchemyRecommendationRuntime:
         """Use the same snapshot inputs without retaining sharing activity or training traces."""
         with self._sessions() as session:
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-            captured = self._capture_in_session(session, user_id, retained_until=now, persist=False)
+            captured = self._capture_in_session(session, user_id, retained_until=now)
             return captured.snapshot
+
+    def _purge_expired(self, user_id: UUID) -> None:
+        # Release cleanup locks before ranking. Under READ COMMITTED another
+        # device may finish deleting the same expired rows without invalidating
+        # the serving snapshot or waiting behind its publication lock.
+        params = {"user_id": user_id, "limit": _SNAPSHOT_CLEANUP_BATCH}
+        with self._sessions() as session, session.begin():
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+            session.execute(text(_PURGE_EXPIRED_TEMPORAL_SNAPSHOTS_SQL), params)
+            session.execute(text(_PURGE_EXPIRED_SNAPSHOTS_SQL), params)
 
     def _capture_in_session(
         self,
@@ -142,7 +161,6 @@ class SqlAlchemyRecommendationRuntime:
         user_id: UUID,
         *,
         retained_until: datetime,
-        persist: bool = True,
         include_short_term_interest: bool = False,
         offline_pack: bool = False,
         excluded_recording_ids: tuple[UUID, ...] = (),
@@ -150,15 +168,6 @@ class SqlAlchemyRecommendationRuntime:
         page_size: int = 25,
         unfamiliar_only: bool = False,
     ) -> _CapturedSnapshot:
-        if persist:
-            session.execute(
-                text(_PURGE_EXPIRED_TEMPORAL_SNAPSHOTS_SQL),
-                {"user_id": user_id, "limit": _SNAPSHOT_CLEANUP_BATCH},
-            )
-            session.execute(
-                text(_PURGE_EXPIRED_SNAPSHOTS_SQL),
-                {"user_id": user_id, "limit": _SNAPSHOT_CLEANUP_BATCH},
-            )
         params: dict[str, object] = {"user_id": user_id, "limit": self._snapshot_limit}
         sql = _SNAPSHOT_SQL if self._snapshot_policy_version == "1" else _SNAPSHOT_SQL_V2
         audio = self._snapshot_policy_version == "11"
@@ -202,7 +211,21 @@ class SqlAlchemyRecommendationRuntime:
         # A discovery page requires the optional QA167 index. Never probe a
         # missing table or silently substitute the regular library on failure.
         tracks: tuple[SnapshotTrack, ...] = ()
-        if not unfamiliar_only or (audio and audio_index_available(session)):
+        likes: dict[UUID, tuple[str, str | None]] = {}
+        played: set[UUID] = set()
+        indexed = audio and audio_index_available(session)
+        shared_inputs = indexed and not unfamiliar_only
+        if shared_inputs:
+            page: list[SnapshotTrack] = []
+            for item in session.execute(text(_PAGE_AND_SIGNALS_SQL), params).mappings():
+                if item["recording_id"] is not None:
+                    page.append(_track_from_mapping(item))
+                if item["signal_liked"]:
+                    likes[item["signal_id"]] = (str(item["signal_credit"]), item["signal_release"])
+                if item["signal_played"]:
+                    played.add(item["signal_id"])
+            tracks = tuple(page)
+        elif not unfamiliar_only or indexed:
             rows = session.execute(text(sql), params).mappings()
             tracks = tuple(_track_from_mapping(row) for row in rows)
         # Only repeat the query if the bounded audio probe was exhausted
@@ -245,17 +268,13 @@ class SqlAlchemyRecommendationRuntime:
             )
         if balanced:
             allowed = _eligible_v7(user_id, tracks, offline_pack)
-            use_audio = (
-                audio and bool(allowed) and (unfamiliar_only or audio_index_available(session))
-            )
+            use_audio = indexed and bool(allowed)
             credits = {c.track.artist_key for c in allowed}
-            likes: dict[UUID, tuple[str, str | None]] = {}
-            played: set[UUID] = set()
             if related and allowed:
                 # Taste is independent of the current device, seed and queue.
                 # Only eligible, explicit likes in the same MVCC snapshot count.
                 like_params = dict(params, offline_pack=False, queued=[], expiry_ms=0)
-                if use_audio:
+                if use_audio and not shared_inputs:
                     for recording, credit, release, liked, organic in session.execute(
                         text(_OWNER_SIGNALS_SQL), like_params
                     ):
@@ -263,7 +282,7 @@ class SqlAlchemyRecommendationRuntime:
                             likes[recording] = (str(credit), release)
                         if organic:
                             played.add(recording)
-                else:
+                elif not use_audio:
                     likes = {
                         recording: (str(credit), release)
                         for recording, credit, release in session.execute(
@@ -355,20 +374,17 @@ class SqlAlchemyRecommendationRuntime:
             (max(track.added_at_ms, track.last_played_at_ms or 0) for track in tracks),
             default=0,
         )
-        if persist:
-            row = RecommendationInputSnapshotRow(
-                recommendation_input_snapshot_id=snapshot_id,
-                user_id=user_id,
-                input_snapshot_sha256=input_digest.digest(),
-                interaction_watermark=watermark,
-                catalog_snapshot=catalog_snapshot,
-                availability_snapshot=availability_digest,
-                policy_snapshot_sha256=policy_digest.digest(),
-                snapshot_document=document,
-                retained_until=retained_until,
-            )
-            session.add(row)
-            session.flush()
+        row = RecommendationInputSnapshotRow(
+            recommendation_input_snapshot_id=snapshot_id,
+            user_id=user_id,
+            input_snapshot_sha256=input_digest.digest(),
+            interaction_watermark=watermark,
+            catalog_snapshot=catalog_snapshot,
+            availability_snapshot=availability_digest,
+            policy_snapshot_sha256=policy_digest.digest(),
+            snapshot_document=document,
+            retained_until=retained_until,
+        )
         snapshot = RecommendationInputSnapshot(
             RecommendationSnapshotRef(
                 snapshot_id,
@@ -383,7 +399,7 @@ class SqlAlchemyRecommendationRuntime:
             self._snapshot_policy_version,
             owner_plays,
         )
-        return _CapturedSnapshot(snapshot, encoded)
+        return _CapturedSnapshot(snapshot, encoded, row)
 
     def load(self, user_id: UUID, snapshot_id: UUID) -> RecommendationInputSnapshot | None:
         """Load an unexpired retained snapshot without substituting current state."""
@@ -549,14 +565,11 @@ class SqlAlchemyRecommendationRuntime:
         include_short_term_interest: bool = False,
     ) -> RecommendationResponse:
         """A failure leaves no original-request trace or partial capture behind."""
+        self._purge_expired(query.user_id)
         with self._sessions() as session, session.begin():
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
-            capture = self._native_capture
-            revision = (
-                capture.grant(session, query.user_id)
-                if capture is not None and not query.shadow
-                else None
-            )
+            capture = None if query.shadow else self._native_capture
+            revision = capture.preview_grant(session, query.user_id) if capture else None
             captured = self._capture_in_session(
                 session,
                 query.user_id,
@@ -569,9 +582,9 @@ class SqlAlchemyRecommendationRuntime:
                 unfamiliar_only=query.unfamiliar_only,
             )
             response, scored = serve(captured.snapshot)
-            self._save_in_session(session, response)
+            prepared = None
             if capture is not None and revision is not None:
-                capture.save(
+                prepared = capture.prepare(
                     session,
                     response,
                     captured.snapshot,
@@ -579,6 +592,15 @@ class SqlAlchemyRecommendationRuntime:
                     canonical_input=captured.canonical_input,
                     scored=scored,
                 )
+            if capture is not None:
+                # Take the owner lock only after ranking and encoding. Even a
+                # snapshot INSERT would acquire an FK row lock before this point.
+                capture.lock_for_publication(session, query.user_id, prepared)
+            session.add(captured.row)
+            session.flush()
+            self._save_in_session(session, response)
+            if capture is not None and prepared is not None:
+                capture.save(session, response, prepared)
             return response
 
     def exact(self, user_id: UUID, request_id: UUID) -> RecommendationResponse | None:
@@ -967,7 +989,7 @@ def _boolean(value: Mapping[str, JsonValue], key: str) -> bool:
 
 def _canonical_bytes(value: dict[str, JsonValue]) -> bytes:
     try:
-        return rfc8785.dumps(value)
+        return canonical_records(value)
     except (rfc8785.CanonicalizationError, TypeError, ValueError) as error:
         raise ValueError("recommendation persistence document is invalid") from error
 
@@ -994,7 +1016,33 @@ def _eligible_v7(
     )
 
 
-def _snapshot_catalog_sql(*, explicit_only: bool) -> str:
+_PREFERRED_SOURCE = """
+combined AS (
+    SELECT * FROM library_candidates
+    UNION ALL
+    SELECT * FROM vault_candidates
+), preferred_source AS (
+    SELECT DISTINCT ON (recording_id) recording_id, user_track_ref_id, availability, added_at_ms
+    FROM combined
+    ORDER BY recording_id, source_priority, added_at_ms DESC
+"""
+
+# uq_library_entry_active and uq_user_track_ref_active_recording make the
+# owner's live library unique. Only Vault-only recordings need deduplication.
+# Preserve even a PENDING library entry's precedence over a playable variant.
+_SHARED_SOURCE = """
+preferred_source AS (
+    SELECT recording_id, user_track_ref_id, availability, added_at_ms FROM library_candidates
+    UNION ALL
+    (SELECT DISTINCT ON (v.recording_id)
+            v.recording_id, v.user_track_ref_id, v.availability, v.added_at_ms
+     FROM vault_candidates v
+     WHERE NOT EXISTS (SELECT FROM library_candidates l WHERE l.recording_id=v.recording_id)
+     ORDER BY v.recording_id, v.added_at_ms DESC)
+"""
+
+
+def _snapshot_catalog_sql(*, explicit_only: bool, shared: bool = False) -> str:
     return f"""
 WITH portable_preferences AS (
     SELECT DISTINCT ON (ref.recording_id)
@@ -1019,6 +1067,7 @@ WITH portable_preferences AS (
     FROM library.library_entry entry
     JOIN library.user_track_ref ref ON ref.user_track_ref_id = entry.user_track_ref_id
     WHERE entry.user_id = :user_id
+      {"AND ref.user_id = :user_id" if shared else ""}
       AND entry.removed_at IS NULL
       AND ref.deleted_at IS NULL AND ref.recording_id IS NOT NULL
 ), vault_candidates AS (
@@ -1041,14 +1090,7 @@ WITH portable_preferences AS (
           WHERE replica.vault_object_id = object.vault_object_id
             AND replica.replica_status = 'AVAILABLE'
       )
-), combined AS (
-    SELECT * FROM library_candidates
-    UNION ALL
-    SELECT * FROM vault_candidates
-), preferred_source AS (
-    SELECT DISTINCT ON (recording_id) recording_id, user_track_ref_id, availability, added_at_ms
-    FROM combined
-    ORDER BY recording_id, source_priority, added_at_ms DESC
+), {_SHARED_SOURCE if shared else _PREFERRED_SOURCE}
 ), deduped AS (
     SELECT source.*, recording.artist_credit_id, recording.identity_status, true AS authorized,
            CASE WHEN portable.updated_at>coalesce(preference.updated_at,'epoch'::timestamptz)
@@ -1076,6 +1118,7 @@ def _snapshot_page_sql(
     reserve: bool = False,
     balanced: bool = False,
     seeded: bool = False,
+    catalog: str | None = None,
 ) -> str:
     organic = ORGANIC_LISTEN if balanced else "event_origin <> 'RECOMMENDED'"
     recommended = (
@@ -1089,7 +1132,7 @@ def _snapshot_page_sql(
     release_key = "page.rotation_release" if seeded else "release.release_id::text"
     return f"""
 WITH page AS MATERIALIZED (
-{_snapshot_catalog_sql(explicit_only=balanced)}
+{_snapshot_catalog_sql(explicit_only=balanced) if catalog is None else catalog}
 {selection}
 ), history AS (
     SELECT recording_id,
@@ -1183,7 +1226,7 @@ LIMIT :limit
 
 # Preserve V1 selection and ordering verbatim for historical replay. Evidence is
 # evaluated in the same MVCC snapshot, only for the explicitly bounded V2 universe.
-_SNAPSHOT_VERIFIED_AUDIO_SQL = """
+_OWNER_DECISION_SQL = """
 )
 SELECT selected_tracks.*, decision.decision_id AS owner_identity_decision_id,
        audio.audio_variant_id AS verified_audio_variant_id
@@ -1201,6 +1244,10 @@ LEFT JOIN identity.match_decision decision
  AND decision.decision_kind = 'REVIEW_ACTION' AND decision.execution_mode = 'APPLIED'
  AND decision.review_action IN ('CREATE_RECORDING', 'ACCEPT')
  AND decision.actor_type = 'USER' AND decision.actor_user_id = :user_id
+"""
+_SNAPSHOT_VERIFIED_AUDIO_SQL = (
+    _OWNER_DECISION_SQL
+    + """
 LEFT JOIN LATERAL (
     SELECT variant.audio_variant_id
     FROM vault.recording_canonical_variant canonical
@@ -1229,11 +1276,16 @@ LEFT JOIN LATERAL (
 ) audio ON true
 ORDER BY selected_tracks.recording_id
 """
+)
 
 _SNAPSHOT_SQL_V2 = "WITH selected_tracks AS (" + _SNAPSHOT_SQL + _SNAPSHOT_VERIFIED_AUDIO_SQL
 # Give older recordings a turn without scanning their audio on every request.
 # The UTC day rotates the shortlist. The session seed selects within it in Python.
-_BALANCED_POOL_PREFIX = (
+_OFFLINE_ELIGIBILITY = """
+          (NOT :offline_pack OR d.availability='LOCAL'
+           OR (d.availability='VAULT' AND d.user_track_ref_id IS NOT NULL))
+"""
+_ONLINE_POOL_PREFIX = (
     _favorite_recency_sql(explicit_only=True)
     + """,
 pool AS (
@@ -1247,12 +1299,11 @@ pool AS (
     LEFT JOIN catalog.artist_credit c ON c.artist_credit_id=d.artist_credit_id
     WHERE d.authorized AND NOT d.excluded AND d.preference<>'DISLIKED'
       AND d.availability IN ('LOCAL','VAULT','EXTERNAL')
-      AND (NOT :offline_pack OR d.availability='LOCAL'
-           OR (d.availability='VAULT' AND d.user_track_ref_id IS NOT NULL))
       AND (d.identity_status='ACTIVE'
            OR (d.identity_status='PROVISIONAL' AND d.user_track_ref_id IS NOT NULL))
 """
 )
+_BALANCED_POOL_PREFIX = _ONLINE_POOL_PREFIX + " AND " + _OFFLINE_ELIGIBILITY
 _BALANCED_POOL = _BALANCED_POOL_PREFIX + ")"
 
 # Build one owner-scoped set across all contexts, including special Waves and
@@ -1349,28 +1400,96 @@ _OWNER_LIKED_TRACKS_SQL = (
 
 # A song contributes at most once to each reference group, regardless of
 # play count. Both groups pass the same owner, veto and audio checks as V9.
-_OWNER_SIGNALS_SQL = (
-    "WITH verified AS (WITH selected_tracks AS ("
-    + _snapshot_catalog_sql(explicit_only=True)
-    + _V8_INPUTS
-    + f""", organic AS (
+_SIGNAL_INPUTS = f"""organic AS (
         SELECT DISTINCT e.recording_id
         FROM library.listening_event e
         WHERE e.user_id=:user_id AND e.recording_id IS NOT NULL
           AND e.started_at<=transaction_timestamp() AND NOT e.excluded_from_taste
           AND {ORGANIC_LISTEN} AND ({GENERAL_LISTEN})
-    )
+    ), verified AS (WITH selected_tracks AS (
     SELECT r.recording_id,r.user_track_ref_id,r.artist_credit_id,r.rotation_release,
            r.identity_status,r.preference='LIKED' AS liked,o.recording_id IS NOT NULL AS played
     FROM rotation_inputs r LEFT JOIN organic o USING(recording_id)
     WHERE r.preference='LIKED' OR o.recording_id IS NOT NULL
     """
-    + _SNAPSHOT_VERIFIED_AUDIO_SQL
-    + """
+_VERIFIED_SIGNALS = """
     )
     SELECT recording_id,artist_credit_id,rotation_release,liked,played FROM verified
     WHERE identity_status='ACTIVE'
        OR (owner_identity_decision_id IS NOT NULL AND verified_audio_variant_id IS NOT NULL)
+    """
+_OWNER_SIGNALS_SQL = (
+    _snapshot_catalog_sql(explicit_only=True)
+    + _V8_INPUTS
+    + ", "
+    + _SIGNAL_INPUTS
+    + _SNAPSHOT_VERIFIED_AUDIO_SQL
+    + _VERIFIED_SIGNALS
+)
+
+# Resolve the same evidence as the bounded LATERAL probe above for both
+# consumers. The canonical variant is unique; check its recording separately
+# so PostgreSQL does not treat the two correlated keys as independent.
+_SHARED_AUDIO = """
+, approved AS MATERIALIZED (
+    SELECT u.recording_id, u.user_track_ref_id, v.audio_variant_id
+    FROM library.user_track_ref u
+    JOIN library.library_entry l USING(user_id,user_track_ref_id)
+    JOIN vault.recording_canonical_variant c USING(recording_id)
+    JOIN vault.audio_variant v ON v.audio_variant_id=c.audio_variant_id
+                              AND coalesce(v.recording_id=c.recording_id,false)
+    JOIN vault.vault_object o USING(vault_object_id)
+    WHERE u.user_id=:user_id AND u.deleted_at IS NULL AND u.resolution_status='RESOLVED'
+      AND l.removed_at IS NULL
+      AND v.deleted_at IS NULL AND v.validation_status='VALID'
+      AND o.commit_status='COMMITTED'
+      AND NOT EXISTS (SELECT FROM identity.recording_redirect d
+                      WHERE d.source_recording_id=u.recording_id)
+      AND EXISTS (SELECT FROM vault.vault_replica vr WHERE vr.vault_object_id=o.vault_object_id
+                  AND vr.replica_status='AVAILABLE' AND vr.storage_backend='LOCAL_FILESYSTEM'
+                  AND vr.verified_at IS NOT NULL)
+)
+"""
+_SHARED_VERIFICATION = (
+    _OWNER_DECISION_SQL
+    + """
+LEFT JOIN approved audio ON audio.user_track_ref_id=selected_tracks.user_track_ref_id
+    AND coalesce(audio.recording_id=selected_tracks.recording_id,false)
+"""
+)
+
+# The owner evidence must see the whole online library, even for an offline
+# pack. Resolve the artist, release and preference only once per recording.
+# Both consumers share rotation_inputs in this statement. Apply the device
+# filter before computing the page lanes, never to the independent evidence.
+_SHARED_PAGE = _snapshot_page_sql(
+    LIKED_ROUNDS + _V7_ORDER,
+    favorites=True,
+    balanced=True,
+    seeded=True,
+    catalog=(
+        "WITH rotation_inputs AS (SELECT * FROM owner_inputs d WHERE " + _OFFLINE_ELIGIBILITY + ")"
+    ),
+)
+_PAGE_AND_SIGNALS_SQL = (
+    _snapshot_catalog_sql(explicit_only=True, shared=True)
+    + _ONLINE_POOL_PREFIX
+    + ")"
+    + SHARED_ROTATION_INPUTS
+    + _SHARED_AUDIO
+    + """, owner_inputs AS (SELECT * FROM rotation_inputs),
+    page_tracks AS (WITH selected_tracks AS ("""
+    + _SHARED_PAGE
+    + _SHARED_VERIFICATION
+    + """), signals AS (WITH """
+    + _SIGNAL_INPUTS
+    + _SHARED_VERIFICATION
+    + _VERIFIED_SIGNALS
+    + """)
+    SELECT p.*, s.recording_id AS signal_id, s.artist_credit_id AS signal_credit,
+           s.rotation_release AS signal_release, s.liked AS signal_liked, s.played AS signal_played
+    FROM page_tracks p FULL JOIN signals s ON s.recording_id=p.recording_id
+    ORDER BY p.recording_id
     """
 )
 

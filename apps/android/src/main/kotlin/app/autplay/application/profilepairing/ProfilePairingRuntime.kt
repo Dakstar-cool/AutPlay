@@ -1167,19 +1167,28 @@ class ProfilePairingRuntime(
 
     suspend fun completePortableEnrollment(
         snapshot: PairingFlowSnapshot, alias: String, session: EnrollmentSession, identitySpki: ByteArray,
+        verifyEnrollmentLocked: suspend () -> Unit,
         finishEnrollmentLocked: suspend (NonSecretSettings) -> Unit,
     ): Boolean {
-        if (!firstBindGate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) return false
-        mutableState.value = mutableState.value.copy(pairing = PairingState.ExchangingInvitation(snapshot))
         // Publishing the binding replaces the Compose subtree that submitted the password.
         // Finish only the local commit under NonCancellable, never the network requests.
-        val stored = withContext(NonCancellable) {
-            BindingAuthorityWriteGate.serialized {
-                val committed = persistBindingLocked(snapshot, alias, session, identitySpki, "KEEP_LOCAL",
-                    preservePublicRegistration = false, externalCeremony = FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
-                if (committed) finishEnrollmentLocked(settings.settings.first())
-                committed
+        val stored = try {
+            withContext(NonCancellable) {
+                BindingAuthorityWriteGate.serialized {
+                    if (!firstBindGate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) return@serialized false
+                    // A recreated activity can already own a different request for this same account.
+                    verifyEnrollmentLocked()
+                    mutableState.value = mutableState.value.copy(pairing = PairingState.ExchangingInvitation(snapshot))
+                    val committed = persistBindingLocked(snapshot, alias, session, identitySpki, "KEEP_LOCAL",
+                        preservePublicRegistration = false, externalCeremony = FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
+                    if (committed) finishEnrollmentLocked(settings.settings.first())
+                    committed
+                }
             }
+        } finally {
+            // Stale replies never reach persistBindingLocked, which normally clears these buffers.
+            session.accessToken.fill(0)
+            session.refreshToken.fill(0)
         }
         if (!stored) return false
         // The pairing owner outlives the old account form. Its cancellation still stops I/O.

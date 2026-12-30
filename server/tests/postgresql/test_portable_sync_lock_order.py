@@ -11,12 +11,65 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from autplay.adapters.postgresql.auth_runtime import SqlAlchemyAuthRepository
 from autplay.application.sync import SyncService
+from autplay.domain.profile_pairing import ProfilePairingError
 from cryptography.hazmat.primitives.asymmetric import ec
 from sqlalchemy import event, text
 
 from .test_portable_account_data import EPOCH, _listening, _register
 from .test_sync_runtime import _bind, _event
+
+
+@pytest.mark.parametrize(
+    ("change", "failure"),
+    [
+        ("logout", "account_authentication_failed"),
+        ("reset", "account_music_reset_required"),
+    ],
+)
+def test_portable_page_allows_authority_change_and_discards_stale_snapshot(
+    database_url: str, tmp_path: Path, change: str, failure: str
+) -> None:
+    engine, data, actor = _register(
+        database_url, ec.generate_private_key(ec.SECP256R1()), uuid4(), tmp_path
+    )
+    page_read, resume = Event(), Event()
+
+    def pause_projection(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if "FROM account.portable_record" in statement:
+            assert not page_read.is_set(), "retry must recheck access before reading records"
+            page_read.set()
+            assert resume.wait(10), "reader did not get released"
+
+    try:
+        record = _listening(uuid4(), uuid4(), datetime.now(UTC))
+        data.put(actor, {"account_id": str(actor.user_id), "records": [record]})
+        event.listen(engine, "after_cursor_execute", pause_projection)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            page = pool.submit(data.get, actor, "records", EPOCH, UUID(int=0))
+            try:
+                assert page_read.wait(5)
+                with data.sessions.begin() as writer:
+                    writer.execute(text("SET LOCAL lock_timeout = '500ms'"))
+                    if change == "logout":
+                        SqlAlchemyAuthRepository(writer).revoke_session(
+                            actor.session_id, revoked_at=datetime.now(UTC)
+                        )
+                    else:
+                        writer.execute(
+                            text(
+                                "UPDATE account.user_account SET music_reset_id=:id "
+                                "WHERE user_id=:owner"
+                            ),
+                            {"id": uuid4(), "owner": actor.user_id},
+                        )
+            finally:
+                resume.set()
+            with pytest.raises(ProfilePairingError, match=failure):
+                page.result(timeout=5)
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("operation", ["read", "write"])

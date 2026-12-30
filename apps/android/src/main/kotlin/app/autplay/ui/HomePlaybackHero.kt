@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -53,11 +52,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -327,28 +323,6 @@ internal fun HomeWaveStartHero(
         if (!waveAllowed && !emptyLibrary && firstWaveHint == null) Text(stringResource(R.string.home_my_wave_locked),
             textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
     }
-}
-
-@Composable
-internal fun UnfamiliarWaveChip(active: Boolean, pending: Boolean, enabled: Boolean, onToggle: () -> Unit) {
-    val action = stringResource(if (active) R.string.home_return_my_wave else R.string.home_unfamiliar_wave_start)
-    FilterChip(
-        selected = active,
-        enabled = enabled && !pending,
-        onClick = { if (enabled && !pending) onToggle() },
-        shape = CircleShape,
-        modifier = Modifier.heightIn(min = 48.dp).testTag("home-unfamiliar-wave").semantics {
-            selected = active
-            liveRegion = LiveRegionMode.Polite
-            if (enabled && !pending) onClick(label = action, action = null)
-        },
-        leadingIcon = if (active) {
-            { AutPlayPlatformIcon(AutPlayIcon.Check, null, Modifier.size(18.dp)) }
-        } else null,
-        label = {
-            Text(stringResource(if (pending) R.string.home_unfamiliar_wave_loading else R.string.home_unfamiliar_wave))
-        },
-    )
 }
 
 @Composable

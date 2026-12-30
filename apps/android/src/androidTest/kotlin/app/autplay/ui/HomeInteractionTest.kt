@@ -49,7 +49,8 @@ class HomeInteractionTest {
                     },
                 ) { _, padding, _ ->
                     HomeProductScreen(
-                        state = HomeScreenUiState(true, false, false, emptyList(), emptyList(),
+                        state = HomeScreenUiState(false, false, false,
+                            listOf(HomeReleaseUiItem("release", "New album", "Artist", "2026-12")), emptyList(),
                             recentlyPlayed = (1..30).map { HomeTrackUiItem("$it", "Recent $it", "Artist") }),
                         contentPadding = padding,
                         playerState = player, currentTrackRefId = "track", currentTrackLiked = liked,

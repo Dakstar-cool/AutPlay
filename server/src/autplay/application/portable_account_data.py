@@ -29,7 +29,10 @@ from autplay.adapters.postgresql.models import (
 )
 from autplay.adapters.postgresql.models.portable_taste import PortableTasteSignalRow
 from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
-from autplay.adapters.postgresql.session_authority import lock_active_session_generation
+from autplay.adapters.postgresql.session_authority import (
+    lock_active_session_generation,
+    snapshot_active_session_generation,
+)
 from autplay.application.music_account_reset import music_reset_generations
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.domain.auth import Principal
@@ -365,12 +368,23 @@ class PortableAccountDataService:
         self.sessions = sessions
         self.exclusion_writes = exclusion_writes
 
-    @staticmethod
-    def _owner(session: Session, actor: Principal) -> UUID | None:
+    @classmethod
+    def _owner(cls, session: Session, actor: Principal) -> UUID | None:
         # Record transfers never grant resources or change credentials.
         generation = lock_active_session_generation(
             session, actor.user_id, actor.device_id, actor.session_id
         )
+        return cls._require_binding(session, actor, generation)
+
+    @classmethod
+    def _check_page_snapshot(cls, session: Session, actor: Principal) -> None:
+        generation = snapshot_active_session_generation(
+            session, actor.user_id, actor.device_id, actor.session_id
+        )
+        cls._require_binding(session, actor, generation)
+
+    @staticmethod
+    def _require_binding(session: Session, actor: Principal, generation: int | None) -> UUID | None:
         if generation is None:
             raise ProfilePairingError("account_authentication_failed")
         account_reset, device_reset = music_reset_generations(session, actor)
@@ -984,7 +998,7 @@ class PortableAccountDataService:
             # Records, legacy projections and journal outcomes must come from
             # one snapshot, without waiting for a writer's publication lock.
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
-            self._owner(session, actor)
+            self._check_page_snapshot(session, actor)
             records: list[dict[str, Any]] = []
             cursor = None
             if source in ACCOUNT_RECORD_FEEDS:
@@ -1022,6 +1036,11 @@ class PortableAccountDataService:
             )
             for record in listens:
                 record["document"] = _with_journal_outcomes(record["document"], outcomes)
+            # Lock only after all projection work. Under REPEATABLE READ a concurrent
+            # revocation, music reset or portable key rotation (which increments the
+            # owner's authority generation) invalidates the snapshot at FOR SHARE.
+            # Recheck expiry on the database clock even if none of the rows changed.
+            self._owner(session, actor)
             return {
                 "account_id": str(actor.user_id),
                 "records": records,

@@ -138,7 +138,8 @@ private val bars = (-Radius..Radius).filter { abs(it) >= FirstBar }.map(::Bar)
 
 @Composable
 internal fun PulseRibbon(
-    colors: List<Color>, peaks: List<PulsePeaks?>, playing: Boolean, modifier: Modifier, turn: () -> Float,
+    colors: List<Color>, peaks: List<PulsePeaks?>, playing: Boolean, modifier: Modifier,
+    pinnedTint: Color? = null, turn: () -> Float,
 ) {
     val motion = rememberPulseMotion(playing)
     val dark = MaterialTheme.colorScheme.background.luminance() < .5f
@@ -156,11 +157,14 @@ internal fun PulseRibbon(
             drawCircle(Brush.radialGradient(listOf(glow.copy(alpha = if (dark) .24f else .12f),
                 glow.copy(alpha = 0f)), middle, 102 * unit), 102 * unit, middle)
         }
-        for (chip in start - 2..start + 2) {
-            val profile = peaks[Math.floorMod(chip, peaks.size)]
+        // The leading slot stays under the compass while the rest of the ribbon turns.
+        val first = if (pinnedTint == null) start - 2 else start - 1
+        for (chip in first..start + 2) {
+            val fixed = pinnedTint != null && chip == first
+            val profile = if (fixed) null else peaks[Math.floorMod(chip, peaks.size)]
             for (bar in bars) {
-                val d = chip - position + bar.u
-                if (abs(d) > 1.51f || bar.alpha <= 0f) continue
+                val d = (if (fixed) -1f else chip - position) + bar.u
+                if (abs(d) > 1.51f || bar.alpha <= 0f || (pinnedTint != null && !fixed && d < -.5f)) continue
                 val x = center.x + d * stride
                 val signal = (x / size.width * 6).coerceIn(0f, 6f)
                 val lo = signal.toInt()
@@ -172,7 +176,8 @@ internal fun PulseRibbon(
                 val h = 1.25f + height * (1 + .1f * sin(bar.phase - frame.time * 2.35f)) * (1 + .43f * e)
                 val top = Offset(x, (y - h) * unit)
                 val bottom = Offset(x, (y + h) * unit)
-                val color = if (bar.u < 0) blend(chip - 1, 1 + bar.u) else blend(chip, bar.u)
+                val color = if (fixed) requireNotNull(pinnedTint)
+                    else if (bar.u < 0) blend(chip - 1, 1 + bar.u) else blend(chip, bar.u)
                 drawLine(color, top, bottom, 3.8f * unit, StrokeCap.Round, alpha = .12f * bar.alpha)
                 drawLine(color, top, bottom, 1.65f * unit, StrokeCap.Round, alpha = .88f * bar.alpha)
             }

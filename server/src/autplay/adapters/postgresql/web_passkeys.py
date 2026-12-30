@@ -37,6 +37,11 @@ class SqlAlchemyWebPasskeyRepository:
         self._session = session
 
     def lock_account(self, server_id: UUID, user_id: UUID) -> AccountRole:
+        return self._lock_account(server_id, user_id, for_login=True)
+
+    def _lock_account(self, server_id: UUID, user_id: UUID, *, for_login: bool) -> AccountRole:
+        # Both invitation and passkey logins serialize the session cap on the instance.
+        # FOR SHARE protects role and status through login while allowing mobile readers.
         instance = self._session.scalar(
             select(ServerInstanceRow)
             .where(
@@ -45,7 +50,9 @@ class SqlAlchemyWebPasskeyRepository:
             .with_for_update()
         )
         account = self._session.scalar(
-            select(UserAccountRow).where(UserAccountRow.user_id == user_id).with_for_update()
+            select(UserAccountRow)
+            .where(UserAccountRow.user_id == user_id)
+            .with_for_update(read=for_login)
         )
         if (
             instance is None
@@ -58,7 +65,7 @@ class SqlAlchemyWebPasskeyRepository:
         return AccountRole(account.role)
 
     def lock_admin(self, actor: WebActor, now: datetime) -> None:
-        role = self.lock_account(actor.server_instance_id, actor.user_id)
+        role = self._lock_account(actor.server_instance_id, actor.user_id, for_login=False)
         row = self._session.scalar(
             select(WebSessionRow)
             .where(

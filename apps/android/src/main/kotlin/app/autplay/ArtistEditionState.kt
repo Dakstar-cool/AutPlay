@@ -15,14 +15,20 @@ import app.autplay.application.server.InternetMetadataDiscoveryCodec
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.local.entity.CatalogPage
 import app.autplay.application.server.ServerFeatureRepository
+import app.autplay.ui.catalogueErrorCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+public sealed interface ArtistCatalogIssue {
+    public data object Truncated : ArtistCatalogIssue
+    public data class Failure(val code: String) : ArtistCatalogIssue
+}
+
 internal data class ArtistCatalogPages(
     val items: List<InternetMetadataDiscoveryCard> = emptyList(),
-    val incomplete: Boolean = false,
+    val issue: ArtistCatalogIssue? = null,
     val retry: () -> Unit = {},
     val loading: Boolean = false,
     val hasMore: Boolean = false,
@@ -51,7 +57,8 @@ internal fun rememberArtistCatalogPages(
     var snapshot by remember(recent, artistMbid, firstPageOnly) {
         mutableStateOf(ArtistCatalogPages(previous?.items.orEmpty(),
             loading = binding != null && artistMbid != null && (previous == null || (!firstPageOnly && previous.nextOffset != null)),
-            incomplete = previous?.truncated == true, hasMore = previous?.nextOffset != null))
+            issue = ArtistCatalogIssue.Truncated.takeIf { previous?.truncated == true },
+            hasMore = previous?.nextOffset != null))
     }
     var attempt by remember(binding, artistMbid, editions, firstPageOnly) { mutableIntStateOf(0) }
     LaunchedEffect(binding, artistMbid, editions, firstPageOnly, attempt) {
@@ -66,13 +73,14 @@ internal fun rememberArtistCatalogPages(
         var client: ServerFeatureRepository? = null
         val results = resume?.items.orEmpty().associateByTo(linkedMapOf()) { it.id }
         var offset = resume?.nextOffset ?: 0
-        var offlineFallback = false
-        fun display(items: List<InternetMetadataDiscoveryCard>, loading: Boolean, incomplete: Boolean = false,
+        var refreshFailure: ArtistCatalogIssue.Failure? = null
+        fun display(items: List<InternetMetadataDiscoveryCard>, loading: Boolean, issue: ArtistCatalogIssue? = null,
             hasMore: Boolean = snapshot.hasMore) {
-            val visible = if ((loading || incomplete || hasMore) && snapshot.items.size > items.size) snapshot.items else items
-            snapshot = ArtistCatalogPages(visible, incomplete = incomplete, loading = loading, hasMore = hasMore, retry = { attempt++ })
+            val visible = if ((loading || issue != null || hasMore) && snapshot.items.size > items.size) snapshot.items else items
+            snapshot = ArtistCatalogPages(visible, issue = issue, loading = loading, hasMore = hasMore, retry = { attempt++ })
         }
         try {
+            if (attempt > 0) display(snapshot.items, loading = true)
             // Assemble the contiguous saved pages before waiting for a refresh of the first page.
             if (resume == null) {
                 val cachedItems = linkedMapOf<String, InternetMetadataDiscoveryCard>()
@@ -97,9 +105,9 @@ internal fun rememberArtistCatalogPages(
                     runCatching { InternetMetadataDiscoveryCodec.decode(row.document) }.getOrNull()
                 } }?.takeIf { it.offset == offset && it.limit == 25 }
                 val fresh = saved != null && System.currentTimeMillis() - saved.observedAtMs in 0 until 3_600_000L
-                val page = if (offlineFallback) {
+                val page = if (refreshFailure != null) {
                     cached ?: break
-                } else if (cached != null && fresh && !(attempt > 0 && cached.truncated)) {
+                } else if (cached != null && fresh) {
                     cached
                 } else {
                     if (cached != null) {
@@ -121,7 +129,7 @@ internal fun rememberArtistCatalogPages(
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
-                        offlineFallback = true
+                        refreshFailure = ArtistCatalogIssue.Failure(catalogueErrorCode(failure))
                         cached ?: throw failure
                     }
                 }
@@ -129,18 +137,18 @@ internal fun rememberArtistCatalogPages(
                 val next = page.nextOffset
                 val items = results.values.toList()
                 val more = next != null && !firstPageOnly
-                if (!offlineFallback && (next == null || items.size >= snapshot.items.size)) {
+                if (refreshFailure == null && (next == null || items.size >= snapshot.items.size)) {
                     recent.put(artistMbid, ArtistCatalogProgress(items, next, SystemClock.elapsedRealtime(), page.truncated))
                 }
-                display(items, loading = more, incomplete = page.truncated || offlineFallback, hasMore = next != null)
+                display(items, loading = more, issue = ArtistCatalogIssue.Truncated.takeIf { page.truncated }, hasMore = next != null)
                 if (next == null || firstPageOnly) break
                 offset = next
             }
-            if (offlineFallback) display(snapshot.items, loading = false, incomplete = true)
+            if (refreshFailure != null) display(snapshot.items, loading = false, issue = refreshFailure)
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            display(snapshot.items, loading = false, incomplete = true)
+        } catch (failure: Exception) {
+            display(snapshot.items, loading = false, issue = ArtistCatalogIssue.Failure(catalogueErrorCode(failure)))
         }
     }
     return snapshot

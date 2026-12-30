@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import cast
+from threading import Event
+from typing import Any, cast
 from uuid import UUID, uuid4
 
+import pytest
 from autplay.application.recommendations import baseline_pipeline_definition
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.recommendations import (
@@ -25,9 +28,11 @@ from autplay.domain.recommendations import (
     RecommendationSurface,
     ReplayInputUnavailable,
 )
+from autplay.entrypoints import recommendation_http
 from autplay.entrypoints.api import create_app
 from autplay.runtime.settings import ApiSettings
 from pydantic import SecretStr
+from starlette.requests import Request
 from starlette.testclient import TestClient
 
 SETTINGS = ApiSettings(
@@ -152,6 +157,53 @@ def _client(service: FakeRecommendations) -> TestClient:
             recommendation_service=service,
         )
     )
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_pack_yields_to_active_wave_without_starvation(
+    monkeypatch: pytest.MonkeyPatch, timeout: bool
+) -> None:
+    wave, release, arrived, pack = Event(), Event(), Event(), Event()
+    principal = recommendation_http._principal
+
+    def observe(request: Request) -> Principal:
+        if request.url.path.endswith("/recommendation-packs"):
+            arrived.set()
+        return principal(request)
+
+    class Paused(FakeRecommendations):
+        def recommend(
+            self, query: RecommendationQuery, **kwargs: str | None
+        ) -> RecommendationResponse:
+            wave.set()
+            assert release.wait(5)
+            return self._response(query)
+
+    service = Paused()
+    original_pack = service.offline_pack
+
+    def record(*args: Any, **kwargs: Any) -> OfflinePack:
+        pack.set()
+        return original_pack(*args, **kwargs)
+
+    monkeypatch.setattr(recommendation_http, "_principal", observe)
+    monkeypatch.setattr(service, "offline_pack", record)
+    if timeout:
+        monkeypatch.setattr(recommendation_http, "_PACK_YIELD_SECONDS", 0.05)
+    headers = {"Authorization": "Bearer good"}
+    with _client(service) as client, ThreadPoolExecutor(2) as pool:
+        first = pool.submit(client.post, "/api/v1/recommendations", json={}, headers=headers)
+        try:
+            assert wave.wait(3)
+            second = pool.submit(
+                client.post, "/api/v1/recommendation-packs", json={}, headers=headers
+            )
+            assert arrived.wait(3)
+            assert pack.wait(1 if timeout else 0.1) is timeout
+        finally:
+            release.set()
+        assert first.result(timeout=3).status_code == second.result(timeout=3).status_code == 200
+        assert pack.is_set()
 
 
 def test_recommendation_and_home_dtos_are_model_independent_and_lowercase_surface() -> None:

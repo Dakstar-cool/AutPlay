@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
@@ -10,6 +11,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
 from autplay.domain.auth import Principal
@@ -28,6 +30,7 @@ from autplay.domain.recommendations import (
 from autplay.runtime.http import ApiError
 
 SafeKey = Annotated[str, Field(min_length=1, max_length=100, pattern=r"^[a-z0-9._-]+$")]
+_PACK_YIELD_SECONDS = 2.0
 
 
 class RecommendationRequestBody(BaseModel):
@@ -104,10 +107,38 @@ def create_recommendation_router(
 ) -> APIRouter:
     """Return owner-scoped serve, replay, home and offline-pack routes."""
     router = APIRouter(dependencies=[Depends(authenticated)])
+    # Older clients may start both requests on Home. Let an in-flight wave
+    # finish first without occupying a worker thread or checking out a DB
+    # connection. This is only a local scheduling hint. Separate workers can
+    # still prepare concurrently and must enforce consent at publication.
+    active: dict[UUID, set[asyncio.Event]] = {}
 
     @router.post("/recommendations", response_model=None)
-    def recommend(request: Request, body: RankedRecommendationRequestBody) -> JSONResponse:
+    async def recommend(request: Request, body: RankedRecommendationRequestBody) -> JSONResponse:
         principal = _principal(request)
+        done = asyncio.Event()
+        pending = active.setdefault(principal.user_id, set())
+        pending.add(done)
+        try:
+            return await run_in_threadpool(serve, principal, body)
+        finally:
+            pending.remove(done)
+            if not pending:
+                del active[principal.user_id]
+            done.set()
+
+    async def yield_to_wave(request: Request) -> None:
+        # Snapshot the current requests so repeated taps cannot starve the pack.
+        pending = tuple(active.get(_principal(request).user_id, ()))
+        if pending:
+            try:
+                async with asyncio.timeout(_PACK_YIELD_SECONDS):
+                    for done in pending:
+                        await done.wait()
+            except TimeoutError:
+                pass
+
+    def serve(principal: Principal, body: RankedRecommendationRequestBody) -> JSONResponse:
         try:
             response = service.recommend(
                 _query(
@@ -151,7 +182,9 @@ def create_recommendation_router(
             headers={"Cache-Control": "no-store"},
         )
 
-    @router.post("/recommendation-packs", response_model=None)
+    @router.post(
+        "/recommendation-packs", response_model=None, dependencies=[Depends(yield_to_wave)]
+    )
     def offline_pack(request: Request, body: OfflinePackRequestBody) -> JSONResponse:
         principal = _principal(request)
         try:

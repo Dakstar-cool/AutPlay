@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.AutPlayRuntime
+import app.autplay.ArtistCatalogIssue
 import app.autplay.R
 import app.autplay.artistRankingCacheKey
 import app.autplay.localizedAppContext
@@ -523,6 +524,53 @@ class CatalogArtistScreenTest {
     @Test fun jointArtistDarkAt320dp() = verify("SVRGN", AutPlayThemeMode.Dark)
     @Test fun keygenChurchDarkAt320dp() = verify("KEYGEN CHURCH", AutPlayThemeMode.Dark)
     @Test fun jointArtistLightAt320dp() = verify("RAGETRAIN", AutPlayThemeMode.Light)
+
+    @Test fun artistAlbumsKeepLocalCardsAndDistinguishPartialRefreshFromAnUnavailableCatalogue() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val artist = UUID.randomUUID().toString()
+        val album = UUID.randomUUID().toString()
+        val profile = ServerProfileId(UUID.randomUUID().toString())
+        val summary = ArtistSummary(ArtistKey(profile, ArtistId(artist)), "Artist", null, null, null, null, null)
+        val failure = ArtistCatalogIssue.Failure("music_discovery_unavailable")
+        val saved = ArtistAppearance(null, "RELEASE", ServerId(album), "Saved album", ArtistLocalTarget.Release(album))
+        var retries = 0
+        var state by mutableStateOf(CoreProductDetailUiState(
+            DetailTarget(DetailKind.Artist, artist), artist = ArtistDetail(summary, emptyList()),
+            artistAppearances = listOf(saved), albumIssue = failure, retryAlbums = { retries++ },
+        ))
+        compose.setContent {
+            AutPlayTheme {
+                CoreProductDetailScreen(state, onOpenDetail = { state = state.copy(target = it) })
+            }
+        }
+        val details = compose.onNodeWithTag("collection-details")
+        val partial = context.getString(R.string.artist_catalogue_refresh_failed)
+        val unavailable = context.getString(R.string.music_catalogue_unavailable)
+        val retry = context.getString(R.string.music_retry)
+        val albums = context.getString(R.string.library_section_albums)
+        details.performScrollToNode(hasTestTag("artist-album-$album"))
+        compose.onNodeWithTag("artist-album-$album").assertIsDisplayed()
+        details.performScrollToNode(hasText(partial))
+        compose.onNodeWithText(unavailable).assertDoesNotExist()
+        compose.onNodeWithText(retry).performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(1, retries)
+            state = state.copy(albumIssue = null, moreArtistAlbums = true)
+        }
+        compose.onNodeWithText(partial).assertDoesNotExist()
+        details.performScrollToNode(hasText(albums))
+        compose.onNodeWithText(albums).performClick()
+        compose.runOnIdle {
+            assertEquals(DetailKind.ArtistAlbums, state.target?.kind)
+            state = state.copy(albumIssue = ArtistCatalogIssue.Truncated, moreArtistAlbums = false)
+        }
+        details.performScrollToNode(hasText(context.getString(R.string.music_catalogue_truncated)))
+        compose.onNodeWithText(retry).assertDoesNotExist()
+        compose.runOnIdle { state = state.copy(albumIssue = failure, artistAppearances = emptyList()) }
+        details.performScrollToNode(hasText(unavailable))
+        compose.onNodeWithText(retry).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(2, retries) }
+    }
 
     @Test fun albumCardsKeepTheirSizeWithLongTitlesAndMissingYears() {
         val artist = UUID.randomUUID().toString()

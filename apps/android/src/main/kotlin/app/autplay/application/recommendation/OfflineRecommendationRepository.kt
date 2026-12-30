@@ -54,6 +54,19 @@ object OfflineRecommendationPackCodec {
             modelBundleVersion, payloadVersion, payloadEncoding, payload, payloadSha256, createdAtMs, expiresAtMs)
         BoundRecommendationPackCodec.decode(envelope, binding.packOwner(), nowMs, expiryPolicy)
     }
+
+    internal fun firstValid(
+        stored: List<RecommendationPackEntity>,
+        binding: ClientEventBinding,
+        nowMs: Long,
+        policy: OfflinePackExpiryPolicy = OfflinePackExpiryPolicy.FreshOnly,
+    ): DecodedOfflinePack? = stored.firstNotNullOfOrNull { entity ->
+        try {
+            decode(entity, binding, nowMs, policy)
+        } catch (_: OfflinePackException) {
+            null
+        }
+    }
 }
 
 data class LocalRecommendationEvidence(
@@ -237,6 +250,12 @@ class OfflineRecommendationRepository(
     private val failureInjector: PresentationFailureInjector = PresentationFailureInjector {},
     private val syncScheduler: DeferredWorkScheduler? = null,
 ) {
+    /** A delayed worker may find a newer pack, including after a retry or process restart. */
+    internal suspend fun hasFreshPack(binding: ClientEventBinding, nowMs: Long): Boolean {
+        val stored = database.recommendationPackDao().latest(binding.serverProfileId.value, binding.userId.value, MAX_PACK_CANDIDATES)
+        return !OfflineRecommendationPackCodec.firstValid(stored, binding, nowMs)?.items.isNullOrEmpty()
+    }
+
     suspend fun refreshPack(
         binding: ClientEventBinding,
         transport: RecommendationPackTransport,
@@ -259,8 +278,19 @@ class OfflineRecommendationRepository(
             // Library and History rows. A profile cannot be silently reused by another user.
             resolveLineage(binding, nowMs)
             database.recommendationPackDao().upsert(entity)
+            pruneExpiredPacks(binding, nowMs)
         }
         return decoded
+    }
+
+    // Home may still present a pack exactly 24 hours after expiry. Bound the work on an
+    // upgraded database and let later Home visits and successful refreshes drain the backlog.
+    private suspend fun pruneExpiredPacks(binding: ClientEventBinding, nowMs: Long) {
+        if (nowMs <= HOME_STALE_FALLBACK_MS) return
+        database.recommendationPackDao().deleteExpiredPackBatch(
+            binding.serverProfileId.value, binding.userId.value, binding.deviceId.value,
+            binding.journalEpoch?.value, nowMs - HOME_STALE_FALLBACK_MS, PACK_CLEANUP_BATCH_SIZE,
+        )
     }
 
     /**
@@ -269,11 +299,12 @@ class OfflineRecommendationRepository(
      */
     suspend fun loadHomeFeed(binding: ClientEventBinding, nowMs: Long): HomeFeed = database.withWriteTransaction {
         val dao = database.recommendationPackDao()
+        pruneExpiredPacks(binding, nowMs)
         val stored = dao.latest(binding.serverProfileId.value, binding.userId.value, MAX_PACK_CANDIDATES)
-        val fresh = stored.firstNotNullOfOrNull { entity -> decodeOrNull(entity, binding, nowMs, OfflinePackExpiryPolicy.FreshOnly) }
-        val decoded = fresh ?: stored.firstNotNullOfOrNull { entity ->
-            decodeOrNull(entity, binding, nowMs, OfflinePackExpiryPolicy.AllowStaleLocalOnly(HOME_STALE_FALLBACK_MS))
-        }
+        val decoded = OfflineRecommendationPackCodec.firstValid(stored, binding, nowMs)
+            ?: OfflineRecommendationPackCodec.firstValid(
+                stored, binding, nowMs, OfflinePackExpiryPolicy.AllowStaleLocalOnly(HOME_STALE_FALLBACK_MS),
+            )
         if (decoded == null || decoded.items.isEmpty()) {
             return@withWriteTransaction HomeFeed(
                 binding.serverProfileId.value,
@@ -634,7 +665,7 @@ class OfflineRecommendationRepository(
         nowMs: Long,
     ): List<HomeRecommendationItem> {
         val dao = database.recommendationPackDao()
-        dao.deleteExpiredDeltas(nowMs)
+        dao.deleteExpiredDeltas(binding.serverProfileId.value, binding.userId.value, binding.deviceId.value, nowMs)
         val stored = dao.delta(
             binding.serverProfileId.value,
             binding.userId.value,
@@ -717,17 +748,6 @@ class OfflineRecommendationRepository(
                 row.preference != "DISLIKED"
         }
         check(eligible != null) { "RECOMMENDATION_ITEM_NO_LONGER_ELIGIBLE" }
-    }
-
-    private fun decodeOrNull(
-        entity: RecommendationPackEntity,
-        binding: ClientEventBinding,
-        nowMs: Long,
-        policy: OfflinePackExpiryPolicy,
-    ): DecodedOfflinePack? = try {
-        OfflineRecommendationPackCodec.decode(entity, binding, nowMs, policy)
-    } catch (_: OfflinePackException) {
-        null
     }
 
     private suspend fun resolveLineage(binding: ClientEventBinding, nowMs: Long): JournalLineageEntity {
@@ -892,6 +912,7 @@ class OfflineRecommendationRepository(
     )
 
     private companion object {
+        const val PACK_CLEANUP_BATCH_SIZE = 16
         const val MAX_PACK_CANDIDATES = 5
         const val HOME_STALE_FALLBACK_MS = 24L * 60 * 60 * 1000
     }

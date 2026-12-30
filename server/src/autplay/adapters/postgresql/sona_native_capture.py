@@ -7,6 +7,7 @@ versioned dataset adapter must resolve attribution and produce temporal schema 2
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import UUID
@@ -27,6 +28,8 @@ from autplay.domain.recommendations import (
     RecommendationResponse,
     ScoredCandidate,
 )
+
+from .recommendation_json import canonical_records
 
 MAX_SOURCE_FACTS = 10_000
 MAX_CAPTURE_BYTES = 16 * 1024 * 1024
@@ -143,6 +146,15 @@ _PRIOR_COUNTS = text(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedCapture:
+    revision: int
+    status: str
+    cutoff: datetime
+    payload: bytes
+    digest: bytes
+
+
 class SqlAlchemySonaNativeCapture:
     """Write only within the original recommendation transaction and proven grant."""
 
@@ -156,10 +168,10 @@ class SqlAlchemySonaNativeCapture:
             raise ValueError("history start must be a whole UTC second")
         self._history_start = history_start
 
-    def grant(self, session: Session, owner: UUID) -> int | None:
-        return self._consent.capture_grant(session, owner)
+    def preview_grant(self, session: Session, owner: UUID) -> int | None:
+        return self._consent.preview_capture_grant(session, owner)
 
-    def save(
+    def prepare(
         self,
         session: Session,
         response: RecommendationResponse,
@@ -168,7 +180,8 @@ class SqlAlchemySonaNativeCapture:
         *,
         canonical_input: bytes,
         scored: tuple[ScoredCandidate, ...],
-    ) -> None:
+    ) -> PreparedCapture:
+        """Build the envelope in memory on the original MVCC snapshot, without row locks."""
         trace = response.request
         params: dict[str, object] = {
             "owner": trace.query.user_id,
@@ -192,26 +205,34 @@ class SqlAlchemySonaNativeCapture:
             }
         # Check size before fetching payloads into the CPU process. The limit is
         # diagnostic and explicit; it never becomes a silently truncated dataset.
-        count, source_bytes = session.execute(
+        # Build provenance once; constructing it a second time for the fetch
+        # repeats every history join. A rejected or empty batch returns just
+        # one row of counters and never transfers its documents to the API.
+        params.update(max_facts=MAX_SOURCE_FACTS, max_bytes=MAX_CAPTURE_BYTES // 2)
+        rows = session.execute(
             text(
-                "SELECT count(*), COALESCE(sum(octet_length(document::text)),0) FROM ("
-                "SELECT document FROM (" + source + ") facts LIMIT :limit) bounded"
+                f"""
+                WITH bounded AS MATERIALIZED (
+                    SELECT * FROM ({source}) facts LIMIT :limit
+                ), bounds AS (
+                    SELECT count(*) AS total,
+                           coalesce(sum(octet_length(document::text)),0) AS nbytes
+                    FROM bounded
+                )
+                SELECT total, nbytes, document FROM bounds
+                LEFT JOIN bounded ON total <= :max_facts AND nbytes <= :max_bytes
+                ORDER BY kind, ordinal, identity
+                """
             ),
             params,
-        ).one()
+        ).all()
+        count, source_bytes, _ = rows[0]
         status = "COLLECTED"
         facts: list[JsonValue] = []
         if count > MAX_SOURCE_FACTS or source_bytes > MAX_CAPTURE_BYTES // 2:
             status = "SOURCE_LIMIT"
         else:
-            facts = list(
-                session.scalars(
-                    text(
-                        "SELECT document FROM (" + source + ") facts ORDER BY kind,ordinal,identity"
-                    ),
-                    params,
-                )
-            )
+            facts = [row[2] for row in rows] if count else []
             if any(
                 isinstance(fact, dict)
                 and fact.get("kind") == "SYNC"
@@ -254,6 +275,19 @@ class SqlAlchemySonaNativeCapture:
             payload = _capture_payload(document, canonical_input)
         if len(payload) > MAX_CAPTURE_BYTES:
             raise ValueError("sona_native_capture_envelope_over_cap")
+        return PreparedCapture(revision, status, cutoff, payload, sha256(payload).digest())
+
+    def lock_for_publication(
+        self, session: Session, owner: UUID, prepared: PreparedCapture | None
+    ) -> None:
+        self._consent.lock_capture_grant(
+            session, owner, None if prepared is None else prepared.revision
+        )
+
+    def save(
+        self, session: Session, response: RecommendationResponse, prepared: PreparedCapture
+    ) -> None:
+        trace = response.request
         session.execute(
             text(
                 "INSERT INTO ml.sona_native_capture "
@@ -265,13 +299,13 @@ class SqlAlchemySonaNativeCapture:
             {
                 "request": trace.recommendation_request_id,
                 "owner": trace.query.user_id,
-                "revision": revision,
+                "revision": prepared.revision,
                 "surface": trace.query.surface.value,
-                "status": status,
-                "created": cutoff,
-                "retained": cutoff + CAPTURE_RETENTION,
-                "payload": payload,
-                "digest": sha256(payload).digest(),
+                "status": prepared.status,
+                "created": prepared.cutoff,
+                "retained": prepared.cutoff + CAPTURE_RETENTION,
+                "payload": prepared.payload,
+                "digest": prepared.digest,
             },
         )
 
@@ -281,7 +315,12 @@ def _capture_payload(document: dict[str, JsonValue], canonical_input: bytes) -> 
     # RFC 8785 key order and use the library to encode the other fields.
     fields = []
     for key in sorted(document, key=lambda value: value.encode("utf-16be")):
-        value = canonical_input if key == "input_snapshot" else rfc8785.dumps(document[key])
+        if key == "input_snapshot":
+            value = canonical_input
+        elif key == "source_facts":
+            value = canonical_records(document[key])
+        else:
+            value = rfc8785.dumps(document[key])
         fields.append(rfc8785.dumps(key) + b":" + value)
     return b"{" + b",".join(fields) + b"}"
 

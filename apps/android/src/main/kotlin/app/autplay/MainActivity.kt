@@ -218,6 +218,8 @@ import kotlinx.coroutines.delay
 import kotlin.math.ceil
 import kotlinx.coroutines.CoroutineScope
 import app.autplay.application.portableaccount.hasPortableAccountPendingEnrollment
+import app.autplay.application.portableaccount.PendingAccountConnection
+import app.autplay.application.portableaccount.PortableAccountRuntime.Enrollment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.first
@@ -245,7 +247,7 @@ internal suspend fun completeOnboarding(
     val normalized = app.autplay.application.social.normalizeSocialPublicId(publicId) ?: return false
     return try {
         settingsStore.mutate {
-            it.copy(onboardingRevision = ONBOARDING_REVISION, pendingPublicId = normalized)
+            it.copy(onboardingRevision = ONBOARDING_REVISION, pendingPublicId = normalized, onboardingRegistrationOrigin = null)
         }
         true
     } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -723,6 +725,7 @@ internal fun AutPlayBootstrap(
                 )
             }
             val onboardingComplete = hasCompletedOnboarding(settings)
+            var onboardingChecked by remember(portableAccountRuntime, onboardingComplete) { mutableStateOf(false) }
             val selfPairingUi = rememberSelfPairingUi(
                 selfPairingSource, selfPairingRecipient, pairingRuntimeState.pairing,
                 publicRegistrationState, binding != null, onboardingComplete || settings.accountSignedOut,
@@ -730,18 +733,26 @@ internal fun AutPlayBootstrap(
             LaunchedEffect(
                 admissionRuntime,
                 pairingRuntime,
+                portableAccountRuntime,
                 admissionRecoveryBootstrap,
                 onboardingComplete,
             ) {
                 if (!onboardingComplete) {
-                    if (!settings.accountSignedOut) {
-                        if (pairingCredentialStore.hasPortableAccountPendingEnrollment()) portableAccountRuntime.resume()
+                    val pending = pairingCredentialStore.hasPortableAccountPendingEnrollment()
+                    if (pending && !settings.accountSignedOut) {
+                        portableAccountRuntime.resume()
+                    } else if (pending || (!settings.accountSignedOut && settings.m5Binding == null)) {
+                        // Local creation writes the encrypted profile before publishing its settings.
+                        portableAccountRuntime.refresh()
+                    }
+                    if (!settings.accountSignedOut && !portableAccountRuntime.state.value.pendingEnrollment) {
                         val current = settingsStore.settings.first()
                         if (current.m5Binding != null && current.portableAccountId != null &&
                             current.portableAccountId == current.activeUserId?.value) {
                             current.pendingPublicId?.let { completeOnboarding(settingsStore, it) }
                         }
                     }
+                    onboardingChecked = true
                     return@LaunchedEffect
                 }
                 portableAccountRuntime.store.recoverIdentity()
@@ -801,7 +812,10 @@ internal fun AutPlayBootstrap(
                 val checkForUpdate = rememberAndroidUpdatePrompt()
                 Surface(modifier = Modifier.fillMaxSize()) {
                     var offlineSignIn by rememberSaveable(settings.accountSignedOut) { mutableStateOf(false) }
-                    if (settings.accountSignedOut && offlineSignIn && settings.portableAccountId != null) {
+                    val accountStatus = portableAccountUi.state.status
+                    if (!onboardingComplete && !onboardingChecked && !accountStatus.pendingEnrollment && accountStatus.error == null) {
+                        Box(contentAlignment = Alignment.Center) { Text(BOOTSTRAP_LABEL) }
+                    } else if (!accountStatus.pendingEnrollment && settings.accountSignedOut && offlineSignIn && settings.portableAccountId != null) {
                         app.autplay.ui.profilepairing.AccountSignInScreen(
                             publicId = settings.pendingPublicId.orEmpty(),
                             onBackToServer = { offlineSignIn = false },
@@ -820,10 +834,46 @@ internal fun AutPlayBootstrap(
                                 dismissButton = { TextButton(onClick = { reply.complete(false) }) { Text(stringResource(R.string.profile_cancel)) } },
                             )
                         }
+                        suspend fun finishConnection(publicId: String, expected: PendingAccountConnection? = null): Boolean {
+                            val account = settingsStore.settings.first()
+                            return account.m5Binding != null && account.portableAccountId != null &&
+                                (expected == null || account.serverBaseUrl == expected.apiOrigin &&
+                                    account.m5Binding.bindingCommitId == expected.bindingCommitId) &&
+                                account.portableAccountId == account.activeUserId?.value && account.pendingPublicId == publicId &&
+                                completeOnboarding(settingsStore, publicId)
+                        }
+                        suspend fun connectAccount(
+                            origin: String, publicId: String, password: CharArray, mode: Enrollment,
+                        ): Boolean {
+                            val authenticated = portableAccountRuntime.connectOnboarding(origin, publicId, password, mode) { snapshot ->
+                                val reply = CompletableDeferred<Boolean>()
+                                serverReview = snapshot to reply
+                                try { reply.await() } finally { serverReview = null }
+                            }
+                            return authenticated && finishConnection(publicId)
+                        }
+                        // Local creation can be interrupted before the onboarding revision is written.
+                        // Only the registration checkpoint permits connecting this profile during setup.
+                        val savedPublicId = accountStatus.publicId?.takeIf {
+                            !settings.accountSignedOut && settings.m5Binding == null &&
+                                (settings.onboardingRegistrationOrigin != null || accountStatus.offlineRecoveryAllowed || accountStatus.recoveryUnsaved)
+                        }
+                        val registrationOrigin = settings.onboardingRegistrationOrigin?.takeIf { savedPublicId != null }
                         WelcomeOnboardingScreen(
                             initialPublicId = settings.pendingPublicId,
-                            initialServer = settings.serverBaseUrl,
-                            startWithSignIn = settings.accountSignedOut,
+                            initialServer = registrationOrigin ?: settings.serverBaseUrl,
+                            startWithSignIn = settings.accountSignedOut || (accountStatus.publicId != null && savedPublicId == null),
+                            pendingEnrollment = accountStatus.pendingEnrollment,
+                            pendingConnection = accountStatus.pendingConnection,
+                            checkingConnection = !onboardingChecked || accountStatus.busy,
+                            resumeConnection = { target ->
+                                portableAccountRuntime.resume(target) && finishConnection(target.publicId, target)
+                            },
+                            savedPublicId = savedPublicId,
+                            continueServerAccount = if (registrationOrigin == null) null else { origin, publicId, password ->
+                                connectAccount(origin, publicId, password, Enrollment.CONNECT_LOCAL)
+                            },
+                            openSavedAccount = portableAccountRuntime::signInLocal,
                             onOfflineSignIn = if (settings.accountSignedOut && settings.portableAccountId != null) {
                                 { offlineSignIn = true }
                             } else null,
@@ -837,20 +887,10 @@ internal fun AutPlayBootstrap(
                             },
                             createAccount = portableAccountRuntime::create,
                             existingAccount = { origin, publicId, password ->
-                                val authenticated = if (pairingCredentialStore.hasPortableAccountPendingEnrollment()) {
-                                    portableAccountRuntime.resume()
-                                } else {
-                                    pairingRuntime.connectToServer(origin) { snapshot ->
-                                        val reply = CompletableDeferred<Boolean>()
-                                        serverReview = snapshot to reply
-                                        try { reply.await() } finally { serverReview = null }
-                                    } &&
-                                        portableAccountRuntime.connect(publicId, password, register = false)
-                                }
-                                val account = settingsStore.settings.first()
-                                authenticated && account.m5Binding != null && account.portableAccountId != null &&
-                                    account.portableAccountId == account.activeUserId?.value && account.pendingPublicId == publicId &&
-                                    completeOnboarding(settingsStore, publicId)
+                                connectAccount(origin, publicId, password, Enrollment.SIGN_IN)
+                            },
+                            newServerAccount = if (settings.accountSignedOut) null else { origin, publicId, password ->
+                                connectAccount(origin, publicId, password, Enrollment.REGISTER_NEW)
                             },
                             onExitSignIn = pairingRuntime::leaveSignInDiscovery,
                             onComplete = { destination, publicId ->
@@ -1550,22 +1590,26 @@ private fun OfflineLibraryScreen(
         setLastImportedTitle = { lastImportedTitle = it },
         reportError = { stableError = it },
     )
-    LaunchedEffect(view, binding, homeRetryNonce) {
+    LaunchedEffect(view, binding, homeRetryNonce, settings.accountSignedOut) {
         if (view == "Home" && binding != null) {
             homeFeed = null
             homeError = false
-            runCatching { recommendationRepository.loadHomeFeed(binding, System.currentTimeMillis()) }
+            val cached = runCatching { recommendationRepository.loadHomeFeed(binding, System.currentTimeMillis()) }
                 .onSuccess {
                     homeFeed = it
                     homeError = false
                 }
                 .onFailure {
+                    if (it is CancellationException) throw it
                     homeFeed = null
                     homeError = true
                     stableError = "HOME_FEED_UNAVAILABLE"
                 }
-            // Refresh is durable and never blocks the first cached/local render.
-            RecommendationPackWorkScheduler.enqueue(context, binding.serverProfileId.value)
+                .getOrNull()
+            // A valid pack can have no downloaded tracks on this phone. Fetching it again won't fix that.
+            if (!settings.accountSignedOut && (cached?.packId == null || cached.isStaleFallback)) {
+                RecommendationPackWorkScheduler.enqueue(context, binding.serverProfileId.value)
+            }
         }
     }
     LaunchedEffect(view, remoteImportJobId, activeProfileId) {
@@ -1798,15 +1842,15 @@ private fun OfflineLibraryScreen(
     val onArtistOverview = artistSection == DetailKind.Artist
     val publicEditions = overview?.releases?.takeIf { onArtistOverview && !it.truncated }
     val publicRecordings = overview?.tracks?.takeIf { (onArtistOverview || catalogArtist != null) && !it.truncated }
-    var expandArtistCatalog by remember(binding, artistId) { mutableStateOf(false) }
-    val previewOnly = onArtistOverview && !expandArtistCatalog
+    // Scrolling the artist preview should not fetch the entire discography. The full
+    // lists resume at the next page when the corresponding heading is opened.
     val editionPages = rememberArtistCatalogPages(context, binding, publicArtistId.takeIf {
         artistSection == DetailKind.ArtistAlbums || (onArtistOverview && publicEditions == null && !overviewState.loading)
-    }, editions = true, firstPageOnly = previewOnly)
+    }, editions = true, firstPageOnly = onArtistOverview)
     val recordingPages = rememberArtistCatalogPages(context, binding, catalogArtist?.takeIf { publicRecordings == null && !overviewState.loading } ?: publicArtistId.takeIf {
         artistSection == DetailKind.ArtistTracks || artistSection == DetailKind.ArtistCollaborations ||
             (onArtistOverview && publicRecordings == null && !overviewState.loading)
-    }, editions = false, firstPageOnly = previewOnly)
+    }, editions = false, firstPageOnly = onArtistOverview)
     val albumCards = remember(publicEditions, editionPages.items, overview?.latest, artistSection) {
         val releases = publicEditions?.items ?: editionPages.items
         if (onArtistOverview || artistSection == DetailKind.ArtistAlbums)
@@ -1874,15 +1918,14 @@ private fun OfflineLibraryScreen(
         publicEditions = albumCards,
         serverOverview = overview,
         overviewLoading = overviewState.loading,
-        albumsIncomplete = editionPages.incomplete,
+        albumIssue = editionPages.issue,
         moreArtistAlbums = (publicEditions?.nextOffset != null || editionPages.hasMore),
         moreArtistRecordings = (publicRecordings?.nextOffset != null || recordingPages.hasMore),
-        expandArtistCatalog = { expandArtistCatalog = true },
         retryAlbums = editionPages.retry,
         publicRecordings = publicRecordings?.items ?: recordingPages.items,
         publicCounts = artistRanking.publicCounts.takeIf { catalogArtist == null || artistRanking.artistMbid == catalogArtist }.orEmpty(),
         libraryRecordings = artistRanking.libraryRecordings,
-        recordingsIncomplete = recordingPages.incomplete,
+        recordingIssue = recordingPages.issue,
         recordingsLoading = coreDetailState.artistContentLoading || artistRanking.loading || recordingPages.loading || (onArtistOverview && overviewState.loading),
         albumsLoading = coreDetailState.artistContentLoading || artistRanking.loading || editionPages.loading || (onArtistOverview && overviewState.loading),
         retryRecordings = recordingPages.retry,
@@ -3187,25 +3230,13 @@ private fun homeFeedContent(
                 else waveConnections(context.getSystemService(android.net.ConnectivityManager::class.java))
                     .waveVaultAvailability()
             val colors = app.autplay.application.recommendation.PulsePalette.snapshots(context, wheelOwner)
-            combine(changes, exclusions, listening, connection, colors) { _, _, _, online, palette ->
-                online to palette
-            }.collectLatest { (online, palette) ->
-                try {
-                    while (true) {
-                        wheelSuggestions = app.autplay.application.recommendation.HomeWheelRanking.suggestions(
-                            database, coreBindingKey, activeHomeFeed, vaultAvailable = online, seeds = seeds, palette = palette,
-                            binding = binding,
-                        )
-                        val expires = wheelSuggestions.nextRefreshAtMs ?: break
-                        delay((expires - System.currentTimeMillis() + 1L).coerceAtLeast(1L))
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // A previously visible mix may now contain a blocked artist or have lost its audio.
-                    wheelSuggestions = app.autplay.application.recommendation.HomeWheelSuggestions()
-                }
-            }
+            val updates = combine(changes, exclusions, listening, colors) { _, _, _, palette -> palette }
+            collectHomeWheelSuggestions(connection, updates, load = { online, palette ->
+                app.autplay.application.recommendation.HomeWheelRanking.suggestions(
+                    database, coreBindingKey, activeHomeFeed, vaultAvailable = online, seeds = seeds, palette = palette,
+                    binding = binding,
+                )
+            }) { wheelSuggestions = it }
         }
     }
     val wheelOrder = remember(wheelHour, wheelSuggestions) {

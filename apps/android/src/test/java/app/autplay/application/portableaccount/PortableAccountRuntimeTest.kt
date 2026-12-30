@@ -1,5 +1,6 @@
 package app.autplay.application.portableaccount
 
+import app.autplay.application.portableaccount.PortableAccountRuntime.Enrollment
 import app.autplay.application.profilebinding.M5BindingMaterializationCoordinator
 import app.autplay.application.profilebinding.M5LocalIntentMaterializer
 import app.autplay.application.profilebinding.PendingLocalIntentSummary
@@ -51,6 +52,345 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PortableAccountRuntimeTest {
+    @Test fun firstRegistrationRequiresTrustAndSavesTheRecoveryFileAndBinding() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture7!".toCharArray()
+            try {
+                h.acceptEnrollment(server)
+                assertFalse(h.runtime.registerNew("fixture_user", password))
+                assertEquals("ACCOUNT_SERVER_TRUST_REQUIRED", h.runtime.state.value.error)
+                assertEquals(0, server.requestCount)
+                assertNull(h.store.read())
+                h.trust()
+                assertTrue(h.runtime.registerNew("@Fixture_User", password))
+                val account = requireNotNull(h.store.read())
+                assertEquals("fixture_user", account.publicId)
+                assertEquals(account.accountId, h.settings.settings.value.activeUserId?.value)
+                assertEquals(account.accountId, h.settings.settings.value.portableAccountId)
+                assertTrue(h.pairing.state.value.pairing is PairingState.Connected)
+                assertTrue(h.runtime.state.value.recoveryUnsaved)
+                assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+                assertTrue(h.store.verify("fixture_user", password))
+                val recovery = requireNotNull(h.store.recoveryExport())
+                try {
+                    PortableRecoveryFile.parse(recovery).use { assertEquals(account.fields, it.document.fields) }
+                } finally { recovery.fill(0) }
+                assertEquals(1, h.completions)
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun firstRegistrationRejectsAnExistingLoginAndKeepsLocalIdentityIntact() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture7!".toCharArray()
+            try {
+                PortableAccountCrypto.create("fixture_user", password).use { account ->
+                    server.enqueue(json(h.challenge(account.document, "LOGIN")))
+                    h.trust()
+                    assertFalse(h.runtime.registerNew("fixture_user", password))
+                    assertEquals("PUBLIC_ID_UNAVAILABLE", h.runtime.state.value.error)
+                    assertEquals(1, server.requestCount)
+                    assertNull(h.store.read())
+                    assertNull(h.settings.settings.value.portableAccountId)
+                }
+                h.pairing.leaveSignInDiscovery()
+                assertTrue(h.runtime.create("local_user", password))
+                val saved = requireNotNull(h.store.read())
+                h.trust()
+                assertFalse(h.runtime.registerNew("fixture_user", password))
+                assertEquals("ACCOUNT_ALREADY_EXISTS", h.runtime.state.value.error)
+                assertEquals(saved.fields, h.store.read()?.fields)
+                assertEquals(1, server.requestCount)
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun rejectedChallengeAndLateIdCollisionAllowTryingAnotherLogin() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture7!".toCharArray()
+            try {
+                server.enqueue(errorResponse("account_authentication_failed"))
+                server.enqueue(errorResponse("registration_closed"))
+                h.trust()
+                assertFalse(h.runtime.registerNew("fixture_user", password))
+                assertEquals("REGISTRATION_CLOSED", h.runtime.state.value.error)
+                assertNull(h.store.read())
+                assertNull(h.settings.settings.value.pendingPublicId)
+                assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+
+                h.acceptEnrollment(server, registrationFailure = "account_limit_reached")
+                assertFalse(h.runtime.registerNew("fixture_user", password))
+                assertEquals("ACCOUNT_LIMIT_REACHED", h.runtime.state.value.error)
+                assertNull(h.store.read())
+                assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+                h.trust()
+                h.acceptEnrollment(server, registrationFailure = "public_id_unavailable")
+                assertFalse(h.runtime.registerNew("fixture_user", password))
+                assertEquals("PUBLIC_ID_UNAVAILABLE", h.runtime.state.value.error)
+                assertNull(h.store.read())
+                assertNull(h.settings.settings.value.portableAccountId)
+                assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+                assertFalse(h.gate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT))
+                h.acceptEnrollment(server)
+                h.trust()
+                assertTrue(h.runtime.registerNew("other_user", password))
+                assertEquals("other_user", h.settings.settings.value.pendingPublicId)
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun interruptedFirstRegistrationRetainsRecoveryAndReplaysExactly() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture7!".toCharArray()
+            try {
+                h.acceptEnrollment(server, loseFirstResponse = true)
+                h.trust()
+                h.credentials.failNextRootWrite = true
+                assertFalse(h.runtime.registerNew("fixture_user", password))
+                assertTrue(h.runtime.state.value.pendingEnrollment)
+                assertEquals(0, h.completions)
+                h.restart()
+                assertFalse(h.runtime.resume())
+                assertTrue(h.runtime.state.value.pendingEnrollment)
+                val before = requireNotNull(h.store.recoveryExport())
+                h.restart()
+                assertTrue(h.runtime.resume())
+                assertEquals(2, h.completions)
+                val after = requireNotNull(h.store.recoveryExport())
+                try { assertArrayEquals(before, after) } finally { before.fill(0); after.fill(0) }
+                assertTrue(h.runtime.state.value.recoveryUnsaved)
+                assertFalse(h.runtime.state.value.pendingEnrollment)
+                assertTrue(h.pairing.state.value.pairing is PairingState.Connected)
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun pendingOnboardingBlocksOtherFormsAndOnlyRetriesTheDisplayedRequest() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture7!".toCharArray()
+            try {
+                h.acceptEnrollment(server, loseFirstResponse = true)
+                assertFalse(h.runtime.connectOnboarding(h.origin, "fixture_user", password, Enrollment.REGISTER_NEW) { true })
+                val target = requireNotNull(h.runtime.state.value.pendingConnection)
+                assertEquals(h.origin, target.apiOrigin)
+                assertEquals("fixture_user", target.publicId)
+                assertNotNull(target.bindingCommitId)
+                val journal = requireNotNull(h.credentials.read(CredentialJournalSlots.portableEnrollment))
+                val discover = h.discover
+                val origins = mutableListOf<String>()
+                h.discover = { origins += it; discover(it) }
+                h.restart()
+                try {
+                    val other = "https://other.example"
+                    assertFalse(h.runtime.connectOnboarding(other, target.publicId, password, Enrollment.SIGN_IN) { true })
+                    assertFalse(h.runtime.connectOnboarding(other, "other_user", password, Enrollment.REGISTER_NEW) { true })
+                    assertEquals("ACCOUNT_CONNECTION_OUTCOME_PENDING", h.runtime.state.value.error)
+                    assertFalse(h.runtime.signInLocal(target.publicId, password))
+                    assertFalse(h.runtime.resume(target.copy(apiOrigin = other)))
+                    assertFalse(h.runtime.resume(target.copy(publicId = "other_user")))
+                    assertFalse(h.runtime.resume(target.copy(bindingCommitId = UUID.randomUUID().toString())))
+                    assertTrue(origins.isEmpty())
+                    assertEquals(1, h.completions)
+                    assertNull(h.settings.settings.value.m5Binding)
+                    assertEquals(target, h.runtime.state.value.pendingConnection)
+                    val unchanged = requireNotNull(h.credentials.read(CredentialJournalSlots.portableEnrollment))
+                    try { assertArrayEquals(journal, unchanged) } finally { unchanged.fill(0) }
+                } finally { journal.fill(0) }
+                assertTrue(h.runtime.resume(target))
+                assertEquals(listOf(h.origin), origins)
+                assertEquals(2, h.completions)
+                assertEquals(target.bindingCommitId, h.settings.settings.value.m5Binding?.bindingCommitId)
+                assertNull(h.runtime.state.value.pendingConnection)
+                assertTrue(h.runtime.state.value.recoveryUnsaved)
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun lateSuccessCannotCommitOrEraseANewerEnrollmentForTheSameAccount() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture7!".toCharArray()
+            val replyReady = CompletableDeferred<Unit>()
+            val releaseReply = CompletableDeferred<Unit>()
+            try {
+                assertTrue(h.runtime.create("fixture_user", password))
+                val account = requireNotNull(h.store.read())
+                h.acceptEnrollment(server, account)
+                val accepting = server.dispatcher
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val response = accepting.dispatch(request)
+                        if (request.path == "/portable-accounts/complete") {
+                            replyReady.complete(Unit)
+                            runBlocking { withTimeout(10_000) { releaseReply.await() } }
+                        }
+                        return response
+                    }
+                }
+                h.trust()
+                val previous = h.runtime
+                val previousPairing = h.pairing
+                val late = async { previous.connect(account.publicId, password, register = true) }
+                withTimeout(10_000) { replyReady.await() }
+                val exchange = previousPairing.state.value.pairing as PairingState.ExchangingInvitation
+
+                // A new activity sees an expired receipt and starts a second signed operation.
+                h.restart()
+                h.acceptEnrollment(server, account, registrationFailure = "account_receipt_expired")
+                assertFalse(h.runtime.resume())
+                assertEquals("ACCOUNT_RECEIPT_EXPIRED", h.runtime.state.value.error)
+                val device = UUID.randomUUID().toString()
+                h.acceptEnrollment(server, account, loginDeviceId = device, registrationFailure = "account_server_unavailable")
+                assertFalse(h.runtime.connectOnboarding(h.origin, account.publicId, password, Enrollment.CONNECT_LOCAL) { true })
+                val target = requireNotNull(h.runtime.state.value.pendingConnection)
+                assertNotEquals(exchange.snapshot.bindingCommitId, target.bindingCommitId)
+                val slot = CredentialJournalSlots.portableEnrollment
+                val newer = requireNotNull(h.credentials.read(slot))
+                try {
+                    releaseReply.complete(Unit)
+                    assertFalse(withTimeout(10_000) { late.await() })
+                    assertEquals("ACCOUNT_CONTEXT_CHANGED", previous.state.value.error)
+                    assertSame(exchange, previousPairing.state.value.pairing)
+                    assertNull(h.settings.settings.value.m5Binding)
+                    assertNull(h.credentials.read(exchange.snapshot.serverProfileId))
+                    val remaining = requireNotNull(h.credentials.read(slot))
+                    try { assertArrayEquals(newer, remaining) } finally { remaining.fill(0) }
+                } finally { newer.fill(0) }
+                h.acceptEnrollment(server, account, loginDeviceId = device)
+                assertTrue(h.runtime.resume(target))
+                assertEquals(target.bindingCommitId, h.settings.settings.value.m5Binding?.bindingCommitId)
+                assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+            } finally {
+                releaseReply.complete(Unit)
+                password.fill('\u0000')
+            }
+        }
+    }
+
+    @Test fun interruptedLocalSetupDoesNotAuthorizeServerRegistration() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture7!".toCharArray()
+            try {
+                assertTrue(h.runtime.create("local_user", password))
+                val owner = requireNotNull(h.store.read())
+                // Process stops before the UI writes the onboarding revision.
+                h.restart()
+                h.runtime.refresh()
+                assertTrue(h.runtime.state.value.recoveryUnsaved)
+                assertTrue(h.runtime.state.value.offlineRecoveryAllowed)
+                assertNull(h.settings.settings.value.onboardingRegistrationOrigin)
+                h.discover = { error("Offline setup must not contact a server") }
+                assertFalse(h.runtime.connectOnboarding(h.origin, owner.publicId, password, Enrollment.CONNECT_LOCAL) { true })
+                assertEquals("ACCOUNT_CONTEXT_CHANGED", h.runtime.state.value.error)
+                assertTrue(h.runtime.signInLocal(owner.publicId, password))
+                assertEquals(owner.fields, h.store.read()?.fields)
+                assertEquals(0, server.requestCount)
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun expiredChallengeContinuesOnlyWithSavedCredentialsAndRegistersTheSameRoot() = runBlocking {
+        withExpiredRegistration("account_challenge_expired") { server, h, account, password ->
+            h.restart()
+            h.runtime.refresh()
+            val retainedOrigin = requireNotNull(h.settings.settings.value.onboardingRegistrationOrigin)
+            assertEquals(h.origin, retainedOrigin)
+            assertNull(h.runtime.state.value.pendingConnection)
+            assertEquals(account.publicId, h.runtime.state.value.publicId)
+            assertTrue(h.runtime.state.value.recoveryUnsaved)
+            val discover = h.discover
+            h.discover = { fail("Check saved credentials before discovery"); discover(it) }
+            val wrong = "incorrect7!".toCharArray()
+            try {
+                assertFalse(h.runtime.connectOnboarding(h.origin, "other_user", password, Enrollment.CONNECT_LOCAL) { true })
+                assertFalse(h.runtime.connectOnboarding(h.origin, account.publicId, wrong, Enrollment.CONNECT_LOCAL) { true })
+                assertEquals("ACCOUNT_SAVED_PASSWORD_INVALID", h.runtime.state.value.error)
+                assertFalse(h.runtime.signInLocal(account.publicId, wrong))
+            } finally { wrong.fill('\u0000') }
+            assertNull(h.settings.settings.value.m5Binding)
+            h.discover = discover
+            h.acceptEnrollment(server)
+            val before = h.registrationChallenges
+            assertTrue(h.runtime.connectOnboarding(retainedOrigin, account.publicId, password, Enrollment.CONNECT_LOCAL) { true })
+            assertEquals(before + 1, h.registrationChallenges)
+            assertEquals(account.accountId, h.settings.settings.value.activeUserId?.value)
+        }
+    }
+
+    @Test fun expiredReceiptSignsInToTheSavedAccountWithoutRegisteringAgain() = runBlocking {
+        withExpiredRegistration("account_receipt_expired") { server, h, account, password ->
+            val device = UUID.randomUUID().toString()
+            h.acceptEnrollment(server, account, loginDeviceId = device)
+            val before = h.registrationChallenges
+            assertTrue(h.runtime.connectOnboarding(h.origin, account.publicId, password, Enrollment.CONNECT_LOCAL) { true })
+            assertEquals(before, h.registrationChallenges)
+            assertEquals(device, h.settings.settings.value.deviceId?.value)
+            assertEquals(account.accountId, h.settings.settings.value.activeUserId?.value)
+        }
+    }
+
+    @Test fun rejectedContinuationReleasesEnrollmentAndPreservesOfflineAccess() = runBlocking {
+        withExpiredRegistration("account_challenge_expired") { server, h, account, password ->
+            for (code in listOf("public_id_unavailable", "account_limit_reached", "registration_closed", "account_device_limit_reached")) {
+                val device = if (code == "account_device_limit_reached") UUID.randomUUID().toString() else null
+                h.acceptEnrollment(server, account, loginDeviceId = device, registrationFailure = code)
+                assertFalse(h.runtime.connectOnboarding(h.origin, account.publicId, password, Enrollment.CONNECT_LOCAL) { true })
+                assertEquals(code.uppercase(), h.runtime.state.value.error)
+                assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+                assertFalse(h.gate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT))
+                assertNull(h.settings.settings.value.m5Binding)
+                assertEquals(account.accountId, h.settings.settings.value.portableAccountId)
+            }
+            assertTrue(h.runtime.signInLocal(account.publicId, password))
+            assertTrue(h.runtime.state.value.recoveryUnsaved)
+        }
+    }
+
+    private suspend fun withExpiredRegistration(
+        expiry: String, check: suspend (MockWebServer, Harness, PortableAccountDocument, CharArray) -> Unit,
+    ) {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture7!".toCharArray()
+            try {
+                h.acceptEnrollment(server, loseFirstResponse = true, registrationFailure = expiry)
+                h.trust()
+                assertFalse(h.runtime.registerNew("fixture_user", password))
+                val account = requireNotNull(h.store.read())
+                val recovery = requireNotNull(h.store.recoveryExport())
+                try {
+                    h.restart()
+                    assertFalse(h.runtime.resume())
+                    assertEquals(expiry.uppercase(), h.runtime.state.value.error)
+                    assertEquals(h.origin, h.settings.settings.value.onboardingRegistrationOrigin)
+                    assertNull(h.settings.settings.value.serverBaseUrl)
+                    assertEquals(account.publicId, h.runtime.state.value.publicId)
+                    assertTrue(h.runtime.state.value.recoveryUnsaved)
+                    assertFalse(h.runtime.state.value.pendingEnrollment)
+                    assertNull(h.settings.settings.value.m5Binding)
+                    check(server, h, account, password)
+                    assertEquals(account.fields, h.store.read()?.fields)
+                    val after = requireNotNull(h.store.recoveryExport())
+                    try { assertArrayEquals(recovery, after) } finally { after.fill(0) }
+                } finally { recovery.fill(0) }
+            } finally { password.fill('\u0000') }
+        }
+    }
+
     @Test fun replacingTheAccountScreenOnBindingDoesNotCancelSessionCompletion() = runBlocking {
         MockWebServer().use { server ->
             server.start()
@@ -1397,8 +1737,11 @@ class PortableAccountRuntimeTest {
         lateinit var runtime: PortableAccountRuntime
         private val serverId = java.util.UUID.randomUUID().toString()
         var completions = 0
-        fun acceptEnrollment(server: MockWebServer, account: PortableAccountDocument, loseFirstResponse: Boolean = false,
-            loginDeviceId: String? = null) {
+        @Volatile var registrationChallenges = 0
+        fun acceptEnrollment(server: MockWebServer, initialAccount: PortableAccountDocument? = null, loseFirstResponse: Boolean = false,
+            loginDeviceId: String? = null, registrationFailure: String? = null) {
+            lateinit var account: PortableAccountDocument
+            if (initialAccount != null) account = initialAccount
             val device = loginDeviceId ?: java.util.UUID.randomUUID().toString()
             val session = java.util.UUID.randomUUID().toString()
             var firstBody: String? = null
@@ -1406,14 +1749,22 @@ class PortableAccountRuntimeTest {
                 override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                     "/portable-accounts/login-challenge" -> if (loginDeviceId == null) errorResponse("account_authentication_failed")
                         else json(challenge(account, "LOGIN"))
-                    "/portable-accounts/register-challenge" -> json(challenge(account, "REGISTER"))
+                    "/portable-accounts/register-challenge" -> {
+                        registrationChallenges++
+                        if (initialAccount == null) {
+                            val fields = Json.parseToJsonElement(request.body.readUtf8()).jsonObject["account"]!!.jsonObject
+                            account = PortableAccountDocument.parse(canonicalAccountRequest(fields))
+                        }
+                        json(challenge(account, "REGISTER"))
+                    }
                     "/portable-accounts/complete" -> {
                         val body = request.body.readUtf8()
                         if (firstBody == null) firstBody = body
                         val payload = Json.parseToJsonElement(body).jsonObject["request"]!!.jsonObject
                         completions++
-                        if (firstBody != body) errorResponse("unexpected_request")
+                        if (firstBody != body || "registration_recovery" in body || "recovery_code" in body) errorResponse("unexpected_request")
                         else if (loseFirstResponse && completions == 1) errorResponse("account_server_unavailable")
+                        else if (registrationFailure != null) errorResponse(registrationFailure)
                         else json(buildJsonObject {
                             put("account_id", account.accountId)
                             put("binding_commit_id", payload.string("binding_commit_id"))

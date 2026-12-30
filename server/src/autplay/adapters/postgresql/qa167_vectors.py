@@ -245,18 +245,14 @@ def publish_vectors(
     return counts
 
 
-ALL_AUDIO_SQL = (
-    """
+_AUDIO_KEYS = """
     SELECT u.recording_id, u.user_track_ref_id, l.library_entry_id, v.audio_variant_id,
-           o.sha256 AS input_sha256, r.normalized_title
-    """
-    + _AUDIO
-    + " AND coalesce(m.document->>'qa167_withdrawn','false')<>'true'"
-)
+           o.sha256 AS input_sha256"""
+_CURRENT_AUDIO = _AUDIO + " AND coalesce(m.document->>'qa167_withdrawn','false')<>'true'"
+ALL_AUDIO_SQL = _AUDIO_KEYS + ", r.normalized_title" + _CURRENT_AUDIO
 
 # Do not let a later listen/positive portable signal undo a manual exclusion.
-VISIBLE_AUDIO_SQL = (
-    """
+_EXCLUSION_RULES = """
     WITH portable AS (
         SELECT DISTINCT ON (user_track_ref_id)
                user_track_ref_id, interaction
@@ -276,11 +272,9 @@ VISIBLE_AUDIO_SQL = (
         JOIN catalog.recording r ON r.artist_credit_id=credit.artist_credit_id
         WHERE p.provider_key='musicbrainz' AND x.external_entity_type='ARTIST'
           AND x.market_scope='GLOBAL' AND x.deleted_at IS NULL
-    ), audio AS (
-"""
-    + ALL_AUDIO_SQL
-    + """
     )
+"""
+_FILTER_VISIBLE = """
         SELECT audio.*
         FROM audio
         LEFT JOIN library.user_track_preference p USING(user_track_ref_id)
@@ -294,6 +288,20 @@ VISIBLE_AUDIO_SQL = (
                    THEN audio.recording_id NOT IN (SELECT recording_id FROM blocked_recordings)
                    ELSE true END
 """
+
+VISIBLE_AUDIO_SQL = _EXCLUSION_RULES + ", audio AS (" + ALL_AUDIO_SQL + ")" + _FILTER_VISIBLE
+
+# Recommendation scoring needs identity and content checks, not titles. Finish
+# the Vault joins before applying the exclusion predicates. Folding them into
+# the joins makes PostgreSQL underestimate large libraries and probe the same
+# indexes once per track instead of joining the sets.
+VISIBLE_AUDIO_KEYS_SQL = (
+    _EXCLUSION_RULES
+    + ", audio AS MATERIALIZED ("
+    + _AUDIO_KEYS
+    + _CURRENT_AUDIO
+    + ")"
+    + _FILTER_VISIBLE
 )
 
 # The active owner/reference, entry, canonical variant and vector keys are unique.

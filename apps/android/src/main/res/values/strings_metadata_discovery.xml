@@ -8,6 +8,7 @@
     <string name="music_catalogue_track">Track %1$d</string>
     <string name="music_catalogue_more">More results</string>
     <string name="music_catalogue_truncated">More catalogue entries exist beyond the available page range.</string>
+    <string name="artist_catalogue_refresh_failed">Couldn’t refresh the list. Showing available items.</string>
     <string name="music_catalogue_disabled">The catalogue is disabled on this server.</string>
     <string name="music_catalogue_busy">The catalogue is busy. Please try again later.</string>
     <string name="music_catalogue_unavailable">The catalogue is unavailable. Please try again later.</string>

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from threading import Event
+from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4, uuid7
@@ -32,6 +33,7 @@ from autplay.application.recommendations import (
 )
 from autplay.application.sona_shadow import recommendation_ranking_document
 from autplay.application.sync import SyncService, _aggregate, _server_event
+from autplay.domain.auth import AccountRole
 from autplay.domain.recommendations import JsonValue, RecommendationQuery, RecommendationSurface
 from autplay.domain.training_consent import TrainingConsentEvidenceError, TrainingConsentHistory
 from autplay.entrypoints import sona_native_dataset as native_cli
@@ -50,11 +52,12 @@ from .test_core_invariants import (
     _prepare_active_policy,
 )
 from .test_recommendation_runtime import _seed_many_candidates, _vault_recording
-from .test_social_s1c import _principal
+from .test_social_s1c import _device_principal, _principal
 from .test_sync_runtime import _bind, _event, _rehash
 from .test_training_consent import PairingHarness, command, service
 from .test_training_consent import base_pair as base_pair
 from .test_training_consent import pair as pair
+from .test_web_passkeys import _assertion, _finish, _register, web_harness
 
 
 def _runtime(
@@ -505,6 +508,18 @@ def test_disabled_collection_preserves_existing_path(pair: PairingHarness) -> No
     assert not _documents(pair)
 
 
+def test_unconsented_recommendation_can_finish_during_device_read(pair: PairingHarness) -> None:
+    recommendations, _ = _runtime(pair)
+    owner = pair.actor.user_id
+    with Session(pair.engine) as reader:
+        reader.execute(
+            text("SELECT user_id FROM account.user_account WHERE user_id=:id FOR SHARE"),
+            {"id": owner},
+        )
+        recommendations.recommend(RecommendationQuery(owner, RecommendationSurface.HOME))
+    assert not _documents(pair)
+
+
 def test_capture_failure_rolls_back_snapshot_trace_and_items(
     pair: PairingHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -549,6 +564,29 @@ def test_independent_evidence_is_required(
     assert not _documents(pair)
 
 
+def test_independent_evidence_is_rechecked_before_writing(
+    pair: PairingHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service(pair).decide(pair.actor, command(pair, "GRANTED"))
+    recommendations, _ = _runtime(pair)
+    payload = sona_native_capture._capture_payload
+
+    def unavailable() -> None:
+        raise TrainingConsentEvidenceError
+
+    def lose_evidence(*args: Any, **kwargs: Any) -> bytes:
+        prepared = payload(*args, **kwargs)
+        monkeypatch.setattr(pair.consent_ledger, "read", unavailable)
+        return prepared
+
+    monkeypatch.setattr(sona_native_capture, "_capture_payload", lose_evidence)
+    with pytest.raises(TrainingConsentEvidenceError):
+        recommendations.recommend(
+            RecommendationQuery(pair.actor.user_id, RecommendationSurface.HOME)
+        )
+    assert not _documents(pair)
+
+
 def test_withdrawal_erases_and_prevents_recollection(pair: PairingHarness) -> None:
     policy = service(pair)
     policy.decide(pair.actor, command(pair, "GRANTED"))
@@ -559,6 +597,175 @@ def test_withdrawal_erases_and_prevents_recollection(pair: PairingHarness) -> No
     policy.decide(pair.actor, command(pair, "WITHDRAWN", 1))
     assert not _documents(pair)
     recommendations.recommend(query)
+    assert not _documents(pair)
+
+
+@pytest.mark.parametrize("granted", [False, True])
+def test_slow_recommendation_leaves_account_available_to_other_devices(
+    pair: PairingHarness, monkeypatch: pytest.MonkeyPatch, granted: bool
+) -> None:
+    if granted:
+        service(pair).decide(pair.actor, command(pair, "GRANTED"))
+    recommendations, _ = _runtime(pair)
+    owner = pair.actor.user_id
+    original = SqlAlchemyRecommendationRuntime._capture_in_session
+    payload = sona_native_capture._capture_payload
+    checked: list[str] = []
+
+    def check_available(phase: str) -> None:
+        # A separate transaction must even be able to take the stronger lock
+        # used by account mutations while the original request is in flight.
+        with Session(pair.engine) as other, other.begin():
+            assert (
+                other.scalar(
+                    text("SELECT 1 FROM account.user_account WHERE user_id=:id FOR UPDATE NOWAIT"),
+                    {"id": owner},
+                )
+                == 1
+            )
+        checked.append(phase)
+
+    def snapshot(*args: Any, **kwargs: Any) -> Any:
+        check_available("snapshot")
+        result = original(*args, **kwargs)
+        check_available("ranking")
+        return result
+
+    def encode(*args: Any, **kwargs: Any) -> bytes:
+        check_available("payload")
+        return payload(*args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyRecommendationRuntime, "_capture_in_session", snapshot)
+    monkeypatch.setattr(sona_native_capture, "_capture_payload", encode)
+    recommendations.recommend(RecommendationQuery(owner, RecommendationSurface.HOME))
+    assert checked == ["snapshot", "ranking"] + (["payload"] if granted else [])
+    assert len(_documents(pair)) == int(granted)
+
+
+def test_admin_login_and_history_during_online_and_offline_ranking(
+    pair: PairingHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = pair.actor.user_id
+    with Session(pair.engine) as s, s.begin():
+        s.execute(
+            text("UPDATE account.user_account SET role='OWNER' WHERE user_id=:id"), {"id": owner}
+        )
+        phone = _device_principal(s, owner, "Second", datetime.now(UTC))
+    pair = replace(pair, actor=replace(pair.actor, role=AccountRole.OWNER))
+    second = replace(pair, actor=replace(phone, role=AccountRole.OWNER))
+    admin = web_harness(pair.engine, owner)
+    _, key, handle = _register(admin)
+    options, assertion = _assertion(admin, key, handle)
+    service(pair).decide(pair.actor, command(pair, "GRANTED"))
+    before = _fact(pair)
+    recommendations, _ = _runtime(pair)
+    ready = Barrier(3)
+    release = Event()
+    payload = sona_native_capture._capture_payload
+
+    def pause(*args: Any, **kwargs: Any) -> bytes:
+        ready.wait(timeout=10)
+        assert release.wait(10)
+        return payload(*args, **kwargs)
+
+    monkeypatch.setattr(sona_native_capture, "_capture_payload", pause)
+    surfaces = (RecommendationSurface.RECOMMENDATIONS, RecommendationSurface.OFFLINE_PACK)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        requests = [
+            pool.submit(recommendations.recommend, RecommendationQuery(owner, surface))
+            for surface in surfaces
+        ]
+        try:
+            ready.wait(timeout=10)
+            # Both requests stay in flight until the other phone and the
+            # browser have committed. They must retain the original history.
+            login = _finish(admin, options, assertion)
+            assert login.actor.user_id == owner
+            assert service(second).get(second.actor)["decision"] == "GRANTED"
+            late = _fact(second)
+        finally:
+            release.set()
+        for request in requests:
+            request.result(timeout=10)
+    documents = _documents(pair)
+    assert {doc["surface"] for doc in documents} == {s.value for s in surfaces}
+    for doc in documents:
+        assert [fact["event_id"] for fact in doc["source_facts"]] == [str(before)]
+    with Session(pair.engine) as s:
+        device = s.scalar(
+            text("SELECT origin_device_id FROM sync.sync_event WHERE event_id=:id"), {"id": late}
+        )
+        assert device == phone.device_id
+
+
+def test_wave_and_offline_pack_prepare_concurrently_and_keep_original_history(
+    pair: PairingHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = pair.actor.user_id
+    service(pair).decide(pair.actor, command(pair, "GRANTED"))
+    before = _fact(pair)
+    recommendations, _ = _runtime(pair, cpu_version="10", policy="11")
+    ready = Barrier(3)
+    release = Event()
+    payload = sona_native_capture._capture_payload
+
+    def pause(*args: Any, **kwargs: Any) -> bytes:
+        ready.wait(timeout=10)
+        assert release.wait(10)
+        return payload(*args, **kwargs)
+
+    monkeypatch.setattr(sona_native_capture, "_capture_payload", pause)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        wave = pool.submit(
+            recommendations.recommend,
+            RecommendationQuery(owner, RecommendationSurface.RECOMMENDATIONS, limit=50),
+        )
+        pack = pool.submit(
+            recommendations.offline_pack,
+            RecommendationQuery(owner, RecommendationSurface.OFFLINE_PACK),
+            device_id=pair.actor.device_id,
+        )
+        try:
+            ready.wait(timeout=10)
+            # Both snapshots precede this event. Neither calculation should block it.
+            late = _fact(pair, sequence=2)
+        finally:
+            release.set()
+        wave.result(timeout=10)
+        pack.result(timeout=10)
+    documents = _documents(pair)
+    assert sorted(doc["surface"] for doc in documents) == ["offline_pack", "recommendations"]
+    for doc in documents:
+        assert [fact["event_id"] for fact in doc["source_facts"]] == [str(before)]
+    with Session(pair.engine) as session:
+        assert session.scalar(
+            text("SELECT EXISTS(SELECT FROM sync.sync_event WHERE event_id=:event)"),
+            {"event": late},
+        )
+
+
+def test_withdrawal_during_preparation_prevents_stale_capture(
+    pair: PairingHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = service(pair)
+    policy.decide(pair.actor, command(pair, "GRANTED"))
+    recommendations, _ = _runtime(pair)
+    payload = sona_native_capture._capture_payload
+
+    def withdraw(*args: Any, **kwargs: Any) -> bytes:
+        prepared = payload(*args, **kwargs)
+        policy.decide(pair.actor, command(pair, "WITHDRAWN", 1))
+        return prepared
+
+    monkeypatch.setattr(sona_native_capture, "_capture_payload", withdraw)
+    with pytest.raises(DBAPIError) as error:
+        recommendations.recommend(
+            RecommendationQuery(pair.actor.user_id, RecommendationSurface.HOME)
+        )
+    assert getattr(error.value.orig, "sqlstate", None) == "40001"
+    with Session(pair.engine) as session:
+        assert session.scalar(text("SELECT count(*) FROM ml.recommendation_input_snapshot")) == 0
+        assert session.scalar(text("SELECT count(*) FROM ml.recommendation_request")) == 0
     assert not _documents(pair)
 
 

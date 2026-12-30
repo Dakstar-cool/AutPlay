@@ -16,6 +16,23 @@ import org.junit.Test
 
 class OfflineRecommendationPackTest {
     @Test
+    fun backgroundRefreshUsesOnlyVerifiedUnexpiredPacksForThisProfileUserAndDevice() {
+        val codec = OfflineRecommendationPackCodec
+        val fresh = entity(payload(itemCount = 1))
+        val broken = fresh.copy(payloadSha256 = ByteArray(32))
+        val stored = listOf(broken, fresh)
+        assertEquals(PACK, codec.firstValid(stored, BINDING, NOW)?.offlinePackId)
+        assertEquals(null, codec.firstValid(emptyList(), BINDING, NOW))
+        assertEquals(null, codec.firstValid(listOf(broken), BINDING, NOW))
+        assertEquals(null, codec.firstValid(stored, BINDING.copy(userId = UserId(OTHER_USER)), NOW))
+        assertEquals(null, codec.firstValid(stored, BINDING.copy(deviceId = DeviceId(uuid(42))), NOW))
+        assertEquals(null, codec.firstValid(stored, BINDING.copy(serverProfileId = ServerProfileId(uuid(43))), NOW))
+        assertEquals(null, codec.firstValid(stored, BINDING, EXPIRES))
+        val stale = codec.firstValid(stored, BINDING, EXPIRES, OfflinePackExpiryPolicy.AllowStaleLocalOnly(1_000))
+        assertTrue(stale?.isStale == true)
+    }
+
+    @Test
     fun exactHashVersionEncodingOwnerAndExpiryFailClosed() {
         val fresh = entity(payload(itemCount = 2))
         assertFalse(OfflineRecommendationPackCodec.decode(fresh, BINDING, NOW).isStale)

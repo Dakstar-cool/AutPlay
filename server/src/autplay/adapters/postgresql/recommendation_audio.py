@@ -5,7 +5,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from .qa167_vectors import MODEL, VISIBLE_AUDIO_SQL
+from .qa167_vectors import MODEL, VISIBLE_AUDIO_KEYS_SQL
 
 # Check permission as well as existence. Ordinary requests never provision the
 # optional operator-managed index. A genuine failure of a query still surfaces.
@@ -18,8 +18,8 @@ SELECT coalesce(has_table_privilege(to_regclass('ml.qa167_vector'),'SELECT'),fal
 # for the full library. Read the winning profile as a scalar subquery so that
 # even a low row estimate for live cannot repeat its aggregation per song.
 _LIVE_PROFILE_SQL = (
-    "WITH visible AS MATERIALIZED ("
-    + VISIBLE_AUDIO_SQL
+    "WITH visible AS ("
+    + VISIBLE_AUDIO_KEYS_SQL
     + """
 ), live AS MATERIALIZED (
     SELECT v.recording_id, v.library_entry_id, v.audio_variant_id, q.profile_sha256
@@ -41,17 +41,22 @@ PROFILE_RECORDINGS_SQL = (
     + "SELECT recording_id FROM live WHERE profile_sha256=(SELECT profile_sha256 FROM profile)"
 )
 
+# Hash each input set even with a generic prepared plan. Sort narrow keys
+# before fetching large embeddings so the ordered sums can stream their input.
+# Normalize inside the bounded lookup and keep subtraction and cosine behind
+# projection boundaries to avoid evaluating them again for each fallback.
 _SIMILARITY_SQL = (
     _LIVE_PROFILE_SQL
     + """, songs AS MATERIALIZED (
-    SELECT l.*, l.recording_id=ANY(CAST(:likes AS uuid[])) AS liked,
-           l.recording_id=ANY(CAST(:organic AS uuid[])) AS played,
-           l.recording_id=ANY(CAST(:candidates AS uuid[])) AS candidate
+    SELECT l.*, l.recording_id IN (SELECT unnest(CAST(:likes AS uuid[]))) AS liked,
+           l.recording_id IN (SELECT unnest(CAST(:organic AS uuid[]))) AS played,
+           l.recording_id IN (SELECT unnest(CAST(:candidates AS uuid[]))) AS candidate
     FROM live l WHERE l.profile_sha256=(SELECT profile_sha256 FROM profile)
+    ORDER BY l.recording_id
 ), vectors AS NOT MATERIALIZED (
-    SELECT s.*, l2_normalize(v.embedding) AS unit
+    SELECT s.*, v.unit
     FROM songs s CROSS JOIN LATERAL (
-        SELECT embedding FROM ml.qa167_vector q
+        SELECT l2_normalize(q.embedding) AS unit FROM ml.qa167_vector q
         WHERE q.user_id=:owner AND q.profile_sha256=s.profile_sha256
           AND q.recording_id=s.recording_id AND q.audio_variant_id=s.audio_variant_id
           AND q.library_entry_id=s.library_entry_id
@@ -68,7 +73,8 @@ _SIMILARITY_SQL = (
            CASE WHEN liked AND nl>1 THEN likes-unit WHEN NOT liked THEN likes END AS a,
            CASE WHEN played AND np>1 THEN plays-unit WHEN NOT played THEN plays END AS b
     FROM vectors CROSS JOIN centres WHERE candidate
-), distances AS (
+    OFFSET 0
+), distances AS MATERIALIZED (
     SELECT recording_id, profile_sha256,
            CASE WHEN vector_norm(a)>1e-6 THEN 1-(unit <=> a) END AS liked_cos,
            CASE WHEN vector_norm(b)>1e-6 THEN 1-(unit <=> b) END AS played_cos

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
@@ -237,6 +239,38 @@ def test_friend_decision_targets_only_the_displayed_request(
         assert social.command(actor, decision, now)["state"] == result
         assert not social.snapshot(recipient, now)["incoming_requests"]
         assert not social.snapshot(sender, now)["outgoing_requests"]
+    finally:
+        engine.dispose()
+
+
+def test_two_devices_can_heartbeat_and_read_during_admin_login(database_url: str) -> None:
+    engine = create_engine(database_url, connect_args={"options": "-c lock_timeout=1500"})
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    social = SocialService(sessions, None)
+    now = datetime.now(UTC)
+    try:
+        with sessions.begin() as s:
+            left = _principal(s, "Phone", now)
+            right = _device_principal(s, left.user_id, "Tablet", now)
+        operation = uuid4()
+        start = Barrier(3)
+
+        def ping(actor: Principal) -> None:
+            start.wait(timeout=5)
+            social.heartbeat(actor, operation if actor == left else uuid4(), now)
+
+        with sessions.begin() as admin:
+            admin.execute(
+                text("SELECT 1 FROM account.user_account WHERE user_id=:id FOR SHARE"),
+                {"id": left.user_id},
+            )
+            # Two retries for the first device must create exactly one row.
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                list(pool.map(ping, (left, left, right)))
+            assert social.snapshot(right, now)["friends"] == []
+            with pytest.raises(SocialError, match="rate_limited"):
+                social.heartbeat(left, uuid4(), now)
+            assert admin.scalar(select(func.count()).select_from(PresenceHeartbeatRow)) == 2
     finally:
         engine.dispose()
 
