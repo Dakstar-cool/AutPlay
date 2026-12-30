@@ -358,6 +358,26 @@ def create_app(
                 catalog_sessions, catalogue_http_factory, page_cache
             )
 
+    def readiness_check(*, active_probe: bool = False) -> ReadinessResult:
+        """Only /health/ready exercises OS containment and publishes readiness gauges."""
+        result = probe.check()
+        evidence_ready = deletion_evidence.evidence_ready()
+        if active_probe:
+            runtime_metrics.set_readiness(result.component, ready=result.ready)
+            runtime_metrics.set_readiness("privacy_deletion", ready=evidence_ready)
+        if not result.ready:
+            return result
+        if not evidence_ready:
+            return ReadinessResult(False, "privacy_deletion", "deletion_evidence_unavailable")
+        if resolved_settings.internet_music_enabled:
+            if catalog_unavailable is not None:
+                result = catalog_unavailable
+            elif catalog is not None:
+                result = catalog.check() if active_probe else catalog.read_status()
+            if active_probe:
+                runtime_metrics.set_readiness(result.component, ready=result.ready)
+        return result
+
     dispatch = (
         DispatchMonitor(
             engine,
@@ -962,6 +982,7 @@ def create_app(
                 vault_low_disk_bytes=resolved_settings.vault_low_disk_bytes,
                 metrics=runtime_metrics,
                 diagnostic_store=diagnostic_store,
+                readiness_check=readiness_check,
                 metrics_peers=(
                     ApiMetricsPeers.from_config(
                         resolved_settings.admin_api_metrics_peers, metrics_secret
@@ -984,17 +1005,7 @@ def create_app(
 
     @app.get("/health/ready", include_in_schema=False)
     async def health_ready(request: Request) -> Response:
-        result = await run_in_threadpool(probe.check)
-        runtime_metrics.set_readiness(result.component, ready=result.ready)
-        if result.ready and not deletion_evidence.evidence_ready():
-            result = ReadinessResult(False, "privacy_deletion", "deletion_evidence_unavailable")
-        runtime_metrics.set_readiness("privacy_deletion", ready=deletion_evidence.evidence_ready())
-        if result.ready and resolved_settings.internet_music_enabled:
-            if catalog_unavailable is not None:
-                result = catalog_unavailable
-            elif catalog is not None:
-                result = await run_in_threadpool(catalog.check)
-            runtime_metrics.set_readiness(result.component, ready=result.ready)
+        result = await run_in_threadpool(readiness_check, active_probe=True)
         if not result.ready:
             return error_response(
                 request_id=str(request.state.request_id),

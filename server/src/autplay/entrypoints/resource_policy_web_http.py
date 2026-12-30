@@ -65,6 +65,7 @@ def create_resource_policy_web_router(
             "navigation": navigation(
                 "quotas",
                 quotas_enabled=True,
+                maintenance_enabled=authorized,
                 users_enabled=authorized,
                 passkeys_enabled=passkeys_enabled,
                 discovery_enabled=discovery_enabled,

@@ -33,6 +33,31 @@ Check **Pending deletion** for deadlines, including requests made in the app.
 If a deadline has passed, check the CPU worker, outstanding work and holds.
 The worker uses the independent deletion ledger during purge and restore.
 
+## Owner maintenance checks
+
+Open **Maintenance** from **Overview** or **Server**. Both the page at
+`/admin/maintenance` and the JSON download at `/admin/maintenance/report.json`
+require the current OWNER session. Select **Check again** after a change.
+Failures and warnings appear first. Missing observations remain **No data**.
+
+The API check uses the PostgreSQL connection and migration probe, the deletion
+service's in-process readiness flag and, when enabled, a read of overdue catalog
+executions. It does not open the deletion ledger or exercise OS process isolation.
+Use the internal `/health/ready` probe for the active containment check. If the
+database check fails, the page skips the remaining database views. If the API
+or session database is completely offline, use the private operator channel.
+
+The job queue covers the server. Replica and disk counters cover the server's
+Vault, while upload counters describe the signed-in owner's uploads. Worker and
+disk measurements have their own observation times. Reviewing these counters
+does not launch a Vault scan, retry a job or restart a service.
+
+**Download JSON report** takes a fresh reading. Its timestamp and counts can
+differ from the open page. The file `sona-diagnostics.json` contains schema
+version 1, UTC timestamps, scope labels, fixed check results and numeric counts.
+The response is marked `no-store`. Keep the downloaded file private and review it
+before sharing. The server does not send the report to third parties.
+
 ## Investigating a connection error
 
 Select **Investigate error** from the overview or open a result in connection

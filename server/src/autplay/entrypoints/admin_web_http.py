@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Protocol
@@ -12,8 +12,15 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Request
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from starlette.responses import (
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+)
 
+from autplay.adapters.postgresql.readiness import ReadinessResult
 from autplay.application.follow_admin import FollowAdmin
 from autplay.application.follow_policy import FollowPolicy
 from autplay.application.sona_collection import SonaCollectionService
@@ -55,6 +62,7 @@ from autplay.runtime.web_security import (
     source_rate_key,
 )
 from autplay.web.job_selection import parse_selection, sign_selection
+from autplay.web.maintenance import maintenance_context, maintenance_report
 from autplay.web.presentation import (
     NavigationItem,
     api_traffic_context,
@@ -275,6 +283,7 @@ def create_admin_web_router(
     metrics: RuntimeMetrics | None = None,
     metrics_peers: ApiMetricsPeers | None = None,
     diagnostic_store: DiagnosticStore | None = None,
+    readiness_check: Callable[[], ReadinessResult] | None = None,
 ) -> APIRouter:
     if len(source_secret) < 32:
         raise ValueError("admin Web source secret must be at least 32 bytes")
@@ -295,6 +304,7 @@ def create_admin_web_router(
             passkeys_enabled=passkeys_enabled,
             users_enabled=users_enabled and actor.role is AccountRole.OWNER,
             quotas_enabled=quotas_enabled and actor.role is AccountRole.OWNER,
+            maintenance_enabled=actor.role is AccountRole.OWNER,
         )
 
     def render(template: str, request: Request | None = None, **context: object) -> str:
@@ -581,6 +591,81 @@ def create_admin_web_router(
         if authenticated.rotated_bearer is not None:
             cookies.set_session(value, authenticated.rotated_bearer.decode(), max_age=1800)
         return value
+
+    def owner_maintenance(request: Request, *, download: bool) -> Response:
+        head = request.method == "HEAD"
+        try:
+            authenticated = web.authenticate_safe_get(
+                request.cookies.get(cookies.session_name, "").encode(), head=head
+            )
+        except SQLAlchemyError:
+            return error("database_unavailable", 503, retry_after=3)
+        except WebAdminError:
+            value = apply_admin_security_headers(RedirectResponse("/admin/login", status_code=303))
+            cookies.clear_session(value)
+            return value
+
+        actor = authenticated.actor
+        if actor.role is not AccountRole.OWNER:
+            value = error("forbidden", 403)
+        elif head:
+            value = apply_admin_security_headers(
+                Response(media_type="application/json" if download else "text/html")
+            )
+        else:
+            try:
+                status = readiness_check() if readiness_check else None
+            except SQLAlchemyError, OSError:
+                status = None
+            snapshot = None
+            if not (
+                status
+                and not status.ready
+                and status.component in {"postgresql", "postgresql_schema"}
+            ):
+                try:
+                    snapshot = views.dashboard(actor)
+                except SQLAlchemyError, OSError:
+                    # The probe may have succeeded before a separate read failed.
+                    snapshot = None
+            report = maintenance_report(
+                snapshot,
+                ready=status.ready if status else None,
+                component=status.component if status else None,
+                vault_low_disk_bytes=vault_low_disk_bytes,
+            )
+            if download:
+                value = apply_admin_security_headers(JSONResponse(report.download()))
+            else:
+                locale = resolve_locale(
+                    request.query_params.get("lang"), request.headers.get("accept-language")
+                )
+                value = response(
+                    render(
+                        "maintenance.html",
+                        request,
+                        authenticated=True,
+                        navigation=admin_navigation("maintenance", actor),
+                        **maintenance_context(
+                            report, locale=locale, history_enabled=diagnostic_store is not None
+                        ),
+                    )
+                )
+        if download and value.status_code == 200:
+            value.headers["Content-Disposition"] = 'attachment; filename="sona-diagnostics.json"'
+        if authenticated.rotated_bearer is not None:
+            cookies.set_session(value, authenticated.rotated_bearer.decode(), max_age=1800)
+        return value
+
+    @router.get("/maintenance")
+    @router.head("/maintenance", include_in_schema=False)
+    def maintenance(request: Request) -> Response:
+        return owner_maintenance(request, download=False)
+
+    @router.get("/maintenance/report.json")
+    @router.head("/maintenance/report.json", include_in_schema=False)
+    def maintenance_download(request: Request) -> Response:
+        return owner_maintenance(request, download=True)
 
     @router.get("/")
     def dashboard(request: Request) -> Response:

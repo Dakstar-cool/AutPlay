@@ -36,6 +36,7 @@ from autplay.adapters.postgresql.models import (
 from autplay.adapters.postgresql.models.jobs import JobRow
 from autplay.adapters.postgresql.models.library import UserTrackRefRow
 from autplay.adapters.postgresql.models.public_id import PublicIdRegistrationRow
+from autplay.adapters.postgresql.readiness import PostgreSQLReadinessProbe
 from autplay.adapters.postgresql.retained_deletion_reservations import (
     configure_retained_deletion_reservations,
 )
@@ -226,6 +227,7 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             source_secret=b"m6-browser-qualification-source-secret-long",
             users_enabled=True,
             vault_low_disk_bytes=shutil.disk_usage(tmp_path).total + 1,
+            readiness_check=PostgreSQLReadinessProbe(engine).check,
             metrics=metrics,
         )
     )
@@ -405,6 +407,28 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             assert queue.evaluate("(card) => card.offsetWidth === card.parentElement.clientWidth")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             screenshots.append(_screenshot(page, "mobile-dashboard-ru.png"))
+            page.locator('main a[href="/admin/maintenance?lang=ru"]').click()
+            expect(page.locator('[data-check="postgresql"]')).to_have_attribute("data-tone", "good")
+            expect(page.locator('[data-check="disk"]')).to_have_attribute("data-tone", "warn")
+            _assert_semantics(page, require_table=False)
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            with page.expect_download() as downloading:
+                page.locator("[data-maintenance-report]").click()
+            report = downloading.value.path().read_text(encoding="utf-8")
+            checks = json.loads(report)["checks"]
+            assert checks["postgresql"]["code"] == "database_ready"
+            assert checks["disk"]["code"] == "disk_low"
+            assert checks["job_queue"]["counts"]["resource_wait"] == 1
+            for private in (
+                str(user_id),
+                str(example_id),
+                "private queue payload",
+                "Queue Song",
+                "M6 browser qualification",
+                invitation.bearer.decode(),
+                str(tmp_path),
+            ):
+                assert private not in report
             page.set_viewport_size({"width": 1440, "height": 1000})
             page.goto(f"{base_url}/admin/?lang=en")
 
@@ -501,6 +525,7 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             "security_headers_and_secret_non_leakage",
             "owner_user_directory_limits_theme_and_disable_confirmation",
             "live_vault_and_oldest_queued_job",
+            "owner_maintenance_download_without_personal_data",
             "live_api_histograms_and_reversible_account_suspension",
         ]
         (_EVIDENCE / "qualification.json").write_text(

@@ -45,6 +45,7 @@ class NavigationItem:
 
 
 _NAVIGATION: Final = (
+    ("/admin/maintenance", "nav_maintenance", "maintenance"),
     ("/admin/connection-history", "diag_history_title", "connection-history"),
     ("/admin/devices", "nav_devices", "devices"),
     ("/admin/sessions", "nav_sessions", "sessions"),
@@ -97,7 +98,11 @@ _SECTIONS: Final = (
             "artist-releases",
         ),
     ),
-    ("server", "nav_server", ("audit", "connection-history", "vault", "quotas", "sona-collection")),
+    (
+        "server",
+        "nav_server",
+        ("maintenance", "audit", "connection-history", "vault", "quotas", "sona-collection"),
+    ),
 )
 
 
@@ -112,6 +117,7 @@ def navigation(
     quotas_enabled: bool = False,
     users_enabled: bool = False,
     history_enabled: bool = False,
+    maintenance_enabled: bool = False,
     collection_enabled: bool = True,
     admission_enabled: bool = True,
 ) -> tuple[NavigationItem, ...]:
@@ -126,6 +132,7 @@ def navigation(
         and (passkeys_enabled or candidate != "passkeys")
         and (quotas_enabled or candidate != "quotas")
         and (history_enabled or candidate != "connection-history")
+        and (maintenance_enabled or candidate != "maintenance")
         and (collection_enabled or candidate != "sona-collection")
         and (admission_enabled or candidate not in {"connection-requests", "trusted-devices"})
     }

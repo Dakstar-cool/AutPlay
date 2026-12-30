@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block content %}
+<header class="page-heading">
+  <div>
+    <h1>{{ t('nav_maintenance') }}</h1>
+    <p class="page-summary">{{ t('maintenance_checked') }} {{ checked_at }}</p>
+  </div>
+  <a class="button" href="/admin/maintenance?lang={{ locale }}" data-maintenance-refresh>{{ t('maintenance_refresh') }}</a>
+</header>
+<section aria-labelledby="check-summary">
+  <h2 id="check-summary">{{ t('maintenance_summary_' ~ summary) }}</h2>
+  <div class="section-grid maintenance-checks">
+    {% for card in cards %}
+    <article class="status-card" data-check="{{ card.name }}" data-tone="{{ card.tone }}">
+      <div class="status-line">
+        <h3>{{ icon('component_' ~ card.name) }}{{ t('component_' ~ card.name) }}</h3>
+        <span class="pill pill-{{ card.tone }}">{{ t('maintenance_status_' ~ card.status) }}</span>
+      </div>
+      <p>{{ t(card.detail) }}</p>
+      {% if card.metrics %}
+      <dl class="health-metrics">
+        {% for label, value in card.metrics %}<div><dt>{{ t(label) }}</dt><dd>{{ value }}</dd></div>{% endfor %}
+      </dl>
+      {% endif %}
+      {% if card.observed %}<p class="health-updated">{{ t('worker_last_seen' if card.name == 'worker' else 'vault_disk_measured_at') }} {{ card.observed }}</p>{% endif %}
+      {% if card.link %}<a class="health-link" href="/admin/{{ card.link[0] }}?lang={{ locale }}">{{ t(card.link[1]) }} {{ icon('arrow') }}</a>{% endif %}
+    </article>
+    {% endfor %}
+  </div>
+</section>
+<section class="section-card" aria-labelledby="report-title">
+  <h2 id="report-title">{{ t('maintenance_report') }}</h2>
+  <p id="report-note">{{ t('maintenance_report_note') }}</p>
+  <a class="button secondary" href="/admin/maintenance/report.json" data-maintenance-report aria-describedby="report-note">{{ t('maintenance_download') }}</a>
+</section>
+{% endblock %}
