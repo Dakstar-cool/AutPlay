@@ -5,7 +5,6 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-
 from autplay.application.self_device_pairing import SelfDevicePairingService
 from autplay.domain.auth import AccountRole
 from autplay.domain.self_device_pairing import PairingAccount, PairingBinding, SelfDevicePairing
