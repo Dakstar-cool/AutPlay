@@ -4,7 +4,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -21,13 +20,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import app.autplay.R
 import app.autplay.application.profilepairing.ServerChangeCandidate
 import app.autplay.application.portableaccount.PortableAccountStatus
-import app.autplay.application.portableaccount.PortableAccountCrypto
+import app.autplay.validRestorePassword
 import app.autplay.application.social.normalizeSocialPublicId
 import app.autplay.ui.AccountPasswordField
 import app.autplay.ui.AutPlayIcon
@@ -53,6 +50,8 @@ internal data class PortableAccountActions(
     val switchServer: suspend (ServerChangeCandidate, String, CharArray) -> Boolean = { _, _, _ -> false },
     val switchServerWithoutLogout: suspend (ServerChangeCandidate, String, CharArray) -> Boolean = { _, _, _ -> false },
     val signOutDeferred: suspend (String, CharArray) -> Boolean = { _, _ -> false },
+    val openRestore: (() -> Unit)? = null,
+    val openRecoveryCode: (() -> Unit)? = null,
 )
 
 @Composable
@@ -79,8 +78,6 @@ internal fun PortableAccountCard(
     var repeated by remember { mutableStateOf("") }
     var working by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
-    var recoveryMode by remember { mutableStateOf(false) }
-    var recoveryCode by remember { mutableStateOf("") }
     var exportedCode by remember(status.recoveryUnsaved) { mutableStateOf("") }
     var showSignOut by remember(state.bound, status.publicId, serverAccountLabel, endSession != null, signOutOrigin) {
         mutableStateOf(false)
@@ -114,20 +111,20 @@ internal fun PortableAccountCard(
             else -> null
         },
         initiallyExpanded = status.recoveryUnsaved || !compact && (!hasAccount || state.trustedServer),
-        forceExpanded = status.pendingEnrollment || working || status.busy || recoveryMode ||
+        forceExpanded = status.pendingEnrollment || working || status.busy ||
             needsPassword && (setupServerPassword || state.trustedServer) || failed || cardError != null,
         onCollapse = {
             password = ""
             repeated = ""
-            recoveryCode = ""
             exportedCode = ""
         },
     ) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (status.recoveryUnsaved) {
+            if (status.recoveryUnsaved && !status.pendingEnrollment) {
                 Text(stringResource(R.string.portable_account_recovery_unsaved))
                 OutlinedButton(modifier = buttonSize, onClick = actions.exportRecovery, enabled = !working && !status.busy) { Text(stringResource(R.string.portable_account_save_recovery)) }
                 OutlinedButton(modifier = buttonSize, onClick = {
+                    actions.openRecoveryCode?.let { open -> open(); return@OutlinedButton }
                     working = true
                     scope.launch {
                         try {
@@ -159,7 +156,7 @@ internal fun PortableAccountCard(
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 Button(onClick = actions.retry, enabled = !working && !status.busy,
                     modifier = buttonSize) { Text(stringResource(R.string.profile_retry)) }
-            } else if (needsPassword && !recoveryMode) {
+            } else if (needsPassword) {
                 if (setupServerPassword) Text(stringResource(R.string.account_setup_sign_in_hint))
                 OutlinedTextField(value = login, onValueChange = { login = it.take(24) }, enabled = !working && knownLogin == null,
                     label = { Text(stringResource(R.string.portable_account_login)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -180,7 +177,7 @@ internal fun PortableAccountCard(
                     }
                 }
                 if (!hasAccount || state.bound) Button(modifier = buttonSize, enabled = !working && !status.busy && normalizeSocialPublicId(login) != null &&
-                    (hasAccount || password == repeated && PortableAccountCrypto.validPassword(password.toCharArray())), onClick = { submit(false, false) }) {
+                    (hasAccount || password == repeated && validRestorePassword(password)), onClick = { submit(false, false) }) {
                     Text(stringResource(if (setupServerPassword) R.string.account_setup_sign_in else R.string.portable_account_create))
                 }
                 if (!state.bound && state.trustedServer) Button(modifier = buttonSize, enabled = !working && !status.busy && normalizeSocialPublicId(login) != null && password.isNotEmpty(), onClick = { submit(true, hasAccount) }) {
@@ -193,43 +190,12 @@ internal fun PortableAccountCard(
                 }
                 actions.musicReset?.let { MusicResetControl(it, enabled = !working && !status.busy) }
             }
-            if (!hasAccount && !state.bound && !status.pendingEnrollment) {
+            if (!status.pendingEnrollment && actions.openRestore != null) {
                 OutlinedButton(modifier = buttonSize, onClick = {
-                    recoveryMode = !recoveryMode; password = ""; repeated = ""; recoveryCode = ""
-                    actions.clearRecoveryFile()
-                }, enabled = !working && !status.busy) { Text(stringResource(if (recoveryMode) R.string.portable_account_cancel_recovery else R.string.portable_account_recover)) }
-                if (recoveryMode) {
-                    SecureAccountWindow(true)
-                    Text(stringResource(R.string.portable_account_recovery_scope))
-                    OutlinedButton(modifier = buttonSize, onClick = actions.importRecovery, enabled = !working && !status.busy) {
-                        Text(stringResource(if (state.recoveryFileReady) R.string.portable_account_file_ready else R.string.portable_account_import_file))
-                    }
-                    if (!state.recoveryFileReady) {
-                        OutlinedTextField(value = login, onValueChange = { login = it.take(24) }, enabled = !working,
-                            label = { Text(stringResource(R.string.portable_account_login)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = recoveryCode, onValueChange = { recoveryCode = it.take(43) }, enabled = !working,
-                            label = { Text(stringResource(R.string.portable_account_recovery_code)) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                            visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                    }
-                    OutlinedTextField(value = password, onValueChange = { password = it.take(256) }, enabled = !working,
-                        label = { Text(stringResource(R.string.portable_account_new_password)) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                        visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                    OutlinedTextField(value = repeated, onValueChange = { repeated = it.take(256) }, enabled = !working,
-                        label = { Text(stringResource(R.string.portable_account_password_repeat)) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                        visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                    val localRecovery = status.offlineRecoveryAllowed || (!hasAccount && state.recoveryFileReady && !state.trustedServer && !state.bound)
-                    if (localRecovery) Text(stringResource(R.string.portable_account_recovery_local))
-                    else if (!state.trustedServer && !state.bound) Text(stringResource(R.string.portable_account_recovery_trust))
-                    Button(modifier = buttonSize, enabled = !working && !status.busy && (state.trustedServer || state.bound || localRecovery) && password == repeated &&
-                        PortableAccountCrypto.validPassword(password.toCharArray()) &&
-                        (state.recoveryFileReady || recoveryCode.length == 43 && normalizeSocialPublicId(login) != null), onClick = {
-                        val material = password.toCharArray(); val code = recoveryCode.toCharArray()
-                        password = ""; repeated = ""; recoveryCode = ""; working = true; failed = false
-                        scope.launch {
-                            try { failed = !actions.recover(login, code, material); if (!failed) recoveryMode = false }
-                            finally { material.fill('\u0000'); code.fill('\u0000'); working = false }
-                        }
-                    }) { Text(stringResource(if (localRecovery) R.string.portable_account_restore_local else R.string.portable_account_reset)) }
+                    password = ""; repeated = ""; exportedCode = ""
+                    actions.openRestore.invoke()
+                }, enabled = !working && !status.busy && !status.refreshing && !signOutPending) {
+                    Text(stringResource(R.string.portable_account_recover))
                 }
             }
             if (failed || cardError != null) {
