@@ -59,7 +59,9 @@ For missing media follow [Vault file recovery](OBSERVABILITY.md#vault-file-recov
    private address and passkeys work. If the panel responds but access was
    lost, use the existing `autplay-admin web-session-invite --user-id <owner UUID>`
    procedure from a trusted interactive console on the correct instance.
-   The rescue session cannot issue invitations or change accounts.
+   For lost keys, a full browser quota or an address change, follow
+   [the browser recovery procedure](ADMIN_WEB_ACCESS.md). The rescue session
+   cannot issue invitations or change accounts.
 6. Verify worker prerequisites, including mounts, the independent deletion
    ledger and pending deletions, before starting CPU work. Check streaming
    and run the [post-recovery checks](#post-recovery-checks). Close the

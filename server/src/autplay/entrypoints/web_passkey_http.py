@@ -15,7 +15,13 @@ from starlette.responses import (
     Response,
 )
 
-from autplay.application.web_passkeys import PasskeyOptions, WebPasskeyService
+from autplay.application.web_passkeys import (
+    PasskeyOptions,
+    WebPasskeyService,
+    access_overview,
+    key_state,
+)
+from autplay.domain.auth import AccountRole
 from autplay.domain.web_admin import WebAdminError
 from autplay.entrypoints.admin_web_http import Renderer, WebAdminHttp
 from autplay.runtime.web_security import (
@@ -42,9 +48,17 @@ def create_web_passkey_router(
     source_secret: bytes,
     discovery_enabled: bool = False,
     discovery_automation_enabled: bool = False,
+    admission_enabled: bool = True,
+    quotas_enabled: bool = False,
+    history_enabled: bool = False,
+    users_enabled: bool = False,
+    acquisition_enabled: bool = False,
+    artist_releases_enabled: bool = False,
 ) -> APIRouter:
     if len(source_secret) < 32:
         raise ValueError("passkey source secret must contain at least 32 bytes")
+    if origin != passkeys.origin:
+        raise ValueError("passkey and admin origins must match")
     cookies = WebCookieProfile.for_origin(origin)
     router = APIRouter(prefix="/admin")
 
@@ -100,10 +114,12 @@ def create_web_passkey_router(
     @router.get("/passkeys")
     def settings(request: Request) -> Response:
         try:
-            authenticated = web.authenticate_safe_get(
-                request.cookies.get(cookies.session_name, "").encode()
-            )
+            bearer = request.cookies.get(cookies.session_name)
+            if not bearer:
+                raise WebAdminError("authentication_required")
+            authenticated = web.authenticate_safe_get(bearer.encode())
             keys = passkeys.list_passkeys(authenticated.actor)
+            owner = authenticated.actor.role is AccountRole.OWNER
         except WebAdminError:
             return apply_admin_security_headers(RedirectResponse("/admin/login", status_code=303))
         locale = resolve_locale(
@@ -125,8 +141,19 @@ def create_web_passkey_router(
                             discovery_enabled=discovery_enabled,
                             discovery_automation_enabled=discovery_automation_enabled,
                             passkeys_enabled=True,
+                            users_enabled=users_enabled and owner,
+                            maintenance_enabled=owner,
+                            admission_enabled=admission_enabled,
+                            history_enabled=history_enabled,
+                            quotas_enabled=quotas_enabled and owner,
+                            acquisition_enabled=acquisition_enabled and owner,
+                            artist_releases_enabled=artist_releases_enabled,
                         ),
                         "passkeys": keys,
+                        "origin": origin,
+                        "next_origin": passkeys.next_origin,
+                        "overview": access_overview(keys, origin, passkeys.next_origin),
+                        "states": {key.passkey_id: key_state(key, origin) for key in keys},
                         "csrf_token": encode_request_integrity_token(authenticated.csrf),
                         "operation_id": str(uuid4()),
                         "revoke_operations": {key.passkey_id: str(uuid4()) for key in keys},

@@ -8,7 +8,7 @@
   {% set section = navigation|selectattr('current')|first|default(none) if authenticated else none %}
   {% set child = section.children|selectattr('current')|first|default(none) if section else none %}
   <title>{{ t(page_title_key) if page_title_key is defined else t(child.label) if child else t(section.label) if section else page_title }} · {{ t("app_name") }}</title>
-  <link rel="stylesheet" href="/admin/static/admin-v2.css?v=22">
+  <link rel="stylesheet" href="/admin/static/admin-v2.css?v=23">
   {% if section and section.label == 'nav_users' %}<link rel="stylesheet" href="/admin/static/users-v1.css?v=1">{% endif %}
   <script src="/admin/static/admin-forms-v1.js?v=8" defer></script>
   <link rel="stylesheet" href="/admin/static/vault-disk-v1.css?v=2">

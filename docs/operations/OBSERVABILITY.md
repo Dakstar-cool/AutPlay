@@ -102,7 +102,7 @@ accounts, deleted records, the catalog database or a whole server.
 ### Prepare a recovery source
 
 1. Deploy matching API and CPU worker code with migration
-   `0102_vault_integrity` following the [migration procedure](CI_RELEASE.md#admin-web-revision-after-the-original-1112-build).
+   `0103_admin_access` following the [migration procedure](CI_RELEASE.md#admin-web-revision-after-the-original-1112-build).
    Verify worker health and the primary Vault mount. Preserve an independent
    copy before any recovery exercise. Use a disposable environment for drills.
 2. Select a trusted snapshot containing the expected version of the files.

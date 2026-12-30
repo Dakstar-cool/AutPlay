@@ -2,7 +2,8 @@
 
 ## Sona with administrative account deletion and Vault integrity jobs
 
-For builds containing `0101_admin_deletion` or `0102_vault_integrity`, follow the [Admin Web migration
+For builds containing `0101_admin_deletion`, `0102_vault_integrity` or
+`0103_admin_access`, follow the [Admin Web migration
 procedure](CI_RELEASE.md#admin-web-revision-after-the-original-1112-build).
 Preserve the independent ledger and verify the worker can finish due purges.
 Check the matching migration head and retain Vault maintenance reservations.
@@ -17,7 +18,7 @@ recovery generation, immutable artifacts and acceptance results for each target.
 
 | Component | Update in place | Check before resuming use |
 | --- | --- | --- |
-| Sona 1.1.11 | Deploy the 1.1.12 Linux x86-64 CPU image for API, Web Admin, Stream and workers. The original tag keeps `0100_diagnostic_history`. The first administrative deletion build uses `0101_admin_deletion`. Vault integrity jobs require `0102_vault_integrity`. | Verify readiness, retained data and history, sync, playback permissions and [shared acquisition](SHARED_ACQUISITION.md#перед-обновлением) if enabled. |
+| Sona 1.1.11 | Deploy the 1.1.12 Linux x86-64 CPU image for API, Web Admin, Stream and workers. The original tag keeps `0100_diagnostic_history`. The first administrative deletion build uses `0101_admin_deletion` and the first Vault integrity build uses `0102_vault_integrity`. Passkey domain checks require `0103_admin_access`. | Verify readiness, retained data and history, sync, playback permissions and [shared acquisition](SHARED_ACQUISITION.md#перед-обновлением) if enabled. |
 | Android 1.1.11 | Install the signed `app.autplay` build 61 over build 60 with the same signer. Keep Room 37 and all application data. | Compare profile, library, downloads, playback position and queue. Check restart, offline access and sync. |
 
 Test the server first with the previous Android client. Compare first and

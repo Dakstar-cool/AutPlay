@@ -89,6 +89,25 @@ local implementation; it is not production rollout or acceptance evidence.
 
 ## Verification and implementation constraints
 
+### Browser address changes and recovery
+
+The 1.1.12 AdminWeb revision uses one configured HTTPS origin. An optional
+`AUTPLAY_ADMIN_WEB_NEXT_ORIGIN` is a private preview only. Host checks protect
+dynamic panel routes independently of exact Origin checks. A configured
+browser transport scopes session and invitation hashes to the precise
+address. Reopening an old host requires session and invitation cleanup.
+Local `web-session-secure` closes both in a transaction for one administrator
+using a unique operation UUID and an audit receipt. Device sessions and
+passkeys have separate revocation controls.
+
+Revision 0103 records the RP ID digest on registration and the exact origin
+digest on successful sign-in. Legacy credentials require a verified assertion
+before assigning either. The global eight-key quota spans all sites. A
+registration ceremony excludes only credentials already attributed to this
+RP. The [operator procedure](../operations/ADMIN_WEB_ACCESS.md) describes the
+two-device checks, isolated mTLS pilot and rollback. Network admission remains
+independent of credential counts.
+
 ### Browser passkey protocol
 
 `AUTPLAY_ADMIN_PASSKEYS_ENABLED` defaults to false and requires enabled Admin Web with its

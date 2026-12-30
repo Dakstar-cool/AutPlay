@@ -539,3 +539,39 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
 [data-recovery-service] dl { margin: 0; font-size: .85rem; }
 [data-recovery-service] dl div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: .3rem 1rem; padding: .3rem 0; }
 [data-recovery-service] dd { margin: 0; font-weight: 600; }
+
+/* Browser access and recovery */
+.access-overview h2, .access-enroll h2 { margin: 0; }
+.access-overview, .access-keys, .access-enroll { overflow-wrap: anywhere; }
+.access-overview .status-line > div, .access-enroll form > div { min-width: 0; }
+.access-overview .eyebrow, .access-change p, .access-enroll p { margin: .25rem 0; }
+.access-change { margin-top: 1rem; padding: 1rem; border-radius: .6rem; background: var(--surface-soft); }
+.access-change, .access-enroll p, .access-help, .access-keys details { font-size: .85rem; line-height: 1.65; }
+.access-help { display: grid; gap: 0 1.5rem; grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr)); margin-top: .9rem; border-top: 1px solid var(--border); }
+.access-help ol { margin: 0; padding-inline-start: 1.35rem; }
+.access-help li + li { margin-top: .65rem; }
+.access-help summary, .access-keys summary, .auth-card [data-recovery] summary { min-height: 3rem; padding: .8rem 0; font-weight: 600; cursor: pointer; color: var(--accent); }
+.access-help summary:hover, .access-keys summary:hover { text-decoration: underline; }
+.access-enroll, .access-enroll form { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem 1.5rem; }
+.access-enroll form { flex: 1 1 30rem; }
+.access-enroll form > div { flex: 1 1 13rem; }
+.access-enroll form button, .access-enroll label { margin-top: 0; }
+.access-enroll form button, .access-keys button, [data-passkey] button { max-width: 100%; min-height: 3rem; overflow-wrap: anywhere; white-space: normal; }
+.access-enroll > div { align-self: center; }
+.access-enroll > div p, .access-help li, .access-keys details p { color: var(--muted); }
+.access-keys { grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr)); }
+.access-keys article[data-current-key="true"] { border-color: var(--accent); }
+.access-keys .access-state { font-weight: 600; }
+.access-keys [data-key-state="verified"] .access-state { color: var(--success); }
+.access-keys summary { color: var(--danger); }
+.access-keys .facts { margin-top: .5rem; }
+.access-keys .facts div { display: flex; justify-content: space-between; gap: .4rem; flex-wrap: wrap; }
+.access-keys .facts :is(dt,dd) { font-size: .8rem; }
+.access-overview .pill, .access-keys .pill { white-space: normal; }
+[data-passkey-status] { flex-basis: 100%; font-size: .85rem; color: var(--danger); }
+[data-passkey-status]:empty { margin: 0; position: absolute; }
+[data-passkey] [aria-busy="true"] ~ [data-passkey-status] { color: var(--muted); }
+@media (max-width: 45rem) {
+  .access-enroll form button, .access-enroll form > div { width: 100%; flex-basis: 100%; }
+  .access-keys { grid-template-columns: minmax(0, 1fr); }
+}

@@ -7,8 +7,10 @@ import hmac
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
+from autplay.application.web_admin import web_authority_digest
 from autplay.domain.web_admin import WebActor, WebAdminError, WebSessionCredentials
 from autplay.domain.web_passkeys import PasskeyCeremony, PasskeyMetadata
 from autplay.ports.web_passkey_verifier import WebPasskeyVerifier
@@ -22,18 +24,85 @@ class PasskeyOptions:
     options_json: str
 
 
+@dataclass(frozen=True, slots=True)
+class AccessOverview:
+    active: int
+    verified: int
+    unknown: int
+    other: int
+    free_slots: int
+    next_registered: int | None
+    changes_rp: bool | None
+
+    @property
+    def slots_needed(self) -> int:
+        return max(
+            0, 2 - (self.next_registered if self.next_registered is not None else self.active)
+        )
+
+
+def key_state(key: PasskeyMetadata, origin: str) -> str:
+    """Only a successful assertion at this exact origin counts as verified."""
+    if key.revoked_at is not None:
+        return "revoked"
+    if key.rp_id_sha256 is None:
+        return "unknown"
+    if key.rp_id_sha256 != _digest((urlsplit(origin).hostname or "").encode("ascii")):
+        return "other"
+    if key.last_used_at is not None and key.verified_origin_sha256 == _digest(
+        origin.encode("ascii")
+    ):
+        return "verified"
+    return "pending"
+
+
+def access_overview(
+    keys: tuple[PasskeyMetadata, ...], origin: str, next_origin: str | None
+) -> AccessOverview:
+    states = [key_state(key, origin) for key in keys if key.revoked_at is None]
+    verified = states.count("verified")
+    return AccessOverview(
+        active=verified + states.count("pending"),
+        verified=verified,
+        unknown=states.count("unknown"),
+        other=states.count("other"),
+        free_slots=max(0, 8 - len(states)),
+        next_registered=(
+            sum(key_state(key, next_origin) in {"pending", "verified"} for key in keys)
+            if next_origin
+            else None
+        ),
+        changes_rp=urlsplit(origin).hostname != urlsplit(next_origin).hostname
+        if next_origin
+        else None,
+    )
+
+
 class WebPasskeyService:
     def __init__(
         self,
         units: WebPasskeyUnitOfWorkFactory,
         verifier: WebPasskeyVerifier,
         csrf_secret: bytes,
+        *,
+        next_origin: str | None = None,
     ) -> None:
         if len(csrf_secret) < 16:
             raise ValueError("CSRF secret must contain at least 16 bytes")
         self._units = units
         self._verifier = verifier
         self._csrf_secret = csrf_secret
+        self.next_origin = next_origin
+
+    @property
+    def origin(self) -> str:
+        return self._verifier.origin
+
+    def check_local(self, user_id: UUID) -> tuple[AccessOverview, int]:
+        with self._units() as unit:
+            active_sessions = unit.passkeys.count_admin_sessions(user_id)
+            keys = unit.passkeys.list_metadata(user_id)
+            return access_overview(keys, self.origin, self.next_origin), active_sessions
 
     def begin_registration(
         self,
@@ -48,6 +117,10 @@ class WebPasskeyService:
             existing = unit.passkeys.credentials(actor.user_id)
             if len(existing) >= 8:
                 raise WebAdminError("passkey_limit")
+            # Keep the global eight-key cap. Never disclose another site's
+            # credential IDs to this RP or reuse its opaque user handle.
+            rp = _digest(self._verifier.rp_id.encode("ascii"))
+            existing = tuple(key for key in existing if key.rp_id_sha256 == rp)
             handle = existing[0].user_handle if existing else secrets.token_bytes(32)
             ceremony = PasskeyCeremony(
                 uuid4(),
@@ -162,6 +235,10 @@ class WebPasskeyService:
                 if ceremony.completed_request_sha256 == _digest(document.encode()):
                     raise WebAdminError("browser_login_outcome_unknown")
                 raise WebAdminError("passkey_invalid")
+            if passkey.rp_id_sha256 is not None and passkey.rp_id_sha256 != _digest(
+                ceremony.rp_id.encode("ascii")
+            ):
+                raise WebAdminError("passkey_invalid")
             assertion = self._verifier.verify_authentication(
                 document,
                 ceremony.challenge,
@@ -172,11 +249,11 @@ class WebPasskeyService:
             )
             if assertion.backup_eligible != passkey.backup_eligible:
                 raise WebAdminError("passkey_invalid")
-            unit.passkeys.update_counter(passkey, assertion, now)
+            unit.passkeys.update_counter(passkey, assertion, ceremony, now)
             session_id = unit.passkeys.issue_session(
                 passkey,
                 operation_id,
-                _digest(bearer),
+                web_authority_digest(bearer, self._verifier.origin),
                 _digest(csrf),
                 now,
             )
@@ -192,7 +269,7 @@ class WebPasskeyService:
     def list_passkeys(self, actor: WebActor) -> tuple[PasskeyMetadata, ...]:
         with self._units() as unit:
             unit.passkeys.lock_admin(actor, datetime.now(UTC))
-            return unit.passkeys.list_metadata(actor.user_id)
+            return unit.passkeys.list_metadata(actor.user_id, actor.web_session_id)
 
     def list_local(self, user_id: UUID) -> tuple[PasskeyMetadata, ...]:
         with self._units() as unit:

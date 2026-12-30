@@ -10,9 +10,10 @@ features that use these services. For a persistent installation, follow the
 Upgrade Sona before the Android app. Rehearse the
 [upgrade and recovery procedure](../docs/operations/CI_RELEASE.md#upgrade-1112)
 on an isolated copy. The [migration](migrations/README.md) advances PostgreSQL
-from `0099_portable_kinds`, `0100_diagnostic_history` or `0101_admin_deletion`
-to `0102_vault_integrity` for builds with Vault integrity jobs.
-Verify existing diagnostic data, deletion requests and maintenance reservations. Keep the existing
+from `0099_portable_kinds`, `0100_diagnostic_history`, `0101_admin_deletion` or
+`0102_vault_integrity` to `0103_admin_access` for builds with passkey domain checks.
+Verify existing diagnostic data, deletion requests, maintenance reservations
+and browser passkeys. Keep the existing
 server identity, the independent deletion and consent ledgers, and the matching
 database and Vault backup. Test playback and sync with the earlier client
 before updating Android. With a [large library](../docs/operations/SONA_OWNER_RECOMMENDATIONS.md#large-libraries-in-1111),

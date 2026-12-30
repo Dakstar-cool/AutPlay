@@ -204,14 +204,24 @@ local finalizer passed.
 
 Check the head packaged with the approved Sona build. The original `v1.1.12`
 tag uses `0100_diagnostic_history`. The first administrative deletion build
-uses `0101_admin_deletion`. Builds with Vault integrity jobs require
-[`0102_vault_integrity`](../../server/migrations/README.md). Rehearse the migration and a
+uses `0101_admin_deletion`. The first build with Vault integrity jobs uses
+`0102_vault_integrity`. Builds with passkey domain checks require
+[`0103_admin_access`](../../server/migrations/README.md). Rehearse the migration and a
 verified restore in isolation, then stop writers and migrate before starting
 the matching services. Preserve the independent privacy ledger outside the
 database backup. Check readiness and the owner directory with a test account.
 Observe the existing Vault maintenance reservations and internal I/O budget.
-Use a forward fix if an administrative request or an integrity reservation
-has already been recorded.
+Check that the migration leaves existing passkey domain fields empty. Test
+sign-in on both devices at the intended private address. Use a forward fix
+if a downgrade would discard administrative decisions, integrity reservations
+or passkey domain evidence.
+
+All browser sessions and unspent invitations issued before origin binding
+require fresh sign-in even if the address stays the same. Their rows can
+still occupy admission slots. Before reopening browser access, follow
+[the address and recovery procedure](ADMIN_WEB_ACCESS.md) for each affected
+administrator. Verify independent terminal access first. Retain the prior
+private route for rollback without enabling two origins on the same database.
 
 ## Upgrading from 1.1.11 to the original 1.1.12 build
 

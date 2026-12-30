@@ -34,10 +34,16 @@ browser-session recovery and emergency revocation path.
 
 ## 3. Browser bootstrap and recovery invitation
 
+The [AdminWeb address revision](../adr/ADR-053-admin-and-account-self-service.md#browser-address-changes-and-recovery)
+scopes the following SHA-256 digests of browser bearer, invitation, pre-auth
+cookie and nonce values to the exact configured origin. Scope applies to
+lookup, issuance, rotation and terminal evidence, with no unscoped fallback
+for HTTP deployments. Existing administrators sign in again after upgrade.
+
 M6 uses a new browser-only invitation. It is cryptographically and semantically separate from M5
 device enrollment and cannot be exchanged at an Android endpoint.
 
-1. A local operator runs the future interactive command
+1. A local operator runs the interactive command
    `autplay-admin web-session-invite --user-id <existing-owner-or-admin>` using the server's normal
    local administrative configuration. The command refuses inactive/non-OWNER/non-ADMIN targets.
 2. The command creates 32 random bytes and prints the base64url value once to an attached TTY. It

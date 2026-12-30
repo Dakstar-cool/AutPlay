@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, ForeignKey, Index, Text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, ForeignKey, Index, LargeBinary, Text
 from sqlalchemy.dialects.postgresql import BYTEA, TIMESTAMP
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -30,6 +30,8 @@ class WebPasskeyRow(Base):
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
     last_used_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    rp_id_sha256: Mapped[bytes | None] = mapped_column(LargeBinary(32))
+    verified_origin_sha256: Mapped[bytes | None] = mapped_column(LargeBinary(32))
     __table_args__ = (
         Index("ix_web_passkey_user", "user_id"),
         CheckConstraint("octet_length(user_handle)=32", name="web_passkey_user_handle_check"),
@@ -42,6 +44,16 @@ class WebPasskeyRow(Base):
         CheckConstraint("sign_count BETWEEN 0 AND 4294967295", name="web_passkey_sign_count_check"),
         CheckConstraint("NOT backed_up OR backup_eligible", name="web_passkey_check"),
         CheckConstraint("length(label) BETWEEN 1 AND 80", name="web_passkey_label_check"),
+        CheckConstraint("octet_length(rp_id_sha256)=32", name="web_passkey_rp_id_sha256_check"),
+        CheckConstraint(
+            "octet_length(verified_origin_sha256)=32",
+            name="web_passkey_verified_origin_sha256_check",
+        ),
+        CheckConstraint(
+            "verified_origin_sha256 IS NULL OR "
+            "(rp_id_sha256 IS NOT NULL AND last_used_at IS NOT NULL)",
+            name="web_passkey_verified_origin_binding_check",
+        ),
         {"schema": "account"},
     )
 

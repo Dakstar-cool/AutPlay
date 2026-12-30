@@ -1,17 +1,18 @@
 {% extends "base.html" %}
-{% block head %}{% if passkeys_enabled|default(false) %}<script src="/admin/static/passkeys-v1.js" defer></script>{% endif %}{% endblock %}
+{% block head %}{% if passkeys_enabled|default(false) %}<script src="/admin/static/passkeys-v1.js?v=2" defer></script>{% endif %}{% endblock %}
 {% block content %}
 <section class="auth-card" aria-labelledby="login-title">
   <h1 id="login-title">{{ t("login_title") }}</h1>
   <p>{{ t("passkey_login_intro") if passkeys_enabled|default(false) else t("login_intro") }}</p>
   {% if passkeys_enabled|default(false) %}
   <noscript><p class="notice">{{ t('passkey_script_required') }}</p></noscript>
-  <form method="post" data-passkey="login" data-error="{{ t('passkey_error') }}" data-unsupported="{{ t('passkey_unsupported') }}">
+  <form method="post" data-passkey="login" data-pending="{{ t('access_wait') }}" data-error="{{ t('passkey_error') }}" data-unsupported="{{ t('passkey_unsupported') }}">
     <input type="hidden" name="preauth_nonce" value="{{ preauth_nonce }}">
     <button type="submit">{{ t("passkey_sign_in") }}</button>
     <p data-passkey-status role="status" aria-live="polite"></p>
   </form>
-  <details{% if error_code %} open{% endif %}><summary>{{ t("passkey_operator_access") }}</summary>
+  <details data-recovery{% if error_code %} open{% endif %}><summary>{{ t("passkey_operator_access") }}</summary>
+  <p class="field-help">{{ t("access_invite") }}</p>
   {% endif %}
   {% if error_code %}<div class="error" role="alert"><strong>{{ t("terminal_error_title") }}</strong><br>{{ t("diagnostic_code") }}: <code>{{ error_code }}</code></div>{% endif %}
   <form method="post" action="/admin/login" autocomplete="off"{% if passkeys_enabled|default(false) %} data-passkey-navigation data-error="{{ t('passkey_action_error') }}"{% endif %}>

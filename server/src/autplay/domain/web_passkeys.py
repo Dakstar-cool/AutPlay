@@ -30,6 +30,10 @@ class PasskeyMetadata:
     created_at: datetime
     last_used_at: datetime | None
     revoked_at: datetime | None
+    rp_id_sha256: bytes | None = None
+    verified_origin_sha256: bytes | None = None
+    current: bool = False
+    active_sessions: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +46,7 @@ class PasskeyEvidence:
     public_key: bytes
     sign_count: int
     backup_eligible: bool
+    rp_id_sha256: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)

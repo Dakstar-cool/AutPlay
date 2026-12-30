@@ -1,26 +1,80 @@
 {% extends "base.html" %}
-{% block head %}<script src="/admin/static/passkeys-v1.js" defer></script>{% endblock %}
+{% block head %}<script src="/admin/static/passkeys-v1.js?v=2" defer></script>{% endblock %}
 {% block content %}
-<header class="page-heading"><div><h1>{{ t("nav_passkeys") }}</h1><p class="page-summary">{{ t("passkey_intro") }}</p></div></header>
+<header class="page-heading">
+  <div><h1>{{ t("nav_passkeys") }}</h1><p class="page-summary">{{ t("passkey_intro") }}</p></div>
+  <a class="button secondary" href="/admin/sessions?lang={{ locale }}">{{ icon('nav_sessions') }}{{ t("access_sessions") }}</a>
+</header>
+<section class="access-overview section-card" data-access-overview data-active-count="{{ overview.active }}" data-verified-count="{{ overview.verified }}" aria-labelledby="access-origin">
+  <div class="status-line">
+    <div><p class="eyebrow">{{ t("access_address") }}</p><h2 id="access-origin" data-access-origin>{{ origin }}</h2></div>
+    <span class="pill {{ 'pill-good' if overview.verified >= 2 else 'pill-warn' }}">{{ t("access_confirmed") }} · {{ overview.verified }}</span>
+  </div>
+  {% if overview.verified >= 2 %}
+  <p>{{ t("access_checked") }}</p>
+  {% elif overview.active > overview.verified %}
+  <p>{{ t("access_try") }}</p>
+  {% elif overview.verified %}
+  <p>{{ t("access_second") }}</p>
+  {% else %}
+  <p>{{ t("access_first") }}</p>
+  {% endif %}
+  {% if overview.unknown %}<p>{{ t("access_legacy") }}</p>{% endif %}
+  {% if next_origin %}
+  <div class="access-change">
+    <p class="eyebrow">{{ t("access_proposed") }}</p>
+    <strong>{{ next_origin }}</strong>
+    <p>{{ t("access_new_host" if overview.changes_rp else "access_new_port") }}</p>
+    <p>{{ t("access_needed") }} <strong>{{ overview.slots_needed }}</strong> · {{ t("access_free") }} <strong>{{ overview.free_slots }}</strong></p>
+  </div>
+  {% endif %}
+  {% if overview.slots_needed > overview.free_slots %}<p class="notice">{{ t("access_capacity") }}</p>{% endif %}
+  <div class="access-help">
+    <details{% if next_origin %} open{% endif %}><summary>{{ t("access_change") }}</summary>
+      <ol><li>{{ t("access_prepare") }}</li><li>{{ t("access_switch") }}</li><li>{{ t("access_accept") }}</li></ol>
+    </details>
+    <details><summary>{{ t("access_recovery") }}</summary>
+      <ol><li>{{ t("access_lost") }}</li><li>{{ t("access_console") }}</li><li>{{ t("access_finish") }}</li></ol>
+    </details>
+  </div>
+</section>
 <noscript><p class="notice">{{ t('passkey_script_required') }}</p></noscript>
-<form method="post" class="section-card" data-passkey="register" data-error="{{ t('passkey_error') }}" data-unsupported="{{ t('passkey_unsupported') }}">
-  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <input type="hidden" name="operation_id" value="{{ operation_id }}">
-  <label for="passkey-label">{{ t("passkey_label") }}</label>
-  <input id="passkey-label" name="label" required maxlength="80" autocomplete="off">
-  <button type="submit">{{ t("passkey_add") }}</button>
-  <p data-passkey-status role="status" aria-live="polite"></p>
-</form>
+<section class="section-card access-enroll" aria-labelledby="access-add">
+  <div><h2 id="access-add">{{ t("access_add") }}</h2><p>{{ t("access_free") }} <strong>{{ overview.free_slots }} / 8</strong></p></div>
+  {% if overview.free_slots %}
+  <form method="post" data-passkey="register" data-error="{{ t('passkey_error') }}" data-unsupported="{{ t('passkey_unsupported') }}" data-pending="{{ t('access_wait') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="operation_id" value="{{ operation_id }}">
+    <div><label for="passkey-label">{{ t("passkey_label") }}</label>
+    <input id="passkey-label" name="label" required maxlength="80" autocomplete="off" placeholder="{{ t('access_example') }}"></div>
+    <button type="submit">{{ t("passkey_add") }}</button>
+    <p data-passkey-status role="status" aria-live="polite"></p>
+  </form>
+  {% else %}<p>{{ t("access_full") }}</p>{% endif %}
+</section>
 <section aria-labelledby="passkey-list-title">
   <h2 id="passkey-list-title">{{ t("passkey_list") }}</h2>
   {% if not passkeys %}<p>{{ t("passkey_empty") }}</p>{% endif %}
-  <div class="section-grid">
+  <div class="section-grid access-keys">
   {% for key in passkeys %}
-  <article class="section-card">
-    <h3>{{ key.label }}</h3>
-    <dl class="facts"><div><dt>{{ t("created") }}</dt><dd>{{ format_datetime(key.created_at) }}</dd></div><div><dt>{{ t("last_seen") }}</dt><dd>{{ format_datetime(key.last_used_at) }}</dd></div></dl>
-    {% if key.revoked_at %}<p>{{ t("passkey_revoked") }}</p>{% else %}
+  {% set state = states[key.passkey_id] %}
+  <article class="section-card" data-key-state="{{ state }}" data-current-key="{{ 'true' if key.current else 'false' }}">
+    <div class="status-line">
+      <h3><bdi>{{ key.label }}</bdi></h3>
+      {% if key.current %}<span class="pill pill-active">{{ t("access_current") }}</span>{% endif %}
+    </div>
+    <p class="access-state">{{ t("access_state_" ~ state) }}</p>
+    <dl class="facts">
+      <div><dt>{{ t("created") }}</dt><dd>{{ format_datetime(key.created_at) }}</dd></div>
+      <div><dt>{{ t("last_seen") }}</dt><dd>{{ format_datetime(key.last_used_at) }}</dd></div>
+      {% if key.revoked_at %}<div><dt>{{ t("passkey_revoked") }}</dt><dd>{{ format_datetime(key.revoked_at) }}</dd></div>
+      {% else %}<div><dt>{{ t("access_active_sessions") }}</dt><dd>{{ key.active_sessions }}</dd></div>{% endif %}
+      <div><dt>{{ t("access_reference") }}</dt><dd><code>{{ (key.passkey_id|string)[:8] }}</code></dd></div>
+    </dl>
+    {% if not key.revoked_at %}
     <details><summary>{{ t("passkey_remove") }}</summary>
+      {% if key.current %}<p class="notice">{{ t("access_self") }}</p>{% endif %}
+      {% if state == 'verified' and overview.verified == 1 %}<p class="notice">{{ t("access_last") }}</p>{% endif %}
       <p>{{ t("passkey_revoke_consequence") }}</p>
       <form method="post" action="/admin/passkeys/{{ key.passkey_id }}/revoke" data-passkey-navigation data-error="{{ t('passkey_action_error') }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

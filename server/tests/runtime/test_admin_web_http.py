@@ -1097,3 +1097,27 @@ def test_health_fragment_has_identical_authentication_and_cookie_rotation() -> N
     assert admin.status_code == 200
     assert 'data-component="component_job_queue"' in admin.text
     assert 'data-component="component_backup"' not in admin.text
+
+
+def test_recovery_failure_has_safe_next_steps_and_no_secret_echo() -> None:
+    client, web = _client(AdminTemplateRenderer())
+    client.get("/admin/login")
+    web.login_receipt = True
+    failed = client.post(
+        "/admin/login?lang=ru",
+        data={
+            "preauth_nonce": "nonce",
+            "challenge_id": str(web.challenge.challenge_id),
+            "operation_id": str(web.challenge.login_operation_id),
+            "browser_invitation": "SENSITIVE_TEST_INVITATION",
+        },
+        headers={"Origin": "https://admin.test"},
+    )
+    assert failed.status_code == 403
+    assert "вводите приглашение повторно" in failed.text
+    assert "SENSITIVE_TEST_INVITATION" not in failed.text
+    assert 'href="/admin/login?lang=ru"' in failed.text
+    web.challenge_rate_limited = True
+    limited = client.get("/admin/login?lang=en")
+    assert limited.status_code == 429 and "Wait 15 minutes" in limited.text
+    assert limited.headers["retry-after"] == "900"

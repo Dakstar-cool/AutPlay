@@ -26,7 +26,7 @@ def test_complete_table_and_column_inventory() -> None:
     assert set(metadata.tables) == set(EXPECTED_TABLE_KEYS)
     assert len(metadata.tables) == 205
     assert sum(len(table.columns) for table in metadata.tables.values()) == EXPECTED_COLUMN_COUNT
-    assert EXPECTED_COLUMN_COUNT == 2225
+    assert EXPECTED_COLUMN_COUNT == 2227
     assert {
         key: len(table.columns) for key, table in metadata.tables.items()
     } == EXPECTED_TABLE_COLUMN_COUNTS
@@ -118,5 +118,5 @@ def test_complete_mapping_definition_fingerprint() -> None:
     )
     fingerprint = hashlib.sha256("\n".join(statements).encode()).hexdigest()
 
-    # 0102 admits job-backed integrity checks in the existing maintenance slot.
-    assert fingerprint == "7c75c610312cec4afc6642a13110e308dc8ed738185f8e8d313782a9cf547880"
+    # 0103 records the passkey's relying party and last verified browser origin.
+    assert fingerprint == "6e2fd3ffa406e31a3eba393001fd71e435963ba3f1a3ea64682e20d6d11b1c63"

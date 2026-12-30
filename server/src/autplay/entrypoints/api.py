@@ -825,7 +825,7 @@ def create_app(
         )
     app.include_router(api_router)
     if resolved_settings.admin_web_enabled:
-        app.add_middleware(AdminWebSecurityMiddleware)
+        app.add_middleware(AdminWebSecurityMiddleware, origin=resolved_settings.admin_web_origin)
         web = admin_web_service or build_web_admin_service(resolved_settings, engine)
         if web is None:
             raise RuntimeError("admin Web service configuration is unavailable")
@@ -862,6 +862,14 @@ def create_app(
                 create_web_passkey_router(
                     web=web,
                     passkeys=passkeys,
+                    users_enabled=True,
+                    admission_enabled=pairing is not None,
+                    history_enabled=diagnostic_store is not None,
+                    quotas_enabled=resource_io is not None,
+                    acquisition_enabled=acquisition_control_service is not None
+                    or resolved_settings.admin_acquisition_control_root is not None,
+                    artist_releases_enabled=resolved_settings.artist_subscriptions_enabled
+                    and resolved_settings.internet_music_enabled,
                     renderer=admin_renderer or AdminTemplateRenderer(),
                     origin=origin,
                     source_secret=source_secret.get_secret_value().encode("utf-8"),

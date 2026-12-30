@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import datetime, timedelta
+from hashlib import sha256
 from types import TracebackType
 from uuid import UUID, uuid4
 
@@ -82,6 +83,30 @@ class SqlAlchemyWebPasskeyRepository:
         )
         if row is None or role != actor.role:
             raise WebAdminError("authentication_required")
+
+    def count_admin_sessions(self, user_id: UUID) -> int:
+        account = self._session.get(UserAccountRow, user_id)
+        if (
+            account is None
+            or account.status != "ACTIVE"
+            or account.deleted_at is not None
+            or account.role not in {"OWNER", "ADMIN"}
+            or self._session.scalar(select(ServerInstanceRow.server_instance_id).limit(1)) is None
+        ):
+            raise WebAdminError("authentication_required")
+        return (
+            self._session.scalar(
+                select(func.count())
+                .select_from(WebSessionRow)
+                .where(
+                    WebSessionRow.user_id == user_id,
+                    WebSessionRow.revoked_at.is_(None),
+                    WebSessionRow.idle_expires_at > func.now(),
+                    WebSessionRow.absolute_expires_at > func.now(),
+                )
+            )
+            or 0
+        )
 
     def credentials(self, user_id: UUID) -> tuple[PasskeyEvidence, ...]:
         rows = self._session.scalars(
@@ -217,6 +242,7 @@ class SqlAlchemyWebPasskeyRepository:
                 backup_eligible=verified.backup_eligible,
                 backed_up=verified.backed_up,
                 label=label,
+                rp_id_sha256=sha256(ceremony.rp_id.encode("ascii")).digest(),
                 created_at=now,
             )
         )
@@ -227,11 +253,17 @@ class SqlAlchemyWebPasskeyRepository:
         self,
         passkey: PasskeyEvidence,
         assertion: VerifiedPasskeyAssertion,
+        ceremony: PasskeyCeremony,
         now: datetime,
     ) -> None:
         row = self._session.get(WebPasskeyRow, passkey.passkey_id)
         if row is None or row.revoked_at is not None or row.sign_count != passkey.sign_count:
             raise WebAdminError("passkey_invalid")
+        rp = sha256(ceremony.rp_id.encode("ascii")).digest()
+        if row.rp_id_sha256 is not None and row.rp_id_sha256 != rp:
+            raise WebAdminError("passkey_invalid")
+        row.rp_id_sha256 = rp
+        row.verified_origin_sha256 = sha256(ceremony.origin.encode("ascii")).digest()
         row.sign_count = assertion.sign_count
         row.backed_up = assertion.backed_up
         row.last_used_at = now
@@ -280,9 +312,24 @@ class SqlAlchemyWebPasskeyRepository:
         self._audit(passkey.user_id, passkey.passkey_id, operation_id, "web.passkey_login", now)
         return session_id
 
-    def list_metadata(self, user_id: UUID) -> tuple[PasskeyMetadata, ...]:
-        rows = self._session.scalars(
-            select(WebPasskeyRow)
+    def list_metadata(
+        self, user_id: UUID, session_id: UUID | None = None
+    ) -> tuple[PasskeyMetadata, ...]:
+        active = (
+            select(func.count())
+            .select_from(WebSessionRow)
+            .where(
+                WebSessionRow.passkey_id == WebPasskeyRow.passkey_id,
+                WebSessionRow.user_id == user_id,
+                WebSessionRow.revoked_at.is_(None),
+                WebSessionRow.idle_expires_at > func.now(),
+                WebSessionRow.absolute_expires_at > func.now(),
+            )
+            .scalar_subquery()
+        )
+        current = self._session.get(WebSessionRow, session_id) if session_id is not None else None
+        rows = self._session.execute(
+            select(WebPasskeyRow, active)
             .where(WebPasskeyRow.user_id == user_id)
             .order_by(
                 WebPasskeyRow.revoked_at.is_not(None),
@@ -298,8 +345,12 @@ class SqlAlchemyWebPasskeyRepository:
                 row.created_at,
                 row.last_used_at,
                 row.revoked_at,
+                row.rp_id_sha256,
+                row.verified_origin_sha256,
+                current is not None and current.passkey_id == row.passkey_id,
+                count,
             )
-            for row in rows
+            for row, count in rows
         )
 
     def revoke(
@@ -446,6 +497,7 @@ def _evidence(row: WebPasskeyRow) -> PasskeyEvidence:
         row.public_key,
         row.sign_count,
         row.backup_eligible,
+        row.rp_id_sha256,
     )
 
 

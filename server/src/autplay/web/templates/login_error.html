@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="auth-card" aria-labelledby="login-error">
+  <h1 id="login-error">{{ t("terminal_error_title") }}</h1>
+  <p role="alert">{{ t(message_key) }}</p>
+  <p>{{ t("diagnostic_code") }} · <code>{{ error_code }}</code></p>
+  <a class="button" href="/admin/login?lang={{ locale }}">{{ t("access_return") }}</a>
+</section>
+{% endblock %}

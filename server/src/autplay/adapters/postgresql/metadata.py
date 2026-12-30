@@ -310,7 +310,7 @@ EXPECTED_TABLE_COLUMN_COUNTS: dict[str, int] = {
     "account.web_session_rotation_evidence": 4,
     "account.web_terminal_receipt": 17,
     "account.web_login_rate_window": 4,
-    "account.web_passkey": 13,
+    "account.web_passkey": 15,
     "account.web_passkey_ceremony": 16,
     "account.web_passkey_revocation": 5,
     "account.account_invitation": 8,
@@ -626,7 +626,7 @@ EXPECTED_EXPLICIT_INDEX_NAMES: frozenset[str] = frozenset(
         "ix_social_guest_rate_expiry",
     }
 )
-EXPECTED_COLUMN_COUNT = 2225
+EXPECTED_COLUMN_COUNT = 2227
 
 __all__ = (
     "EXPECTED_COLUMN_COUNT",

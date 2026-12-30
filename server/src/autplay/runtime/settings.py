@@ -93,6 +93,7 @@ _API_ENV_FIELDS: Final = {
     "native_history_start_utc": "NATIVE_HISTORY_START_UTC",
     "direct_vault_upload_enabled": "DIRECT_VAULT_UPLOAD_ENABLED",
     "admin_web_origin": "ADMIN_WEB_ORIGIN",
+    "admin_web_next_origin": "ADMIN_WEB_NEXT_ORIGIN",
     "admin_api_metrics_peers": "ADMIN_API_METRICS_PEERS",
     "admin_web_source_hmac_secret": "ADMIN_WEB_SOURCE_HMAC_SECRET",
     "admin_web_csrf_hmac_secret": "ADMIN_WEB_CSRF_HMAC_SECRET",
@@ -398,6 +399,7 @@ class ApiSettings(_ExplicitSettings):
     # writer only when an operator opts in explicitly.
     direct_vault_upload_enabled: bool = False
     admin_web_origin: str | None = Field(default=None, min_length=1, max_length=2048)
+    admin_web_next_origin: str | None = Field(default=None, min_length=1, max_length=2048)
     admin_api_metrics_peers: str | None = Field(default=None, min_length=1, max_length=280)
     admin_web_source_hmac_secret: SecretStr | None = Field(
         default=None, repr=False, min_length=32, max_length=4_096
@@ -538,6 +540,39 @@ class ApiSettings(_ExplicitSettings):
             ):
                 raise ValueError("admin Web source and CSRF HMAC secrets must differ")
             _validate_admin_web_origin(self.admin_web_origin, profile=self.profile)
+        if self.admin_web_next_origin is not None:
+            if (
+                not self.admin_passkeys_enabled
+                or self.admin_web_next_origin == self.admin_web_origin
+            ):
+                raise ValueError(
+                    "the proposed origin requires passkeys and a distinct HTTPS address"
+                )
+            _validate_admin_web_origin(
+                self.admin_web_next_origin, profile=RuntimeProfile.PRODUCTION
+            )
+        if self.admin_passkeys_enabled:
+            mobile_hosts = {
+                urlsplit(value).hostname
+                for value in (self.profile_api_origin, self.profile_stream_origin)
+            }
+            for address in (self.admin_web_origin, self.admin_web_next_origin):
+                if address is None:
+                    continue
+                name = urlsplit(address).hostname
+                if (
+                    not name
+                    or name in mobile_hosts
+                    or not _is_std3_ascii_host(name)
+                    or name.rsplit(".", 1)[-1].isdigit()
+                    or (
+                        "." not in name
+                        and not (
+                            name == "localhost" and self.profile is not RuntimeProfile.PRODUCTION
+                        )
+                    )
+                ):
+                    raise ValueError("passkeys require a dedicated DNS host")
         if self.admin_service_socket is not None and not self.admin_web_enabled:
             raise ValueError("Admin service control requires enabled Admin Web")
         backup_values = (
@@ -951,7 +986,16 @@ def _validate_admin_web_origin(value: str, *, profile: RuntimeProfile) -> None:
     assert host is not None
     canonical_host = f"[{host}]" if ":" in host else host
     canonical_authority = canonical_host if port is None else f"{canonical_host}:{port}"
-    if not host.isascii() or parsed.netloc != canonical_authority:
+    try:
+        normalized = ip_address(host).compressed == host and "%" not in host
+    except ValueError:
+        normalized = _is_std3_ascii_host(host) and not host.endswith(".")
+    if (
+        not normalized
+        or port == 0
+        or not host.isascii()
+        or value != f"{parsed.scheme}://{canonical_authority}"
+    ):
         raise ValueError("admin Web origin host must be normalized ASCII lowercase")
     if parsed.scheme == "http" and (
         profile is RuntimeProfile.PRODUCTION or host not in {"127.0.0.1", "::1"}

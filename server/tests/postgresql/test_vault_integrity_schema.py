@@ -12,7 +12,7 @@ from .conftest import DatabaseHarness
 from .schema_contract import snapshot_schema
 
 _PREVIOUS = "0101_admin_deletion"
-_HEAD = "0102_vault_integrity"
+_HEAD = "0103_admin_access"
 _LEASE_ERROR = "Vault integrity requires a live owner job lease"
 
 

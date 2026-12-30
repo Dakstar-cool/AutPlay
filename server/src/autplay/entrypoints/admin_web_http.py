@@ -60,6 +60,7 @@ from autplay.runtime.diagnostic_history import (
 )
 from autplay.runtime.metrics import ApiMetricPoint, RuntimeMetrics
 from autplay.runtime.web_security import (
+    MAX_FORM_BYTES,
     WebCookieProfile,
     apply_admin_security_headers,
     canonical_form_request_hash,
@@ -439,17 +440,32 @@ def create_admin_web_router(
         value.headers["X-Content-Type-Options"] = "nosniff"
         return value
 
+    def login_error(request: Request, code: str) -> Response:
+        key, status = {
+            "rate_limited": ("access_rate", 429),
+            "database_unavailable": ("access_offline", 503),
+            "browser_login_outcome_unknown": ("access_uncertain", 403),
+        }.get(code, ("access_declined", 403))
+        value = response(
+            render("login_error.html", request, error_code=code, message_key=key), status
+        )
+        if status in {429, 503}:
+            value.headers["Retry-After"] = "900" if status == 429 else "3"
+        return value
+
     @router.get("/login")
     def login_get(request: Request) -> Response:
         try:
             web.login_challenge_rate_gate(
                 source_rate_key(source_secret, request.client.host if request.client else None)
             )
+            challenge = web.begin_login()
+        except OperationalError:
+            return login_error(request, "database_unavailable")
         except WebAdminError as failure:
             if failure.code == "rate_limited":
-                return error("rate_limited", 429, retry_after=900)
-            return error("browser_login_unavailable", 403)
-        challenge = web.begin_login()
+                return login_error(request, "rate_limited")
+            return login_error(request, "browser_login_unavailable")
         value = response(
             render(
                 "login.html",
@@ -467,9 +483,14 @@ def create_admin_web_router(
     async def login_post(request: Request) -> Response:
         try:
             require_exact_origin(request.scope, origin)
+            body = bytearray()
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > MAX_FORM_BYTES:
+                    raise ValueError("browser login form too large")
+                body.extend(chunk)
             form = parse_urlencoded_form(
                 request.headers.get("content-type"),
-                await request.body(),
+                bytes(body),
                 allowed_fields=frozenset(
                     {"preauth_nonce", "challenge_id", "operation_id", "browser_invitation"}
                 ),
@@ -484,49 +505,62 @@ def create_admin_web_router(
             )
             request_hash = canonical_form_request_hash("POST", "/admin/login", form)
         except ValueError, WebAdminError:
-            value = error("browser_login_unavailable", 403)
+            value = login_error(request, "browser_login_unavailable")
             cookies.clear_preauth(value)
             return value
+        try:
+            return await run_in_threadpool(
+                exchange_invitation,
+                request,
+                challenge,
+                request_hash,
+                form["browser_invitation"].encode(),
+            )
+        except OperationalError:
+            # The transaction may have committed before the connection failed.
+            value = login_error(request, "browser_login_outcome_unknown")
+            cookies.clear_preauth(value)
+            return value
+
+    def exchange_invitation(
+        request: Request, challenge: LoginChallenge, request_hash: bytes, invitation: bytes
+    ) -> Response:
         try:
             web.login_retry_outcome(challenge.login_operation_id, request_hash)
         except WebAdminError as outcome:
             if outcome.code == "browser_login_outcome_unknown":
-                value = error(outcome.code, 403)
+                value = login_error(request, outcome.code)
                 cookies.clear_preauth(value)
                 return value
             if outcome.code != "browser_invitation_unavailable":
-                value = error("browser_login_unavailable", 403)
+                value = login_error(request, "browser_login_unavailable")
                 cookies.clear_preauth(value)
                 return value
         try:
             web.login_rate_gate(
                 source_rate_key(source_secret, request.client.host if request.client else None),
-                form["browser_invitation"].encode(),
+                invitation,
                 request_hash,
             )
         except WebAdminError as failure:
             code = "rate_limited" if failure.code == "rate_limited" else "browser_login_unavailable"
-            value = error(
-                code,
-                429 if code == "rate_limited" else 403,
-                retry_after=900 if code == "rate_limited" else None,
-            )
+            value = login_error(request, code)
             cookies.clear_preauth(value)
             return value
         try:
             credentials = web.login(
                 challenge,
-                form["browser_invitation"].encode(),
+                invitation,
                 request_hash,
             )
         except WebAdminError:
             try:
                 web.login_retry_outcome(challenge.login_operation_id, request_hash)
             except WebAdminError as outcome:
-                value = error(outcome.code, 403)
+                value = login_error(request, outcome.code)
                 cookies.clear_preauth(value)
                 return value
-            value = error("browser_invitation_unavailable", 403)
+            value = login_error(request, "browser_invitation_unavailable")
             cookies.clear_preauth(value)
             return value
         value = apply_admin_security_headers(RedirectResponse("/admin/", status_code=303))

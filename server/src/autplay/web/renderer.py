@@ -29,8 +29,8 @@ STATIC_ASSET_DIGESTS: Final = {
     "admin-forms-v1.js": "c6a81cd6dcad1625a67c183681b85bcf37e98326e74aa85aa16e6b44c3a96b97",
     "admin-v1.css": "b3c13018b1db8ec4c083b6f708ce473b1bf18aec620f73df81f7cbfc27d6b9ec",
     "users-v1.css": "d62640916910f57d5a3ddd706cbe46b18fbfc885f3d4af0f8d3960bea15f4475",
-    "admin-v2.css": "e6b0033ff9e9aa8daeb5b3eb838425b53fe4d17e98efcde1d14ef99e7b03c636",
-    "passkeys-v1.js": "0e680bd5de574d07a0f728104ec11a962fdef5c0fc81e0849cf1ba5ed4acc2e5",
+    "admin-v2.css": "bfa4fd0b0bf1b40fc0a270c84ea215966de0ec4330499bc6be3c9c835c156bf8",
+    "passkeys-v1.js": "255da6abd9694ce4cd47bf7d63cc55a1a409f7ef3aa7c4245015711c037e05d7",
 }
 _MONTHS: Final = {
     "en": (
