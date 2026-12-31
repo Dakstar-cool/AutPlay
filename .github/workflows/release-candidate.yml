@@ -131,9 +131,9 @@ jobs:
           uv run --project server --frozen playwright install --with-deps chromium
           uv run --project tools/local_music_acquisition --frozen playwright install --with-deps firefox
 
-      - name: Install pinned ffmpeg and ffprobe
+      - name: Install pinned ffmpeg, ffprobe and fpcalc
         if: steps.master_ci.outputs.reuse != 'true'
-        run: bash scripts/install-ci-ffmpeg.sh
+        run: bash scripts/install-ci-ffmpeg.sh --with-fpcalc
 
       - name: Run canonical release host gate
         if: steps.master_ci.outputs.reuse != 'true'

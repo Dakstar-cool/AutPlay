@@ -4,6 +4,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import time
 import wave
 from pathlib import Path
 from typing import BinaryIO
@@ -13,6 +14,68 @@ import numpy as np
 _SECONDS = 120
 _RATE = 8000
 _LIMIT = _SECONDS * _RATE * 2
+
+
+def _archive_fingerprint(command: list[str], stream: BinaryIO) -> bytes:
+    env = {key: os.environ[key] for key in ("PATH", "SystemRoot") if key in os.environ}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    fpcalc = shutil.which("fpcalc")
+    if not fpcalc:
+        # Standalone installs can provide Chromaprint directly in FFmpeg.
+        result = subprocess.run(
+            [*command, "-f", "chromaprint", "-algorithm", "1", "-fp_format", "base64", "pipe:1"],
+            stdin=stream,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            creationflags=flags,
+            timeout=120,
+            check=False,
+        )
+        return result.stdout.strip() if not result.returncode else b""
+
+    # Sona's static FFmpeg has no Chromaprint muxer. Only decoded PCM goes to
+    # fpcalc, never the source path. A zero length reads past its 120s default.
+    deadline = time.monotonic() + 120
+    with subprocess.Popen(
+        [*command, "-f", "s16le", "pipe:1"],
+        stdin=stream,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        creationflags=flags,
+    ) as decoder:
+        try:
+            assert decoder.stdout is not None
+            with decoder.stdout:
+                result = subprocess.run(
+                    [
+                        fpcalc,
+                        "-format",
+                        "s16le",
+                        "-rate",
+                        "11025",
+                        "-channels",
+                        "1",
+                        "-length",
+                        "0",
+                        "-plain",
+                        "-",
+                    ],
+                    stdin=decoder.stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    creationflags=flags,
+                    timeout=max(0, deadline - time.monotonic()),
+                    check=False,
+                )
+            if result.returncode or decoder.wait(timeout=max(0, deadline - time.monotonic())):
+                return b""
+            return result.stdout.strip()
+        finally:
+            if decoder.poll() is None:
+                decoder.kill()
 
 
 def full_chromaprint(path: Path, digest: str) -> bytes | None:
@@ -27,7 +90,7 @@ def full_chromaprint(path: Path, digest: str) -> bytes | None:
             # A seekable descriptor lets FFmpeg handle MP4/M4A with a trailing
             # index while keeping filesystem paths and network protocols out.
             stream.seek(0)
-            result = subprocess.run(
+            payload = _archive_fingerprint(
                 [
                     executable,
                     "-nostdin",
@@ -48,28 +111,15 @@ def full_chromaprint(path: Path, digest: str) -> bytes | None:
                     "1",
                     "-ar",
                     "11025",
-                    "-f",
-                    "chromaprint",
-                    "-algorithm",
-                    "1",
-                    "-fp_format",
-                    "base64",
-                    "pipe:1",
                 ],
-                stdin=stream,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                env={key: os.environ[key] for key in ("PATH", "SystemRoot") if key in os.environ},
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                timeout=120,
-                check=False,
+                stream,
             )
-            if result.returncode or not 20 <= len(result.stdout) <= 262144:
+            if not 20 <= len(payload) <= 262144:
                 return None
             stream.seek(0)
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 return None
-            return result.stdout.strip()
+            return payload
     except OSError, subprocess.SubprocessError:
         return None
 

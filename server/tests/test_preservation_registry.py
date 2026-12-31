@@ -1,11 +1,13 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import wave
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import mutagen
@@ -43,6 +45,36 @@ def test_archival_decoder_seeks_to_tail_index_and_keeps_short_recordings(tmp_pat
     result = full_chromaprint(encoded, hashlib.sha256(raw).hexdigest())
     assert result and full_print(result, 25000) == result
     assert full_print(result, 26000) is None
+
+
+def test_archival_decoder_rejects_partial_pcm_after_a_late_error(tmp_path: Path) -> None:
+    source = tmp_path / "truncated.wav"
+    _signal(source, 100, seconds=25)
+    # Enough PCM remains for fpcalc to succeed even though FFmpeg fails at EOF.
+    truncated = source.read_bytes()[:-1000]
+    source.write_bytes(truncated)
+    assert full_chromaprint(source, hashlib.sha256(truncated).hexdigest()) is None
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_failed_fpcalc_stops_the_decoder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout: bool
+) -> None:
+    source = tmp_path / "input.wav"
+    _signal(source, 100)
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    process = MagicMock()
+    decoder = process.return_value.__enter__.return_value
+    decoder.poll.return_value = None
+    monkeypatch.setattr(subprocess, "Popen", process)
+    calculate = MagicMock(return_value=subprocess.CompletedProcess(["fpcalc"], 1, b"x" * 60))
+    if timeout:
+        calculate.side_effect = subprocess.TimeoutExpired("fpcalc", 120)
+    monkeypatch.setattr(subprocess, "run", calculate)
+    assert full_chromaprint(source, hashlib.sha256(source.read_bytes()).hexdigest()) is None
+    assert calculate.call_args.kwargs["stdin"] is decoder.stdout
+    decoder.kill.assert_called_once_with()
+    process.return_value.__exit__.assert_called_once()
 
 
 def test_decoded_signal_is_independent_of_tags_and_never_grants_rights(
