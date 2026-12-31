@@ -1,10 +1,14 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4, uuid7
 
 import pytest
 from autplay.adapters.external_collections import CollectionReader
 from autplay.adapters.postgresql.artist_onboarding import ArtistOnboarding
+from autplay.adapters.postgresql.artist_portrait_overrides import ArtistPortraitOverrides
+from autplay.adapters.postgresql.catalog_images import store_image
+from autplay.adapters.postgresql.enrichment import SqlAlchemyEnrichmentRuntime
+from autplay.adapters.postgresql.models.identity import ExternalReferenceRow, SourceProviderRow
 from autplay.adapters.postgresql.recommendations import SqlAlchemyRecommendationRuntime
 from autplay.adapters.postgresql.shared_catalog import enable_bridge_catalog
 from autplay.application.external_collections import ExternalCollections
@@ -16,6 +20,7 @@ from autplay.application.recommendations import (
 from autplay.domain.recommendations import RecommendationQuery, RecommendationSurface
 from sqlalchemy import text
 
+from .test_enrichment_runtime import _model, _report
 from .test_library_search import _track
 from .test_music_library import owner
 from .test_track_metadata import setup
@@ -238,6 +243,201 @@ def test_first_wave_from_import_and_explicit_artist(database_url: str) -> None:
         assert [row.recording_id for row in service.recommend(query).items] == [
             result.items[1].recording_id
         ]
+    finally:
+        engine.dispose()
+
+
+def test_new_listener_discovers_three_unseen_artists_from_published_tags(database_url: str) -> None:
+    engine, sessions, uploader, anchor_ref, _ = setup(database_url)
+    welcome = ArtistOnboarding(sessions)
+    listener = owner(sessions).user_id
+    try:
+        with sessions.begin() as session:
+            others = [
+                _track(session, uploader, title=f"Solo {n}", artist=f"Other {n}")[0]
+                for n in range(5)
+            ]
+        for ref in [anchor_ref, *others]:
+            publish_audio(sessions, uploader, ref)
+        with sessions.begin() as session:
+            session.execute(text("UPDATE catalog.recording SET identity_status='ACTIVE'"))
+            session.execute(
+                text(
+                    "UPDATE vault.recording_canonical_variant "
+                    "SET policy_version='acquisition-verified-upload-v1'"
+                )
+            )
+            assert enable_bridge_catalog(session) == 6
+            session.execute(
+                text("""
+                INSERT INTO library.track_metadata
+                    (user_track_ref_id,revision,generation,state,document,candidates)
+                SELECT u.user_track_ref_id,1,1,'READY',
+                    jsonb_build_object('fields',jsonb_build_object('genres',
+                        CASE WHEN u.user_track_ref_id=:anchor THEN '[" Rock ","rock",""]'::jsonb
+                             ELSE '["ROCK"]'::jsonb END),
+                        'provenance',jsonb_build_object('genres',jsonb_build_object(
+                            'source',CASE WHEN u.user_track_ref_id=:private THEN 'USER'
+                                ELSE 'EMBEDDED' END,
+                            'source_id','sha256:'||encode(o.sha256,'hex')))),
+                    '[]'::jsonb
+                FROM library.user_track_ref u
+                JOIN vault.recording_canonical_variant cv USING(recording_id)
+                JOIN vault.audio_variant v USING(audio_variant_id)
+                JOIN vault.vault_object o USING(vault_object_id)
+                WHERE u.user_id=:uploader
+                ON CONFLICT(user_track_ref_id) DO UPDATE SET document=EXCLUDED.document
+                """),
+                {"anchor": anchor_ref, "private": others[-1], "uploader": uploader.user_id},
+            )
+        roots = {card["name"]: UUID(card["id"]) for card in welcome.browse(listener, None, "", [])}
+        anchor = roots["Artist"]
+        private = roots["Other 4"]
+        first = welcome.browse(listener, anchor, "", [])
+        seen = [UUID(card["id"]) for card in first]
+        assert len(set(seen)) == 3 and not {anchor, private}.intersection(seen)
+        remaining = welcome.browse(listener, anchor, "", seen)
+        assert len(remaining) == 1
+        seen.append(UUID(remaining[0]["id"]))
+        assert set(seen) == set(roots.values()) - {anchor, private}
+        assert welcome.browse(listener, anchor, "", seen) == []
+        assert welcome.browse(uploader.user_id, anchor, "", seen)[0]["id"] == str(private)
+        with sessions.begin() as session:
+            session.execute(
+                text("""
+                UPDATE library.track_metadata SET document=jsonb_set(document,
+                    '{provenance,genres,source_id}','"wrong-variant"'::jsonb)
+                WHERE user_track_ref_id=:id
+                """),
+                {"id": anchor_ref},
+            )
+        assert welcome.browse(listener, anchor, "", []) == []
+    finally:
+        engine.dispose()
+
+
+def test_related_tags_require_active_model_and_playable_variant(database_url: str) -> None:
+    engine, sessions, listener, ref, _ = setup(database_url)
+    welcome = ArtistOnboarding(sessions)
+    runtime = SqlAlchemyEnrichmentRuntime(sessions)
+    try:
+        model, artifact, preprocessing = _model("related")
+        runtime.register(
+            model,
+            artifact_manifest=artifact,
+            preprocessing_manifest=preprocessing,
+            license_review_reference="review://p12/related",
+        )
+        with sessions.begin() as session:
+            other, _ = _track(session, listener, title="Solo", artist="Other")
+        variants = [publish_audio(sessions, listener, item) for item in (ref, other)]
+        with sessions.begin() as session:
+            session.execute(
+                text("""
+                WITH job AS (
+                    INSERT INTO jobs.job (job_type,schema_version)
+                    VALUES ('ml.audio-embedding',1) RETURNING job_id
+                )
+                INSERT INTO ml.recording_tag_set
+                    (recording_id,embedding_model_id,audio_variant_id,output_schema_version,
+                     tag_document,result_sha256,preprocessing_input_sha256,
+                     producing_job_id,producing_attempt_no)
+                SELECT recording_id,:model,audio_variant_id,1,
+                       '[{"key":"rock","score": 0.5},{"key":"invalid","score":"?"}]',
+                       :digest,:digest,job_id,1
+                FROM vault.audio_variant CROSS JOIN job WHERE audio_variant_id=ANY(:variants)
+                """),
+                {"model": model.embedding_model_id, "digest": bytes(32), "variants": variants},
+            )
+        uid = listener.user_id
+        anchor = UUID(welcome.browse(uid, None, "Artist", [])[0]["id"])
+        assert welcome.browse(uid, anchor, "", []) == []
+        report = runtime.save_benchmark(
+            model.embedding_model_id, _report(model, label="related"), decision="APPROVED"
+        )
+        runtime.activate(
+            task="AUDIO_EMBEDDING",
+            target_model_id=model.embedding_model_id,
+            benchmark_report_sha256=report,
+            rollback_until=datetime.now(UTC) + timedelta(days=7),
+        )
+        assert [card["name"] for card in welcome.browse(uid, anchor, "", [])] == ["Other"]
+        with sessions.begin() as session:
+            session.execute(
+                text("UPDATE vault.audio_variant SET deleted_at=now() WHERE audio_variant_id=:id"),
+                {"id": variants[1]},
+            )
+        assert welcome.browse(uid, None, "Other", [])
+        assert welcome.browse(uid, anchor, "", []) == []
+    finally:
+        engine.dispose()
+
+
+def test_choices_use_unique_mbid_and_only_named_public_portraits(database_url: str) -> None:
+    engine, sessions, uploader, ref, _ = setup(database_url)
+    welcome = ArtistOnboarding(sessions)
+    portraits = ArtistPortraitOverrides(sessions)
+    listener = owner(sessions).user_id
+    try:
+        publish_audio(sessions, uploader, ref)
+        artist = UUID(welcome.browse(uploader.user_id, None, "", [])[0]["id"])
+        mbid = uuid4()
+        photo = b"\xff\xd8\xffpublic-portrait"
+        with sessions.begin() as session:
+            provider = SourceProviderRow(
+                provider_key="musicbrainz",
+                display_name="MusicBrainz",
+                adapter_id="musicbrainz",
+                adapter_version="test",
+            )
+            session.add(provider)
+            session.flush()
+            session.add(
+                ExternalReferenceRow(
+                    provider_id=provider.provider_id,
+                    external_entity_type="ARTIST",
+                    external_id=str(mbid),
+                    market_scope="GLOBAL",
+                    artist_id=artist,
+                )
+            )
+            session.execute(
+                text("""
+                INSERT INTO library.track_metadata
+                    (user_track_ref_id,revision,generation,state,document,candidates)
+                VALUES (:id,1,1,'READY',jsonb_build_object('catalog_artist_image_v1',
+                    jsonb_build_object('provider','DEEZER','artist_id','42','name','Artist',
+                        'credit','Artist','sha256',CAST(:sha AS text))),'[]'::jsonb)
+                ON CONFLICT(user_track_ref_id) DO UPDATE SET document=EXCLUDED.document
+                """),
+                {"id": ref, "sha": store_image(session, photo)},
+            )
+        assert portraits.artwork(artist, False, include_catalog=True) is None
+        with sessions.begin() as session:
+            session.execute(text("UPDATE catalog.recording SET identity_status='ACTIVE'"))
+            session.execute(
+                text(
+                    "UPDATE vault.recording_canonical_variant "
+                    "SET policy_version='acquisition-verified-upload-v1'"
+                )
+            )
+            assert enable_bridge_catalog(session) == 1
+        cards = welcome.browse(listener, None, "", [])
+        assert cards[0]["id"] == str(artist) and cards[0]["artist_mbid"] == str(mbid)
+        welcome.finish(listener, [artist], require_minimum=True)
+        assert welcome.saved_artists(listener)[0]["artist_mbid"] == str(mbid)
+        assert portraits.artwork(artist, False) is None
+        assert portraits.artwork(artist, False, include_catalog=True) == photo
+        with sessions.begin() as session:
+            session.execute(
+                text("""
+                UPDATE library.track_metadata SET document=jsonb_set(document,
+                    '{catalog_artist_image_v1,name}','"Another"'::jsonb)
+                WHERE user_track_ref_id=:ref
+            """),
+                {"ref": ref},
+            )
+        assert portraits.artwork(artist, False, include_catalog=True) is None
     finally:
         engine.dispose()
 

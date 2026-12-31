@@ -13,8 +13,13 @@ from autplay.adapters.postgresql.listening_context import (
     GENERAL_LISTEN,
     ORGANIC_LISTEN,
 )
-from autplay.adapters.postgresql.shared_catalog import PUBLISHED_AUDIO, ensure_catalog_refs
+from autplay.adapters.postgresql.shared_catalog import (
+    OWNER_AUDIO,
+    PUBLISHED_AUDIO,
+    ensure_catalog_refs,
+)
 from autplay.adapters.postgresql.stage_credits import CATALOG_MEMBERS
+from autplay.application.release_track_credits import canonical_mbid
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 
 # Read only confirmed favorites from sources enabled for taste. Playlist rows,
@@ -100,24 +105,70 @@ visible AS (
 )
 """
 
+# For both discovery and the first Wave, another account's manual genres are private.
+# The caller supplies the visible recording IDs in genre_tracks.
+_RECORDING_GENRES = """
+, eligible_metadata AS MATERIALIZED (
+    SELECT selected.recording_id,m.document#>'{fields,genres}' AS genres
+    FROM genre_tracks selected
+    JOIN library.user_track_ref u
+      ON u.recording_id=selected.recording_id AND u.deleted_at IS NULL
+    JOIN library.track_metadata m USING(user_track_ref_id)
+    LEFT JOIN published_variants pub ON pub.recording_id=selected.recording_id
+    LEFT JOIN vault.audio_variant v ON v.audio_variant_id=pub.audio_variant_id
+    LEFT JOIN vault.vault_object o ON o.vault_object_id=v.vault_object_id
+    WHERE u.user_id=:owner OR (
+        (m.document#>>'{provenance,genres,source}'='EMBEDDED' AND
+         m.document#>>'{provenance,genres,source_id}'='sha256:'||encode(o.sha256,'hex'))
+        OR (m.document#>>'{provenance,genres,source}'='MUSICBRAINZ' AND EXISTS (
+            SELECT FROM vault.acquisition_record ac
+            WHERE ac.audio_variant_id=pub.audio_variant_id
+              AND ac.authorized_by_user_id=u.user_id)))
+), recording_labels AS (
+    SELECT DISTINCT recording_id,lower(trim(label)) AS genre
+    FROM eligible_metadata
+    CROSS JOIN LATERAL jsonb_array_elements_text(CASE
+        WHEN jsonb_typeof(genres)='array' THEN genres ELSE '[]'::jsonb END) label
+    WHERE length(trim(label)) BETWEEN 1 AND 100
+)
+"""
+
 # Collaborations, shared releases and independently generated recording tags.
-_RELATED = """
-, anchor AS (SELECT recording_id FROM credits WHERE artist_id=:parent),
+_RELATED = (
+    """
+, genre_tracks AS (SELECT DISTINCT recording_id FROM credits)
+"""
+    + _RECORDING_GENRES
+    + f"""
+, anchor AS (SELECT DISTINCT recording_id FROM credits WHERE artist_id=:parent),
 rel AS (SELECT DISTINCT m.release_id FROM catalog.release_track t
     JOIN catalog.medium m USING(medium_id)
-        JOIN anchor USING(recording_id) WHERE t.deleted_at IS NULL AND m.deleted_at IS NULL),
+    JOIN catalog.release r USING(release_id) JOIN anchor USING(recording_id)
+    WHERE t.deleted_at IS NULL AND m.deleted_at IS NULL AND r.deleted_at IS NULL),
+tag_variants AS (
+    SELECT recording_id,audio_variant_id FROM published_variants
+    UNION ALL SELECT recording_id,audio_variant_id FROM ({OWNER_AUDIO}) owned WHERE user_id=:owner
+),
 labels AS (
-    SELECT s.recording_id,lower(tag->>'key') AS name FROM ml.recording_tag_set s
-    CROSS JOIN LATERAL jsonb_array_elements(s.tag_document) tag
-    WHERE s.retired_at IS NULL AND (tag->>'score')::float>=0.5
-    UNION SELECT coalesce(ref.recording_id, link.source_recording_id), lower(genre)
+    SELECT recording_id,genre AS name FROM recording_labels
+    UNION SELECT s.recording_id,lower(trim(tag->>'key')) FROM ml.recording_tag_set s
+    JOIN tag_variants USING(recording_id,audio_variant_id)
+    JOIN ml.embedding_model model USING(embedding_model_id)
+    CROSS JOIN LATERAL jsonb_array_elements(CASE
+        WHEN jsonb_typeof(s.tag_document)='array' THEN s.tag_document ELSE '[]'::jsonb END) tag
+    WHERE model.status='ACTIVE' AND s.retired_at IS NULL AND s.output_schema_version=1
+      AND jsonb_typeof(tag->'score')='number' AND tag->'score'>='0.5'::jsonb
+      AND jsonb_typeof(tag->'key')='string'
+      AND length(trim(tag->>'key')) BETWEEN 1 AND 100
+    UNION SELECT link.source_recording_id,lower(trim(genre))
     FROM library.user_track_ref ref JOIN library.track_metadata m USING(user_track_ref_id)
-    LEFT JOIN playlist.imported_track_reference link USING(user_track_ref_id)
+    JOIN playlist.imported_track_reference link USING(user_track_ref_id)
     CROSS JOIN LATERAL jsonb_array_elements_text(CASE
         WHEN jsonb_typeof(m.document->'fields'->'genres')='array'
             THEN m.document->'fields'->'genres'
         ELSE '[]'::jsonb END) genre
-    WHERE ref.user_id=:owner AND ref.deleted_at IS NULL
+    WHERE ref.user_id=:owner AND ref.deleted_at IS NULL AND ref.recording_id IS NULL
+      AND length(trim(genre)) BETWEEN 1 AND 100
 ), tags AS (SELECT DISTINCT name FROM labels JOIN anchor USING(recording_id)),
 related AS (
     SELECT c.artist_id, 4 AS strength FROM credits c JOIN anchor USING(recording_id)
@@ -128,9 +179,42 @@ related AS (
         ON tags.name=labels.name
 )
 """
+)
 
 
 _MINIMUM_ARTISTS = 10
+
+
+def _artist_cards(session: Session, rows: Sequence[RowMapping]) -> list[dict[str, str]]:
+    # A card ID may be a credit or a synthetic favorite ID. Never send it to MusicBrainz.
+    if not rows:
+        return []
+    identities = {
+        artist: str(mbid)
+        for artist, value in session.execute(
+            text("""
+                SELECT a.artist_id,min(x.external_id)
+                FROM catalog.artist a JOIN identity.external_reference x USING(artist_id)
+                JOIN identity.source_provider p USING(provider_id)
+                WHERE a.artist_id=ANY(:ids) AND a.deleted_at IS NULL
+                  AND a.identity_status IN ('ACTIVE','PROVISIONAL')
+                  AND x.external_entity_type='ARTIST' AND x.market_scope='GLOBAL'
+                  AND x.deleted_at IS NULL AND p.provider_key='musicbrainz' AND p.deleted_at IS NULL
+                GROUP BY a.artist_id HAVING count(DISTINCT x.external_id)=1
+            """),
+            {"ids": [row["id"] for row in rows]},
+        )
+        if (mbid := canonical_mbid(value))
+    }
+    return [
+        {
+            "id": str(row["id"]),
+            "name": row["name"],
+            "track": row["track"],
+            **({"artist_mbid": identities[row["id"]]} if row["id"] in identities else {}),
+        }
+        for row in rows
+    ]
 
 
 class ArtistOnboardingStatus(TypedDict):
@@ -215,10 +299,10 @@ class ArtistOnboarding:
                     "parent": parent,
                     "query": query,
                     "seen": [*seen, *([parent] if parent else [])],
-                    "limit": 2 if related else 18,
+                    "limit": 3 if related else 18,
                 },
             )
-            return [{"id": str(r.id), "name": r.name, "track": r.track} for r in rows]
+            return _artist_cards(session, rows.mappings().all())
 
     def wheel_profile(self, owner: UUID) -> dict[str, dict[str, float]]:
         """One starting vote per chosen artist and confirmed favorite, split over known genres."""
@@ -260,30 +344,11 @@ class ArtistOnboarding:
         ), voted_tracks AS (
             SELECT DISTINCT artist_id,recording_id
             FROM artist_votes JOIN credits USING(artist_id)
-        ), eligible_metadata AS MATERIALIZED (
-            -- Verify provenance once per reference, before expanding genres or collaborations.
-            SELECT selected.recording_id,m.document#>'{fields,genres}' AS genres
-            FROM (SELECT DISTINCT recording_id FROM voted_tracks) selected
-            JOIN library.user_track_ref u
-              ON u.recording_id=selected.recording_id AND u.deleted_at IS NULL
-            JOIN library.track_metadata m USING(user_track_ref_id)
-            LEFT JOIN published_variants pub ON pub.recording_id=selected.recording_id
-            LEFT JOIN vault.audio_variant v ON v.audio_variant_id=pub.audio_variant_id
-            LEFT JOIN vault.vault_object o ON o.vault_object_id=v.vault_object_id
-            WHERE u.user_id=:owner OR (
-                (m.document#>>'{provenance,genres,source}'='EMBEDDED' AND
-                 m.document#>>'{provenance,genres,source_id}'='sha256:'||encode(o.sha256,'hex'))
-                OR (m.document#>>'{provenance,genres,source}'='MUSICBRAINZ' AND EXISTS (
-                    SELECT FROM vault.acquisition_record ac
-                    WHERE ac.audio_variant_id=pub.audio_variant_id
-                    AND ac.authorized_by_user_id=u.user_id)))
-        ), recording_labels AS (
-            SELECT DISTINCT recording_id,lower(trim(label)) AS genre
-            FROM eligible_metadata
-            CROSS JOIN LATERAL jsonb_array_elements_text(CASE
-                WHEN jsonb_typeof(genres)='array' THEN genres ELSE '[]'::jsonb END) label
-            WHERE length(trim(label)) BETWEEN 1 AND 100
-        ), artist_labels AS (
+        ), genre_tracks AS (SELECT DISTINCT recording_id FROM voted_tracks)
+        """
+            + _RECORDING_GENRES
+            + """
+        , artist_labels AS (
             SELECT artist_id,recording_id,genre FROM voted_tracks
             JOIN recording_labels USING(recording_id)
         ), track_shares AS (
@@ -335,7 +400,7 @@ class ArtistOnboarding:
                 ),
                 {"owner": owner},
             )
-            return [{"id": str(r.id), "name": r.name, "track": r.track} for r in rows]
+            return _artist_cards(session, rows.mappings().all())
 
     def finish(
         self,

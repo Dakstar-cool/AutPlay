@@ -198,8 +198,12 @@ def create_music_discovery_router(
             )
 
         @router.get("/artist-portraits/{artist_id}/image")
-        def chosen_portrait(artist_id: UUID, musicbrainz: bool = False) -> Response:
-            return uncached_image(portrait_store.artwork(artist_id, musicbrainz))
+        def chosen_portrait(
+            artist_id: UUID, musicbrainz: bool = False, include_catalog: bool = False
+        ) -> Response:
+            return uncached_image(
+                portrait_store.artwork(artist_id, musicbrainz, include_catalog=include_catalog)
+            )
 
         @router.get("/artist-portraits/{artist_id}/choices")
         def portrait_choices(

@@ -1,0 +1,73 @@
+{% macro source_date(value) %}
+  {% if value and 'T' in value %}{{ local_time(value) }}{% else %}{{ archive_text(value) }}{% endif %}
+{% endmacro %}
+{% macro provider(name) -%}
+  {% if name in ("local", "library", "upload") %}{{ archive_label(name) }}{% else %}{{ archive_provider(name) }}{% endif %}
+{%- endmacro %}
+
+{% if item.get("fingerprint_history") %}
+  <section class="archive-evidence archive-fingerprints" aria-labelledby="fingerprints-{{ item.index }}">
+    <h3 id="fingerprints-{{ item.index }}">{{ t("mpw_fingerprint_history") }}</h3>
+    <ol>
+      {% for sample in item.fingerprint_history %}
+        <li>
+          <div class="archive-evidence-heading">
+            <strong>{{ provider(sample.source) }} · {{ archive_text(sample.object_id) }}</strong>
+            {% if sample.changed %}<span class="pill pill-warn">{{ t("mpw_fingerprint_changed") }}</span>{% endif %}
+          </div>
+          <p>{% if sample.get("exported") %}{{ t("mpw_fingerprint_export") }} · {% endif %}{{ archive_text(sample.algorithm) }} · <code>{{ archive_text(sample.digest) }}</code></p>
+          <dl class="archive-facts">
+            <div><dt>{{ t("mpw_uploaded") }}</dt><dd>{{ source_date(sample.get('uploaded_at')) }}</dd></div>
+            <div><dt>{{ t("mpw_first_seen") }}</dt><dd>{{ local_time(sample.first_seen) }}</dd></div>
+            <div><dt>{{ t("mpw_last_seen") }}</dt><dd>{{ local_time(sample.last_seen) }}</dd></div>
+          </dl>
+        </li>
+      {% endfor %}
+    </ol>
+  </section>
+{% endif %}
+
+{% set origin = item.get("origin") %}
+{% if origin %}
+  <section class="archive-evidence archive-origins" aria-labelledby="origins-{{ item.index }}">
+    <h3 id="origins-{{ item.index }}">{{ t("mpw_source_search") }}</h3>
+    {% if origin.errors %}
+      <p class="archive-warning">{{ t("mpw_search_partial") }}{% for error in origin.errors %} · {{ provider(error) }}{% endfor %}</p>
+    {% endif %}
+    <p>{{ archive_label("search_" ~ origin.status) }}</p>
+    {% if origin.candidates %}
+      <ol>
+        {% for candidate in origin.candidates %}
+          {% set link = archive_source_link(candidate) %}
+          <li{% if candidate.selected %} class="archive-choice"{% endif %}>
+            <div class="archive-evidence-heading">
+              <strong>
+                {% if link %}<a href="{{ link }}" rel="noreferrer">{{ provider(candidate.source) }} · {{ archive_text(candidate.object_id) }}</a>
+                {% else %}{{ provider(candidate.source) }} · {{ archive_text(candidate.object_id) }}{% endif %}
+              </strong>
+              {% if candidate.get("official") %}<span class="pill">{{ t("mpw_official") }}</span>{% endif %}
+              {% if candidate.selected %}<span class="pill pill-active">{{ t("mpw_provisional" if origin.errors else "mpw_chosen") }}</span>{% endif %}
+            </div>
+            <p>{{ archive_text([candidate.get('artist'), candidate.title, candidate.get('version')]|select|list) }}</p>
+            <p class="{{ 'archive-warning' if candidate.match in ('conflict', 'uncertain') else 'archive-match' }}">{{ archive_label("match_" ~ candidate.match) }}</p>
+            <dl class="archive-facts">
+              <div><dt>{{ t("mpw_uploaded") }}</dt><dd>{{ source_date(candidate.get('uploaded_at')) }}</dd></div>
+              {% if candidate.get("created_at") %}
+                <div><dt>{{ t("mpw_object_created") }}</dt><dd>{{ source_date(candidate.created_at) }}</dd></div>
+              {% endif %}
+              {% if candidate.source == "soundcloud" and candidate.get("displayed_at") %}
+                <div><dt>{{ t("mpw_soundcloud_display_date") }}</dt><dd>{{ source_date(candidate.displayed_at) }}</dd></div>
+              {% endif %}
+              <div><dt>{{ t("mpw_published") }}</dt><dd>{{ source_date(candidate.get('published_at')) }}</dd></div>
+              <div><dt>{{ t("mpw_released") }}</dt><dd>{{ source_date(candidate.get('release_date')) }}</dd></div>
+            </dl>
+            {% if candidate.get("upload_basis") %}
+              <small><code>{{ archive_text(candidate.upload_basis) }}</code> · {{ t("mpw_video_upload_notice") }}</small>
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ol>
+      <small>{{ t("mpw_search_notice") }}</small>
+    {% endif %}
+  </section>
+{% endif %}

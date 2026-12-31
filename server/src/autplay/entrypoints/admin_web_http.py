@@ -399,6 +399,14 @@ def create_admin_web_router(
     def static_game_mode_script() -> Response:
         return javascript("game-mode-v1.js")
 
+    @router.get("/static/archive-v1.css")
+    def static_archive_stylesheet() -> Response:
+        return stylesheet("archive-v1.css")
+
+    @router.get("/static/archive-v1.js")
+    def static_archive_script() -> Response:
+        return javascript("archive-v1.js")
+
     @router.get("/static/game-mode-v1.css")
     def static_game_mode_stylesheet() -> Response:
         return stylesheet("game-mode-v1.css")

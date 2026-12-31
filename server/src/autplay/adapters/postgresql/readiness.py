@@ -15,7 +15,7 @@ from sqlalchemy.exc import (
     TimeoutError,
 )
 
-EXPECTED_MIGRATION_HEAD: Final = "0103_admin_access"
+EXPECTED_MIGRATION_HEAD: Final = "0107_preservation_copy"
 
 
 @dataclass(frozen=True, slots=True)

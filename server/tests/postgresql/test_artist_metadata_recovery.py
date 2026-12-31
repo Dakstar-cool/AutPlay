@@ -123,10 +123,12 @@ def test_cold_artist_page_contention_is_retryable_then_recovers(
         )
         if lookup:
             path = f"{ROOT}/artist-identity?name={NAME}"
+            expected_code = "music_discovery_unavailable"
             params = urlencode({"query": f'artist:"{NAME}"', "limit": 50, "fmt": "json"})
             key = "musicbrainz:query-v1:artist-name:" + hashlib.sha256(params.encode()).hexdigest()
         else:
             path = f"{ROOT}/artists/{artist}/overview"
+            expected_code = "music_discovery_busy"
             key = f"musicbrainz:artist-overview-v1:{artist}"
         errors = _database_errors(engine)
         with _client(actor, service, follows) as client:
@@ -137,7 +139,7 @@ def test_cold_artist_page_contention_is_retryable_then_recovers(
                 assert errors == [(request_id, "57014" if runtime else "55P03")]
                 assert failed.status_code == 503, failed.json()
                 error = failed.json()["error"]
-                assert error["retryable"] and error["code"] == "music_discovery_unavailable"
+                assert error["retryable"] and error["code"] == expected_code
                 assert error["request_id"] == failed.headers["X-Request-ID"] == request_id
                 assert int(failed.headers["Retry-After"]) > 0
                 assert cache.saved(key) is None

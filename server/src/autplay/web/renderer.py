@@ -14,6 +14,8 @@ from markupsafe import Markup
 
 SUPPORTED_LOCALES: Final = ("en", "ru")
 STATIC_ASSET_DIGESTS: Final = {
+    "archive-v1.css": "03a60e6a1518514d5f0580987db45de45430b35da73a6f7e5719e43aa615de56",
+    "archive-v1.js": "453d4a7dcc2edac84a9e4803a585d680252365854623bcbf8278fd0d0ef1aab7",
     "game-mode-v1.css": "4b2fc0bace02050d4680d16fb5b8bac1547f6bc30404a49159cae534f7155e8a",
     "game-mode-v1.js": "a4b35fa69c328a46885609edf5570513954bffaf97ecba0b925350778896dd9c",
     "dispatch-status-v1.js": "8354a19c5be3b0a19e91bd2ca4c0c1fc3816ddddc2cdc75057ec3200963912dd",
@@ -119,6 +121,11 @@ class AdminTemplateRenderer:
                 raise ValueError("unknown admin translation key") from error
 
         values: dict[str, object] = {
+            # Never render an unrecognized source or job error verbatim.
+            "archive_label": lambda code: catalog.get(
+                "mpw_code_" + str(code).lower().removeprefix("preservation."),
+                catalog["mpw_unknown"],
+            ),
             "locale": selected,
             "other_locale": "ru" if selected == "en" else "en",
             "t": translate,

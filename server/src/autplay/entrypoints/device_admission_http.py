@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
 from typing import Final
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 from starlette.responses import JSONResponse
 
 from autplay.application.profile_pairing import ProfilePairingService
@@ -16,6 +15,7 @@ from autplay.domain.profile_pairing import ProfilePairingError
 from autplay.runtime.http import ApiError
 
 _NO_STORE: Final = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+_INSTANT = TypeAdapter(AwareDatetime)
 
 
 class AdmissionRequest(BaseModel):
@@ -33,7 +33,18 @@ class AdmissionRequest(BaseModel):
     device_model_hint: str | None = Field(default=None, max_length=96)
     platform: str = Field(pattern="^ANDROID$")
     app_version: str = Field(min_length=1, max_length=32)
-    requested_at: datetime
+    requested_at: str = Field(
+        pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$",
+        json_schema_extra={"format": "date-time"},
+    )
+
+    @field_validator("requested_at")
+    @classmethod
+    def preserve_signed_time(cls, value: str) -> str:
+        # Instant.toString() can emit 0, 3, 6 or 9 fractional digits. Reformatting
+        # changes the signed document, its replay identity and the recovery hash.
+        _INSTANT.validate_python(value)
+        return value
 
 
 class AdmissionPoll(BaseModel):

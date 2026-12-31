@@ -77,7 +77,9 @@ class MusicDiscoveryService:
         self.read_public = read_public
         self.discogs_search = discogs_search
         self.release_index = release_index
-        self._artwork_prefetch_slots = BoundedSemaphore(1)
+        # Artwork, stale overviews and linked releases all use the same two
+        # catalogue HTTP slots. Keep one available for a cold or interactive read.
+        self._background_slot = BoundedSemaphore(1)
 
     def _image(self, principal: Principal, url: str) -> bytes | None:
         assert self.read_public is not None
@@ -210,10 +212,16 @@ class MusicDiscoveryService:
         assert kind == "release" and isinstance(identity, UUID)
         return release_artwork_key(identity), lambda: self.release_cover(principal, identity)
 
-    def _prefetch_artwork(self, jobs: list[Callable[[], bytes]]) -> None:
-        if not self._artwork_prefetch_slots.acquire(blocking=False):
+    def _run_background(self, task: Callable[[], None]) -> None:
+        if not self._background_slot.acquire(blocking=False):
             return
         try:
+            task()
+        finally:
+            self._background_slot.release()
+
+    def _prefetch_artwork(self, jobs: list[Callable[[], bytes]]) -> None:
+        def fetch() -> None:
             for job in jobs:
                 try:
                     job()
@@ -223,8 +231,8 @@ class MusicDiscoveryService:
                 except Exception:
                     logging.getLogger(__name__).warning("Catalog artwork prefetch failed")
                     return
-        finally:
-            self._artwork_prefetch_slots.release()
+
+        self._run_background(fetch)
 
     def deferred_artwork(
         self,
@@ -595,9 +603,9 @@ class MusicDiscoveryService:
                 value = view.get(key_name)
                 if isinstance(value, dict) and isinstance(value.get("items"), list):
                     rows.extend(value["items"])
-            self._observe_cards(principal, rows, schedule)
             if due and cache is not None:
-                schedule(update_saved)
+                schedule(lambda: self._run_background(update_saved))
+            self._observe_cards(principal, rows, schedule)
             if self.release_index is not None and self.read_public is not None:
                 try:
                     view.update(
@@ -609,6 +617,7 @@ class MusicDiscoveryService:
                                 f"https://musicbrainz.org/ws/2/artist/{artist}?inc=url-rels&fmt=json",
                             ),
                             schedule,
+                            background_slot=self._background_slot,
                         )
                     )
                 except Exception:
@@ -626,7 +635,9 @@ class MusicDiscoveryService:
             }
         except MetadataProviderError as exc:
             raise MusicError(
-                "music_discovery_unavailable",
+                "music_discovery_busy"
+                if exc.code == "metadata_provider_busy"
+                else "music_discovery_unavailable",
                 "Artist overview is unavailable.",
                 503,
                 retryable=exc.retryable,

@@ -182,7 +182,9 @@ def test_lookup_failure_does_not_discard_another_match_or_turn_failure_into_miss
         _choose(error)
 
 
-@pytest.mark.parametrize("route", ["search", "proxy", "direct", "protected", "catalogue"])
+@pytest.mark.parametrize(
+    "route", ["search", "proxy", "direct", "protected", "catalogue", "changed_publication"]
+)
 def test_single_download_uses_real_audio_selection_or_pinned_url(
     route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -229,6 +231,10 @@ def test_single_download_uses_real_audio_selection_or_pinned_url(
         assert not ydl.params["skip_download"]
         assert download and ydl.params["format"].startswith("bestaudio")
         downloads.append((info["id"], info["abr"]))
+        if route == "changed_publication":
+            # The processor can modify the original dictionary in place.
+            info["id"] = "99999999999"
+            return info
         if route == "catalogue":
             return info | {"mb_recording_id": _OTHER}
         raise DownloadError("offline test boundary")
@@ -256,6 +262,9 @@ def test_single_download_uses_real_audio_selection_or_pinned_url(
     if route == "catalogue":
         assert downloads == [("00000000002", 160)]
         assert result == {"status": "miss", "code": "exact_match_not_found"}
+        return
+    if route == "changed_publication":
+        assert result == {"status": "failed", "code": "download_result_invalid"}
         return
     assert result == {"status": "failed", "code": "download_failed"}
     assert downloads == [

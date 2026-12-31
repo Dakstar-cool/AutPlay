@@ -194,6 +194,30 @@ def test_native_evidence_survives_atomic_receipt_restart_without_redownload(tmp_
     assert "source_metadata" not in json.dumps(first)
 
 
+@pytest.mark.parametrize(
+    "name,source_id,provider",
+    [("yt_dlp", "_AbCdEF12-3", "YOUTUBE"), ("soundcloud", 123456789, "SOUNDCLOUD")],
+)
+def test_archived_publication_bound_to_exact_file_without_optional_tags(
+    tmp_path, audio, name, source_id, provider
+):
+    root, output = setup_queue(tmp_path)
+    service = Provider(audio)
+    service.name = name
+    service.source_metadata = native_metadata(name, source_id, {})
+    assert queue.run_queue(root, providers=(service,))["downloaded"] == 1
+    path = next(output.glob("tracks/*/receipt.json"))
+    receipt = read_json(path)
+    assert receipt["provider"] == name
+    assert receipt["source_metadata"]["provider"] == provider
+    assert receipt["source_metadata"]["source_id"] == str(source_id)
+    assert receipt["sha256"] == hashlib.sha256(audio).hexdigest()
+    assert receipt["bytes"] == len(audio)
+    assert queue.run_queue(root, providers=(service,))["downloaded"] == 1
+    assert service.calls == 1
+    assert read_json(path) == receipt
+
+
 def test_invalid_optional_evidence_never_consumes_audio_retry(tmp_path, audio):
     root, output = setup_queue(tmp_path)
     provider = Provider(audio)

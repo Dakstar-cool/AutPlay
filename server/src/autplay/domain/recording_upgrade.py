@@ -41,7 +41,7 @@ def _packed(data: bytes, width: int) -> Iterator[int]:
             bits -= width
 
 
-def _words(payload: bytes) -> list[int]:
+def decode_chromaprint(payload: bytes) -> list[int]:
     """Decode bounded Chromaprint algorithm 1 values stored by fpcalc and FFmpeg.
 
     Wire format: https://github.com/acoustid/chromaprint/blob/master/src/fingerprint_decompressor.cpp
@@ -50,11 +50,16 @@ def _words(payload: bytes) -> list[int]:
         raise ValueError
     data = base64.b64decode(payload + b"=" * (-len(payload) % 4), altchars=b"-_", validate=True)
     count = int.from_bytes(data[1:4], "big")
-    if data[0] != 1 or not 320 <= count <= 60_000:
+    if data[0] != 1 or not 1 <= count <= 60_000:
         raise ValueError
-    decode = _decode_words or _decode_python
-    result = decode(data[4:], count)
-    if len(set(result)) < 100:
+    # The native matcher only accepts clips long enough for playback selection.
+    decode = (_decode_words if count >= 320 else None) or _decode_python
+    return decode(data[4:], count)
+
+
+def _words(payload: bytes) -> list[int]:
+    result = decode_chromaprint(payload)
+    if len(result) < 320 or len(set(result)) < 100:
         raise ValueError
     return result
 

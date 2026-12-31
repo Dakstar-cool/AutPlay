@@ -1,0 +1,92 @@
+<section class="acquisition-card" id="preservation" aria-labelledby="archive-title">
+  <div class="archive-heading">
+    <div><h2 id="archive-title">{{ t("mpw_title") }}</h2><small>Music Preservation Watcher</small></div>
+    {% if not preservation or preservation[0].finished_at %}
+    <form method="post" action="/admin/acquisition/preservation/scan?lang={{ locale }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="operation_id" value="{{ scan_operation_id }}">
+      <button type="submit" class="secondary compact-button">{{ t("mpw_scan") }}</button>
+    </form>
+    {% endif %}
+  </div>
+  {% if archive is defined %}
+    <nav class="archive-menu" aria-label="{{ t('mpw_title') }}">
+      {% for tab in ("overview", "changes", "versions", "copies", "review", "services") if tab != "copies" or archive.copies is defined %}
+        <a href="#archive-{{ tab }}">{{ t('mpw_' ~ tab) }}{% if tab == 'review' %} · {{ archive_review|length }}{% endif %}</a>
+      {% endfor %}
+    </nav>
+    {% include "archive_views.html" %}
+    {% if archive.copies is defined %}
+      {% include "archive_copies.html" %}
+    {% endif %}
+  {% endif %}
+  <section id="archive-overview" data-archive-panel aria-label="{{ t('mpw_overview') }}">
+  {% if archive is defined %}
+    <dl class="archive-counts archive-summary">
+      <div><dt>{{ t("mpw_tracked") }}</dt><dd>{{ format_count(archive.versions|rejectattr("status", "eq", "removed")|list|length) }}</dd></div>
+      <div><dt>{{ t("mpw_protected") }}</dt><dd>{{ format_count(archive_protected) }}</dd></div>
+      <div><dt>{{ t("mpw_review") }}</dt><dd>{{ format_count(archive_review|length) }}</dd></div>
+    </dl>
+    <dl class="archive-facts">
+      <div><dt>{{ t("mpw_mode") }}</dt><dd>{{ archive_label(archive.mode) }}</dd></div>
+      <div><dt>{{ t("mpw_full_date") }}</dt><dd>{{ local_time(archive.last_full) }}</dd></div>
+      <div><dt>{{ t("mpw_partial_date") }}</dt><dd>{{ local_time(archive.last_partial) }}</dd></div>
+    </dl>
+    {% set source_errors = archive.sources|selectattr("error")|list|length %}
+    {% if source_errors or archive_job_errors or archive.worker == 'offline' or archive.registry != 'ok' %}
+      <div class="archive-actions">
+        {% if archive.registry != 'ok' %}<span class="pill pill-warn">{{ archive_label(archive.registry) }}</span>{% endif %}
+        {% if archive.worker == 'offline' %}<span class="pill pill-warn">{{ t("mpw_worker") }} · {{ archive_label(archive.worker) }}</span>{% endif %}
+        <a href="#archive-services">{{ t("mpw_source_errors") }} · {{ source_errors }} / {{ t("mpw_error") }} · {{ archive_job_errors }}</a>
+      </div>
+    {% endif %}
+    <h3>{{ t("mpw_runs") }}</h3>
+  {% endif %}
+  {% for run in preservation %}
+    {% set failures = run.sources.items()|rejectattr("1", "eq", "ok")|list if run.finished_at else [] %}
+    <details class="archive-run">
+      <summary>
+        {{ local_time(run.requested_at) }}
+        <span class="pill pill-{{ 'warn' if failures else 'good' if run.finished_at else 'active' }}">
+          {{ t("mpw_partial" if failures else "mpw_finished" if run.finished_at else "mpw_waiting") }}
+        </span>
+        {% if run.finished_at %}
+          <span>{{ t("mpw_new") }} · {{ run.counts.get("new", 0) }}</span>
+          <span>{{ t("mpw_downloaded") }} · {{ run.counts.get("downloaded", 0) }}</span>
+        {% endif %}
+      </summary>
+      {% if run.finished_at %}
+        {% for name, result in failures %}
+          <p class="archive-warning">{{ t("mpw_source_error") }} · {{ archive_text(name) }} · {{ archive_label(result) }}</p>
+        {% endfor %}
+        <dl class="archive-counts">
+          <div><dt>{{ t("mpw_sources_ok") }}</dt><dd>{{ run.sources|length - failures|length }} / {{ run.sources|length }}</dd></div>
+          {% for key in ("queued", "pending", "present", "unavailable", "review", "error") %}
+            <div><dt>{{ t("mpw_" ~ key) }}</dt><dd>{{ run.counts.get(key, 0) }}</dd></div>
+          {% endfor %}
+        </dl>
+        <ul class="archive-cases">
+          {% for case, outcome, error in run.details %}
+            <li>
+              {% set link = archive_evidence(case.get('url')) %}
+              <strong>{% if link %}<a href="{{ link }}" rel="noreferrer">{% endif %}{{ archive_text(case.artist) }} {{ archive_text(case.title) }}{% if link %}</a>{% endif %}</strong>
+              <span class="pill">{{ t("mpw_" ~ outcome) if outcome in ("queued","pending","present","unavailable","review","error","downloaded") else archive_label(outcome) }}</span>
+              {% if error %}{{ archive_label(error) }}{% endif %}
+              {% set connected = case.get("source") in ("local", "library") %}
+              {% set scope = archive_label(case.source) if connected else case.scope %}
+              {% set reason = archive_label(case.reason) if connected else case.reason %}
+              <p>{{ archive_text([case.version, scope, case.date, reason]|select|list) }}</p>
+              <small>
+                {% if case.confidence in ("confirmed", "review") and case.confidence != outcome %}{{ t("mpw_" ~ case.confidence) }} · {% endif %}
+                {{ t("mpw_first_seen") }} {{ local_time(case.first_seen) }}
+                {% if case.get("listing") in ("listed", "absent") %} · {{ t("mpw_" ~ case.listing) }}{% endif %}
+                {% if case.observed is defined and not case.observed %} · {{ t("mpw_previous") }}{% endif %}
+              </small>
+            </li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+    </details>
+  {% else %}<p>{{ t("mpw_empty") }}</p>{% endfor %}
+  </section>
+</section>

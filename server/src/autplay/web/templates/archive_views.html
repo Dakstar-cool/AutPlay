@@ -1,0 +1,187 @@
+{% macro operation() %}
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="operation_id" value="{{ archive_operation() }}">
+{% endmacro %}
+{% macro identity(row) %}
+  <strong>{% if row.artist %}{{ archive_text(row.artist) }} — {% endif %}{{ archive_text(row.title) }}</strong>
+  {% if row.version %}<span>{{ archive_text(row.version) }}</span>{% endif %}
+{% endmacro %}
+{% macro status(item) %}
+  <span class="pill pill-{{ 'good' if item.status in ('verified', 'restored') else 'bad' if item.status == 'corrupt' else 'active' if item.status == 'in_vault' else 'warn' }}">{{ archive_label("backup" if item.status == "restored" else item.status) }}</span>
+{% endmacro %}
+{% macro job_link(item) %}
+  {% if item.job_id %}<a href="#archive-job-{{ item.job_id }}">{{ t("mpw_job") }} · {{ archive_label(item.job_state) }}</a>{% endif %}
+{% endmacro %}
+{% macro decision_fields(item) %}
+  {{ operation() }}
+  <input type="hidden" name="event" value="{{ item.event }}">
+  <input type="hidden" name="revision" value="{{ item.revision }}">
+  <label>{{ t("mpw_basis") }} <input name="basis" maxlength="240" required autocomplete="off"></label>
+  <small>{{ t("mpw_review_hint") }}</small>
+{% endmacro %}
+
+<section id="archive-changes" data-archive-panel aria-label="{{ t('mpw_changes') }}">
+  <div class="archive-filters" hidden>
+    {% for key in ('artist', 'version', 'region', 'source', 'change', 'date') %}
+      <label>{{ t('acquisition_source' if key == 'source' else 'mpw_' ~ key) }}
+        {% if key == 'change' %}
+          <select data-archive-filter="{{ key }}"><option value="" selected>—</option>
+            {% for change in archive.changes|map(attribute='change')|unique|sort %}
+              <option value="{{ change }}">{{ archive_label(change) }}</option>
+            {% endfor %}
+          </select>
+        {% else %}
+          <input type="{{ 'date' if key == 'date' else 'search' }}" data-archive-filter="{{ key }}" autocomplete="off">
+        {% endif %}
+      </label>
+    {% endfor %}
+    <button class="secondary compact-button" type="button" data-archive-reset>{{ t("mpw_reset") }}</button>
+    <output>{{ t("mpw_matches") }} · <span>{{ archive.changes|length }}</span></output>
+  </div>
+  {% for historical in (false, true) %}
+    <h3>{{ t("mpw_history" if historical else "mpw_updates") }}</h3>
+    <ul class="archive-cases">
+      {% for row in archive.changes if row.historical == historical %}
+        {% set item = archive_files.get((row.event, row.sha256)) if row.get('sha256') else archive_versions.get(row.event) %}
+        <li data-archive-change data-artist="{{ archive_text(row.artist) }}" data-version="{{ archive_text(row.version) }}"
+            data-region="{{ archive_text(row.region) }}" data-source="{{ archive_text(row.sources) }}"
+            data-change="{{ row.change }}" data-date="{{ row.date }}">
+          {{ identity(row) }} <span class="pill pill-active">{{ archive_label(row.change) }}</span>
+          <p>{{ archive_text(row.sources) }} · {{ archive_text(row.region) }} · {{ archive_text(row.date) }}</p>
+          <small>{{ t("mpw_first_seen") }} {{ local_time(row.first_seen) }} · {{ t("mpw_last_seen") }} {{ local_time(row.last_seen) }}</small>
+          <div class="archive-actions">
+            {% for url in row.evidence if archive_evidence(url) %}<a href="{{ archive_evidence(url) }}" rel="noreferrer">{{ t("mpw_proof") }} {{ loop.index }}</a>{% endfor %}
+            {% if item %}<a href="#archive-version-{{ item.index }}">{{ t("mpw_compare") }}</a>{{ job_link(item) }}{% endif %}
+          </div>
+        </li>
+      {% endfor %}
+      <li data-archive-empty{% if archive.changes|selectattr('historical', 'eq', historical)|list %} hidden{% endif %}>{{ t("mpw_matches") }} · 0</li>
+    </ul>
+  {% endfor %}
+</section>
+
+<section id="archive-versions" data-archive-panel aria-label="{{ t('mpw_versions') }}">
+  {% for item in archive.versions %}
+    <details class="archive-version" id="archive-version-{{ item.index }}">
+      <summary>
+        {{ identity(item) }} {{ status(item) }}
+        {% if item.get("audio_changed") %}<span class="pill pill-warn">{{ t("mpw_fingerprint_alert") }}</span>{% endif %}
+      </summary>
+      {% if item.get("audio_changed") %}
+        <p class="archive-audio-warning">{{ t("mpw_fingerprint_warning") }}</p>
+      {% endif %}
+      <dl class="archive-facts">
+        <div><dt>{{ t("mpw_origin") }}</dt><dd>{{ archive_label(item.metadata.get('provenance') or item.source) }}</dd></div>
+        <div><dt>{{ t("mpw_expires_at") }}</dt><dd>{{ local_time(item.metadata.get("expires_at")) }}</dd></div>
+        <div><dt>{{ t("mpw_object") }}</dt><dd>{{ archive_text(item.object_id) }}</dd></div>
+        <div><dt>{{ t("mpw_verified_at") }}</dt><dd>{{ local_time(item.verified_at) }}</dd></div>
+        <div><dt>{{ t("mpw_restored_at") }}</dt><dd>{{ local_time(item.restored_at) }}</dd></div>
+      </dl>
+      {% if item.reason %}<p class="archive-warning">{{ archive_label(item.reason) }}</p>{% endif %}
+      {% include "archive_evidence.html" %}
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th scope="col">{{ t("mpw_property") }}</th><th scope="col">{{ t("mpw_reference") }}</th><th scope="col">{{ t("mpw_observed") }}</th></tr></thead>
+          <tbody>
+            {% for field, expected, actual, mismatch in item.fields %}
+              <tr>
+                <td data-label="{{ t('mpw_property') }}">{{ t("mpw_title_track" if field == "title" else "mpw_" ~ field) }}
+                  {% if mismatch %}<span class="pill pill-warn">{{ t("mpw_mismatch") }}</span>{% endif %}
+                </td>
+                <td data-label="{{ t('mpw_reference') }}">{{ expected }}</td>
+                <td data-label="{{ t('mpw_observed') }}">{{ actual }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {{ job_link(item) }}
+      {% for candidate in item.metadata.get('candidate_events', []) if candidate in archive_versions %}
+        {% set other = archive_versions[candidate] %}
+        <p><a href="#archive-version-{{ other.index }}">{{ t("mpw_compare") }} · {{ identity(other) }}</a></p>
+      {% endfor %}
+      {% if item.decision %}<p>{{ t("mpw_decision") }} · {{ archive_label(item.decision) }} · {{ archive_text(item.basis) }}</p>{% endif %}
+      {% if item.needs_review %}
+        <form class="archive-decision" method="post" action="/admin/acquisition/preservation/review?lang={{ locale }}">
+          {{ decision_fields(item) }}
+          <div class="archive-actions">
+            <button type="submit" name="decision" value="confirm">{{ t("mpw_approve") }}</button>
+            <button type="submit" name="decision" value="reject" class="secondary">{{ t("mpw_decline") }}</button>
+          </div>
+        </form>
+      {% endif %}
+      {% if item.status != 'removed' %}
+        <details class="queue-dismiss">
+          <summary>{{ t("mpw_remove") }}</summary>
+          <form method="post" class="archive-decision" action="/admin/acquisition/preservation/remove?lang={{ locale }}">
+            <p>{{ t("mpw_remove_hint") }}</p>
+            {{ decision_fields(item) }}
+            <label><input type="checkbox" required name="confirm" value="yes"> {{ t("mpw_remove_yes") }}</label>
+            <button type="submit" name="decision" value="remove">{{ t("mpw_remove") }}</button>
+          </form>
+        </details>
+      {% endif %}
+    </details>
+  {% else %}<p>{{ t("mpw_empty_versions") }}</p>{% endfor %}
+</section>
+
+<section id="archive-review" data-archive-panel aria-label="{{ t('mpw_review') }}">
+  {% if archive_review %}
+    <div class="archive-actions">
+      {% if not preservation or preservation[0].finished_at %}
+        <form method="post" action="/admin/acquisition/preservation/scan?lang={{ locale }}">
+          {{ operation() }}<button type="submit" class="secondary compact-button">{{ t("mpw_rescan") }}</button>
+        </form>
+        <small>{{ t("mpw_rescan_hint") }}</small>
+      {% else %}<p>{{ t("mpw_waiting") }}</p>{% endif %}
+    </div>
+  {% endif %}
+  <ul class="archive-cases">
+    {% for item in archive_review %}
+      <li>
+        {{ identity(item) }}
+        {% if item.get("audio_changed") %}<p class="archive-warning">{{ t("mpw_fingerprint_alert") }}</p>{% endif %}
+        {% if item.reason or item.error_code %}<p class="archive-warning">{{ archive_label(item.reason or item.error_code) }}</p>{% endif %}
+        <div class="archive-actions"><a href="#archive-version-{{ item.index }}">{{ t("mpw_compare") }}</a>{{ job_link(item) }}</div>
+      </li>
+    {% else %}<li>{{ t("mpw_empty_review") }}</li>{% endfor %}
+  </ul>
+</section>
+
+<section id="archive-services" data-archive-panel aria-label="{{ t('mpw_services') }}">
+  <dl class="archive-counts">
+    <div><dt>{{ t("mpw_registry") }}</dt><dd>{{ archive_label(archive.registry) }}</dd></div>
+    <div><dt>{{ t("mpw_worker") }}</dt><dd>{{ archive_label(archive.worker) }}</dd></div>
+    <div><dt>{{ t("mpw_source_errors") }}</dt><dd>{{ archive.sources|selectattr("error")|list|length }}</dd></div>
+    <div><dt>{{ t("mpw_error") }}</dt><dd>{{ archive_job_errors }}</dd></div>
+  </dl>
+  <h3>{{ t("mpw_service_sources") }}</h3>
+  <ul class="archive-cases">
+    {% for row in archive.sources %}
+      <li>
+        <div class="archive-heading">
+          <strong>{{ archive_text(row.source) }}</strong>
+          {% if row.error %}<span class="pill pill-warn">{{ archive_label(row.error) }}</span>{% endif %}
+          {% if archive_text(row.source) != "—" %}
+            <form method="post" action="/admin/acquisition/preservation/source?lang={{ locale }}">
+              {{ operation() }}<input type="hidden" name="source" value="{{ row.source }}">
+              <button type="submit" class="secondary compact-button">{{ t("mpw_rescan") }}</button>
+            </form>
+          {% endif %}
+        </div>
+        <small>{{ t("mpw_last_success") }} {{ local_time(row.last_success) }} · {{ t("mpw_attempts") }} {{ row.attempts }} · {{ t("mpw_retry_at") }} {{ local_time(row.next_attempt) }}</small>
+      </li>
+    {% else %}<li>{{ t("mpw_empty_sources") }}</li>{% endfor %}
+  </ul>
+  <h3>{{ t("acquisition_queue") }}</h3>
+  <ul class="archive-cases">
+    {% for item in archive_jobs %}
+      <li id="archive-job-{{ item.job_id }}" tabindex="-1">
+        {{ identity(item) }}
+        <p>{{ t("mpw_job") }} · {{ item.job_id }} · {{ archive_label(item.job_state) }}</p>
+        <p>{{ t("mpw_result") }} {{ status(item) }} {% if item.error_code %}{{ archive_label(item.error_code) }}{% endif %}</p>
+        <a href="#archive-version-{{ item.index }}">{{ t("mpw_compare") }}</a>
+      </li>
+    {% else %}<li>{{ t("mpw_empty_jobs") }}</li>{% endfor %}
+  </ul>
+</section>

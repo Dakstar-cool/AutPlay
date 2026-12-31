@@ -8,9 +8,75 @@ import pytest
 from local_music_acquisition.source_metadata import (
     MAX_EVIDENCE_BYTES,
     bounded_source_metadata,
+    confirmed_publication,
     native_metadata,
     yt_dlp_metadata,
 )
+
+
+@pytest.mark.parametrize(
+    "provider,identifier",
+    [("yt_dlp", "-123456789_"), ("yt_dlp", "_123456789-"), ("soundcloud", 123456)],
+)
+def test_publication_id_survives_without_tags_and_with_oversized_extras(provider, identifier):
+    minimal = yt_dlp_metadata({"id": identifier}, provider=provider)
+    assert minimal == {
+        "schema_version": 1,
+        "provider": "SOUNDCLOUD" if provider == "soundcloud" else "YOUTUBE",
+        "source_id": str(identifier),
+        "fields": {},
+        "artwork": [],
+        "external_ids": {},
+    }
+    host = "i1.sndcdn.com" if provider == "soundcloud" else "i.ytimg.com"
+    result = yt_dlp_metadata(
+        {
+            "id": identifier,
+            "artist": "Performer",
+            "track": "Song",
+            "album": "界" * 500,
+            "album_artist": "界" * 500,
+            "composer": "界" * 500,
+            "genres": ["界" * 99 + str(n) for n in range(10)],
+            "thumbnails": [{"url": f"https://{host}/" + "界" * 930}] * 4,
+        },
+        provider=provider,
+    )
+    assert result["source_id"] == str(identifier)
+    assert result["fields"]["title"] == "Song"
+    assert result["artwork"] == []
+    assert bounded_source_metadata(result, provider=provider) == result
+    assert len(json.dumps(result, ensure_ascii=False).encode()) <= MAX_EVIDENCE_BYTES
+
+
+@pytest.mark.parametrize(
+    "provider,invalid",
+    [
+        ("yt_dlp", "short"),
+        ("yt_dlp", 12345678901),
+        ("yt_dlp", "abcde/ghijk"),
+        ("soundcloud", True),
+        ("soundcloud", "00001"),
+        ("soundcloud", "12345678901234567890"),
+        ("soundcloud", "artist/track"),
+    ],
+)
+def test_invalid_publication_ids_cannot_be_recovered_from_other_fields(provider, invalid):
+    info = {"id": invalid, "track": "Artist - Song", "display_id": "12345678901"}
+    assert yt_dlp_metadata(info, provider=provider) is None
+    assert not confirmed_publication(provider, invalid, info)
+
+
+@pytest.mark.parametrize(
+    "provider,identifier,extractor",
+    [("yt_dlp", "-123456789_", "Youtube"), ("soundcloud", 123, "Soundcloud")],
+)
+def test_final_identity_requires_matching_id_and_extractor(provider, identifier, extractor):
+    result = {"id": str(identifier), "extractor_key": extractor}
+    assert confirmed_publication(provider, identifier, result)
+    assert not confirmed_publication(provider, identifier, result | {"ie_key": "Generic"})
+    assert not confirmed_publication(provider, identifier, result | {"id": "98765432109"})
+    assert not confirmed_publication(provider, identifier, {"display_id": identifier})
 
 
 @pytest.mark.parametrize(

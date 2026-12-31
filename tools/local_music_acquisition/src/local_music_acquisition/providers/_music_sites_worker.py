@@ -32,7 +32,7 @@ from ..matching import SEARCH_LIMIT, candidate_matches, normalize
 from ..recording import TOLERANCE, RecordingMismatch, check_recording, check_tags, duration_support
 from ..source_catalog import track_url as _track_url
 from ..source_client import valid_client_id
-from ..source_metadata import yt_dlp_metadata
+from ..source_metadata import confirmed_publication, yt_dlp_metadata
 from . import _soundcloud_hls
 from ._yt_dlp_worker import _content_ref, _download_transport, _options, _probe_audio, _size_hook
 from .hitmo import _looks_like_audio, _publish_exclusive, _safe_filename
@@ -835,19 +835,27 @@ def _attempt(
                 or expected <= 0
             ):
                 raise _SourceError("duration_unknown")
+            selected_id = selected.get("id")
             try:
                 # Only consume the format already verified above.
                 media = selected["formats"][0]["url"]
                 if provider == "soundcloud" and _soundcloud_hls.supported_url(media):
+                    # The verified format is consumed directly, without a second extractor.
+                    final = selected
                     _soundcloud_hls.download(
                         media, temporary, expected, max_bytes, request.get("proxy_url")
                     )
                 else:
-                    ydl.process_ie_result(selected, download=True)
+                    final = ydl.process_ie_result(selected, download=True)
             except _soundcloud_hls.MediaError as error:
                 raise _SourceError(str(error), miss=str(error) == "drm_protected") from None
             except DownloadError as error:
                 raise _SourceError("download_failed") from error
+            if provider == "soundcloud" and (
+                not confirmed_publication(provider, selected_id, final)
+                or not confirmed_publication(provider, selected_id, selected)
+            ):
+                raise _SourceError("download_result_invalid")
         candidates = [
             p
             for p in temporary.iterdir()

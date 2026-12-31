@@ -8,6 +8,7 @@ from psycopg.errors import CheckViolation
 from sqlalchemy.exc import DBAPIError
 
 from .conftest import DatabaseHarness
+from .historical_guard_support import CURRENT_HEAD
 from .schema_contract import snapshot_schema
 from .test_web_admin_m6 import _seed_owner
 
@@ -111,7 +112,7 @@ def test_downgrade_refuses_to_erase_registered_or_verified_domain_evidence(
     with pytest.raises(DBAPIError, match="Refusing to discard passkey domain evidence"):
         db.downgrade(name, _PREVIOUS)
     with db.connect(name) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (_REVISION,)
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (CURRENT_HEAD,)
         assert conn.execute(
             """SELECT rp_id_sha256, verified_origin_sha256 FROM account.web_passkey
                WHERE passkey_id=%s""",

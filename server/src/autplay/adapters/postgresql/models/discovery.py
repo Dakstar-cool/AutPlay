@@ -19,7 +19,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import BYTEA, JSONB, TIMESTAMP
+from sqlalchemy.dialects.postgresql import ARRAY, BYTEA, JSONB, TIMESTAMP
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -953,6 +953,7 @@ class PreservationRunRow(Base):
     )
     finished_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     sources: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    source_filter: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
     __table_args__ = (
         PrimaryKeyConstraint("owner", "run_id", name="preservation_run_pkey"),
         ForeignKeyConstraint(
@@ -966,6 +967,235 @@ class PreservationRunRow(Base):
             "owner",
             unique=True,
             postgresql_where=text("finished_at IS NULL"),
+        ),
+        {"schema": "discovery"},
+    )
+
+
+class PreservationSourceRow(Base):
+    __tablename__ = "preservation_source"
+
+    owner: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
+    source: Mapped[str] = mapped_column(Text)
+    state: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    __table_args__ = (
+        PrimaryKeyConstraint("owner", "source", name="preservation_source_pkey"),
+        ForeignKeyConstraint(
+            ["owner"],
+            ["account.user_account.user_id"],
+            name="preservation_source_owner_fkey",
+            ondelete="CASCADE",
+        ),
+        {"schema": "discovery"},
+    )
+
+
+class PreservationRuntimeRow(Base):
+    __tablename__ = "preservation_runtime"
+
+    owner: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
+    mode: Mapped[str] = mapped_column(Text, server_default=text("'report'"))
+    worker_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    registry_status: Mapped[str] = mapped_column("registry", Text, server_default=text("'missing'"))
+    stamp: Mapped[str | None] = mapped_column(Text)
+    checked_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    __table_args__ = (
+        PrimaryKeyConstraint("owner", name="preservation_runtime_pkey"),
+        ForeignKeyConstraint(
+            ["owner"],
+            ["account.user_account.user_id"],
+            name="preservation_runtime_owner_fkey",
+            ondelete="CASCADE",
+        ),
+        {"schema": "discovery"},
+    )
+
+
+class PreservationVersionRow(Base):
+    __tablename__ = "preservation_version"
+
+    owner: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
+    event: Mapped[str] = mapped_column(Text)
+    revision: Mapped[str] = mapped_column(Text)
+    document: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    digest: Mapped[str | None] = mapped_column(Text)
+    object_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True))
+    variant_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True))
+    job_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True))
+    reason: Mapped[str | None] = mapped_column(Text)
+    decision: Mapped[str | None] = mapped_column(Text)
+    basis: Mapped[str | None] = mapped_column(Text)
+    verified_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    restored_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    corrupt: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    removed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    seen_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()")
+    )
+    __table_args__ = (
+        PrimaryKeyConstraint("owner", "event", "revision", name="preservation_version_pkey"),
+        ForeignKeyConstraint(
+            ["owner", "event"],
+            ["discovery.preservation_case.owner", "discovery.preservation_case.event"],
+            name="preservation_version_owner_event_fkey",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["object_id"],
+            ["vault.vault_object.vault_object_id"],
+            name="preservation_version_object_id_fkey",
+        ),
+        ForeignKeyConstraint(
+            ["variant_id"],
+            ["vault.audio_variant.audio_variant_id"],
+            name="preservation_version_variant_id_fkey",
+        ),
+        Index("preservation_by_digest", "owner", "digest"),
+        Index("preservation_by_variant", "variant_id"),
+        {"schema": "discovery"},
+    )
+
+
+class PreservationCopyRow(Base):
+    """A distinct file for one publication, with explicit gaps for legacy evidence."""
+
+    __tablename__ = "preservation_copy"
+
+    owner: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
+    provider: Mapped[str] = mapped_column(Text)
+    publication_id: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    digest: Mapped[str] = mapped_column(Text)
+    byte_size: Mapped[int] = mapped_column(BigInteger)
+    duration_ms: Mapped[int] = mapped_column(BigInteger)
+    proof: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()")
+    )
+    algorithm: Mapped[str] = mapped_column(Text, server_default=text("'chromaprint-1'"))
+    fingerprint_payload: Mapped[bytes | None] = mapped_column(BYTEA)
+    fingerprint_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "owner", "provider", "publication_id", "digest", name="preservation_copy_pkey"
+        ),
+        ForeignKeyConstraint(
+            ["owner"],
+            ["account.user_account.user_id"],
+            name="preservation_copy_owner_fkey",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "provider IN ('youtube', 'soundcloud')", name="preservation_copy_provider_check"
+        ),
+        CheckConstraint(
+            """publication_id = ''
+            OR (provider = 'youtube' AND publication_id COLLATE "C" ~ '^[A-Za-z0-9_-]{11}$')
+            OR (provider = 'soundcloud' AND publication_id COLLATE "C" ~ '^[1-9][0-9]{0,18}$')""",
+            name="preservation_copy_publication_id_check",
+        ),
+        CheckConstraint(
+            """digest COLLATE "C" ~ '^[a-f0-9]{64}$'""", name="preservation_copy_digest_check"
+        ),
+        CheckConstraint("byte_size > 0", name="preservation_copy_byte_size_check"),
+        CheckConstraint("duration_ms > 0", name="preservation_copy_duration_ms_check"),
+        CheckConstraint("proof IN ('receipt', 'registry')", name="preservation_copy_proof_check"),
+        CheckConstraint("algorithm = 'chromaprint-1'", name="preservation_copy_algorithm_check"),
+        CheckConstraint(
+            "(fingerprint_payload IS NULL) = (fingerprint_at IS NULL) "
+            "AND (fingerprint_payload IS NULL "
+            "OR octet_length(fingerprint_payload) BETWEEN 20 AND 262144)",
+            name="preservation_copy_fingerprint_check",
+        ),
+        Index("preservation_copy_by_digest", "owner", "digest"),
+        {"schema": "discovery"},
+    )
+
+
+class PreservationDecisionRow(Base):
+    __tablename__ = "preservation_decision"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), server_default=text("uuidv7()"))
+    owner: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
+    event: Mapped[str] = mapped_column(Text)
+    revision: Mapped[str] = mapped_column(Text)
+    decision: Mapped[str] = mapped_column(Text)
+    basis: Mapped[str] = mapped_column(Text)
+    decided_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()")
+    )
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="preservation_decision_pkey"),
+        ForeignKeyConstraint(
+            ["owner", "event", "revision"],
+            [
+                "discovery.preservation_version.owner",
+                "discovery.preservation_version.event",
+                "discovery.preservation_version.revision",
+            ],
+            name="preservation_decision_owner_event_revision_fkey",
+            ondelete="CASCADE",
+        ),
+        {"schema": "discovery"},
+    )
+
+
+class PreservationOriginRow(Base):
+    __tablename__ = "preservation_origin"
+
+    owner: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
+    event: Mapped[str] = mapped_column(Text)
+    revision: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(Text)
+    attempted_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+    succeeded_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    next_attempt: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+    error: Mapped[str | None] = mapped_column(Text)
+    candidates: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "owner", "event", "revision", "source", name="preservation_origin_pkey"
+        ),
+        ForeignKeyConstraint(
+            ["owner", "event", "revision"],
+            [
+                "discovery.preservation_version.owner",
+                "discovery.preservation_version.event",
+                "discovery.preservation_version.revision",
+            ],
+            name="preservation_origin_owner_event_revision_fkey",
+            ondelete="CASCADE",
+        ),
+        {"schema": "discovery"},
+    )
+
+
+class PreservationPrintRow(Base):
+    __tablename__ = "preservation_print"
+
+    owner: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
+    source: Mapped[str] = mapped_column(Text)
+    object_id: Mapped[str] = mapped_column(Text)
+    algorithm: Mapped[str] = mapped_column(Text)
+    sequence: Mapped[int] = mapped_column(BigInteger)
+    digest: Mapped[str] = mapped_column(Text)
+    first_seen: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+    last_seen: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+    uploaded_at: Mapped[str | None] = mapped_column(Text)
+    event: Mapped[str] = mapped_column(Text)
+    revision: Mapped[str] = mapped_column(Text)
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "owner", "source", "object_id", "algorithm", "sequence", name="preservation_print_pkey"
+        ),
+        ForeignKeyConstraint(
+            ["owner", "event", "revision"],
+            [
+                "discovery.preservation_version.owner",
+                "discovery.preservation_version.event",
+                "discovery.preservation_version.revision",
+            ],
+            name="preservation_print_owner_event_revision_fkey",
+            ondelete="CASCADE",
         ),
         {"schema": "discovery"},
     )
@@ -1012,6 +1242,13 @@ __all__ = (
     "DiscoveryRunRow",
     "PreservationCaseRow",
     "PreservationCheckRow",
+    "PreservationCopyRow",
+    "PreservationDecisionRow",
+    "PreservationOriginRow",
+    "PreservationPrintRow",
     "PreservationRunRow",
+    "PreservationRuntimeRow",
+    "PreservationSourceRow",
+    "PreservationVersionRow",
     "SourceAuthorizationRow",
 )

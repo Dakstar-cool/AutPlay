@@ -26,7 +26,7 @@ from ..audio_validation import audio_duration
 from ..matching import SEARCH_LIMIT, normalize
 from ..preflight import node_status
 from ..source_catalog import track_url
-from ..source_metadata import yt_dlp_metadata
+from ..source_metadata import confirmed_publication, yt_dlp_metadata
 from ..xray import proxy_address
 from ._proxy_transport import socks_transport
 from .hitmo import _looks_like_audio, _publish_exclusive, _safe_filename
@@ -436,10 +436,14 @@ def _download_track(request: dict[str, object]) -> dict[str, object]:
                 downloaded_info = ydl.process_ie_result(selected, download=True)
         except DownloadError:
             return {"status": "failed", "code": stage}
-        if recording_mbid is not None and (
+        if (
             not isinstance(downloaded_info, dict)
-            or downloaded_info.get("id") != video_id
-            or _search_rank(
+            or not confirmed_publication("yt_dlp", video_id, downloaded_info)
+            or not confirmed_publication("yt_dlp", video_id, selected)
+        ):
+            return {"status": "failed", "code": "download_result_invalid"}
+        if recording_mbid is not None and (
+            _search_rank(
                 downloaded_info,
                 artist=artist,
                 title=title,
@@ -479,9 +483,7 @@ def _download_track(request: dict[str, object]) -> dict[str, object]:
         "artifact_ref": artifact_ref,
         "source_metadata": yt_dlp_metadata(
             downloaded_info
-            if isinstance(downloaded_info, dict)
-            and downloaded_info.get("id") == video_id
-            and candidate_matches(downloaded_info, artist=artist, title=title)
+            if candidate_matches(downloaded_info, artist=artist, title=title)
             else selected,
             provider="yt_dlp",
         ),

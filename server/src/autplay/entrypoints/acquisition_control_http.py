@@ -15,6 +15,8 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from autplay.adapters.postgresql.automatic_download_history import automatic_download_history
 from autplay.application.acquisition_control import MAX_PLAYLIST_BYTES, AcquisitionControlService
 from autplay.application.music_preservation import reports, request_run
+from autplay.application.preservation_archive import archive_report, review_version
+from autplay.application.preservation_monitor import request_source
 from autplay.domain.auth import AccountRole
 from autplay.domain.discovery import DiscoveryCandidate, DiscoveryError, ProviderArtistTracks
 from autplay.domain.web_admin import AuthenticatedWebSession, WebAdminError
@@ -31,6 +33,7 @@ from autplay.runtime.web_security import (
     require_exact_origin,
 )
 from autplay.web.presentation import navigation
+from autplay.web.preservation import archive_context, archive_text
 from autplay.web.renderer import resolve_locale
 
 
@@ -51,18 +54,23 @@ def _game_error(code: str) -> Response:
     return apply_admin_security_headers(JSONResponse({"error": code}, status_code=status[code]))
 
 
-async def _game_form(request: Request) -> tuple[str, UUID, int]:
+async def _bounded_body(request: Request) -> bytes:
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > MAX_FORM_BYTES:
             raise ValueError("form too large")
         body.extend(chunk)
+    return bytes(body)
+
+
+async def _game_form(request: Request) -> tuple[str, UUID, int]:
+    body = await _bounded_body(request)
     fields = {"csrf_token", "operation_id", "action"}
     # The parser requires an exact set. Start has four pairs, stop has three.
     if body.count(b"&") == 3:
         fields.add("minutes")
     form = parse_urlencoded_form(
-        request.headers.get("content-type"), bytes(body), allowed_fields=frozenset(fields)
+        request.headers.get("content-type"), body, allowed_fields=frozenset(fields)
     )
     operation = UUID(form["operation_id"])
     if str(operation) != form["operation_id"]:
@@ -116,6 +124,7 @@ def create_acquisition_control_router(
         selected = locale(request)
         queues = acquisition.queues(authenticated.actor)
         preservation = None
+        archive: dict[str, object] = {}
         history = None
         raw_page = request.query_params.get("history_page", "")
         history_page = (
@@ -126,6 +135,7 @@ def create_acquisition_control_router(
         if preservation_sessions is not None:
             with preservation_sessions() as session:
                 preservation = reports(session, authenticated.actor.user_id)
+                archive = archive_context(archive_report(session, authenticated.actor.user_id))
                 history = automatic_download_history(
                     session, authenticated.actor.user_id, now=datetime.now(UTC), page=history_page
                 )
@@ -157,6 +167,7 @@ def create_acquisition_control_router(
                 "discovery_enabled": discovery_enabled,
                 "queues": queues,
                 "preservation": preservation,
+                **archive,
                 "history": history,
                 "history_page": history_page,
                 "scan_operation_id": str(uuid4()),
@@ -199,6 +210,18 @@ def create_acquisition_control_router(
     def problem(request: Request, code: str, status: int = 400) -> Response:
         selected = locale(request)
         title = "Загрузка недоступна" if selected == "ru" else "Acquisition unavailable"
+        message = (
+            "Ошибка запроса. Проверьте очередь перед повтором."
+            if selected == "ru"
+            else "The request failed. Check the queue before trying again."
+        )
+        if code.startswith("preservation_"):
+            title = "Музыкальный архив" if selected == "ru" else "Music archive"
+            message = (
+                "Ошибка действия. Обновите архив и проверьте состояние записи."
+                if selected == "ru"
+                else "This action failed. Refresh the archive and check the status."
+            )
         return apply_admin_security_headers(
             HTMLResponse(
                 renderer.render(
@@ -214,11 +237,7 @@ def create_acquisition_control_router(
                             f"/admin/acquisition?lang={'ru' if selected == 'en' else 'en'}"
                         ),
                         "title": title,
-                        "message": (
-                            "Ошибка запроса. Проверьте очередь перед повтором."
-                            if selected == "ru"
-                            else "The request failed. Check the queue before trying again."
-                        ),
+                        "message": message,
                         "error_code": code,
                         "retry_url": "/admin/acquisition" if status != 403 else "/admin/",
                         "retry_label": "nav_acquisition" if status != 403 else "nav_dashboard",
@@ -287,28 +306,64 @@ def create_acquisition_control_router(
         except DBAPIError, OSError:
             return _game_error("game_mode_unavailable")
 
-    @router.post("/preservation/scan")
-    async def scan(request: Request) -> Response:
+    def archive_action(request: Request, action: str, form: dict[str, str]) -> Response:
+        actor = authorized(request, form["csrf_token"], form["operation_id"]).actor
+        if actor.role != AccountRole.OWNER:
+            raise WebAdminError("forbidden")
+        if preservation_sessions is None:
+            return problem(request, "preservation_unavailable", 503)
+        operation = UUID(form["operation_id"])
+        with preservation_sessions.begin() as session:
+            if action == "scan":
+                request_run(session, actor.user_id, operation)
+            elif action == "source":
+                if not request_source(session, actor.user_id, operation, form["source"]):
+                    raise ValueError("unavailable source")
+            else:
+                decision = form["decision"]
+                basis = form["basis"].strip()
+                if (
+                    decision not in ("confirm", "reject", "remove")
+                    or (decision == "remove") != (action == "remove")
+                    or (action == "remove" and form["confirm"] != "yes")
+                    or not 1 <= len(basis) <= 240
+                    or archive_text(basis) != basis
+                    or not review_version(
+                        session, actor.user_id, form["event"], decision, basis, form["revision"]
+                    )
+                ):
+                    raise ValueError("invalid review or stale revision")
+        return apply_admin_security_headers(
+            RedirectResponse(
+                f"/admin/acquisition?lang={locale(request)}&archive_action={action}#preservation",
+                status_code=303,
+            )
+        )
+
+    @router.post("/preservation/{action}")
+    async def preservation(request: Request, action: str) -> Response:
+        fields = {
+            "scan": set(),
+            "source": {"source"},
+            "review": {"event", "revision", "decision", "basis"},
+            "remove": {"event", "revision", "decision", "basis", "confirm"},
+        }
+        if action not in fields:
+            return problem(request, "preservation_invalid", 404)
         try:
+            require_exact_origin(request.scope, origin)
             form = parse_urlencoded_form(
                 request.headers.get("content-type"),
-                await request.body(),
-                allowed_fields=frozenset({"csrf_token", "operation_id"}),
+                await _bounded_body(request),
+                allowed_fields=frozenset({"csrf_token", "operation_id"} | fields[action]),
             )
-            actor = authorized(request, form["csrf_token"], form["operation_id"]).actor
-            if actor.role != AccountRole.OWNER:
-                raise WebAdminError("forbidden")
-            if preservation_sessions is None:
-                return problem(request, "preservation_unavailable", 503)
-            with preservation_sessions.begin() as session:
-                request_run(session, actor.user_id, UUID(form["operation_id"]))
-            return apply_admin_security_headers(
-                RedirectResponse(
-                    f"/admin/acquisition?lang={locale(request)}#preservation", status_code=303
-                )
-            )
-        except ValueError, KeyError, WebAdminError:
+            return await run_in_threadpool(archive_action, request, action, form)
+        except WebAdminError, WebRequestRejected:
             return problem(request, "preservation_scan_rejected", 403)
+        except ValueError, KeyError:
+            return problem(request, "preservation_invalid", 409)
+        except DBAPIError, OSError:
+            return problem(request, "preservation_unavailable", 503)
 
     @router.post("/upload")
     async def upload(request: Request) -> Response:

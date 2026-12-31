@@ -176,11 +176,40 @@ those hashes. Preserve the enrollment time across upgrades.
 
 ## Music Preservation Watcher
 
-The bridge runs a preservation scan for its owner at startup and once seven days have
-elapsed since the last completed scan. The acquisition page can request an earlier scan.
-The page displays findings, source failures, original-edition checks and job outcomes.
-PostgreSQL retains the observations for each run. Install migration
-`0079_music_preservation` with the updated API and bridge.
+Use the [Watcher acceptance criteria](../docs/development/MUSIC_PRESERVATION_PLAN.md),
+[connection and restore guide](../docs/development/PRESERVATION_REGISTRY.md) and
+[2.1 search settings](../docs/development/PRESERVATION_SEARCH.md).
+Deploy the matching API and bridge with migrations through `0107_preservation_copy`.
+Provider search is opt-in. The bridge can compare uploads in an authorized
+local catalogue without sending queries. A ranked candidate never supplies
+a grant, changes the archive edition or queues a download.
+The bridge needs the same private Vault root as Sona, plus ffmpeg and ffprobe
+on its executable search path for local archive imports.
+
+The long-running bridge checks the owner's registry for changes every minute.
+A full scan is due on first launch and seven days after the previous full pass.
+Admin Web can request a full run or retry one source. Automatic retries after
+1, 5 and 30 minutes leave the last complete snapshot intact. PostgreSQL retains
+the original run history and the evidence for each version.
+
+Start with `report` in `<bridge --state>/preservation/mode.txt` (the default).
+The scanner records findings in PostgreSQL without importing media. The
+continuous bridge checks the existing Vault layout and never creates missing
+directories at startup. A metadata-only installation may mount that Vault
+read-only. Keep the private checkpoint directory writable. The Watcher mode
+only controls preservation. Ordinary receipts, playlist imports and other
+upload jobs still require a writable Vault when active.
+
+Compare the read-only [inventory](../docs/development/PRESERVATION_INVENTORY.md)
+to the trusted owner export. Make sure the Vault is writable before switching
+to `enabled` for the intended selection. The same Watcher rechecks the mode
+before importing and continues to verify stored bytes against SHA-256.
+Enabling also retains existing validated uploads from this owner's devices.
+The local worker runs independently of internet music and public catalog settings.
+Set `paused` to stop claims and enqueueing while keeping retained objects,
+decisions, history and manual checks. Let in-flight work finish its current
+safe step and verify the worker is disabled in Admin Web. Do not downgrade
+a populated archive or delete the registry to pause it.
 
 The bundled registry, MusicBrainz withdrawn-release catalogue, Guardian music feed and
 US iTunes edition lookups work without credentials. Additional curated sources live under
@@ -191,7 +220,7 @@ sources and revisions. Records carry `kind` (track, album, catalog or lead), `ar
 (review or confirmed) and `status` (reported, historical, active, restored or retracted).
 A source can include `original_sha256` to check an identified edition in Vault.
 
-The download worker uses the bridge's existing internet-music and catalog settings.
+The legacy provider path requires internet music to be enabled.
 Supply existing acquisition rights in the bridge-owned
 `<bridge --state>/preservation/originals.json`. A licensing system can maintain this
 file by atomic rename. Its keys are event IDs. Each entry identifies the original with
@@ -205,3 +234,44 @@ a `tracks` array. Each item supplies its own stable `event`, `artist`, `title`, 
 and optional `original_sha256`. The watcher checks and acquires those tracks individually
 using their own grants. A retracted collection or a removed track stops pending acquisitions.
 A collection without an identified track list and unconfirmed reports remain informational.
+
+### Watcher 2.2 historical publication receipts
+
+Run the backfill with the API's Python environment and database settings. Put
+`server/src` and `tools/local_music_acquisition/src` on `PYTHONPATH`. Use the
+same owner UUID, private handoff index and bridge checkpoint directory as above.
+Mount both directories read-only. The command consults the configured PostgreSQL
+database and local index only. It never requests provider data or opens audio files.
+
+Start with a report. This runs each lookup in a read-only transaction and prints
+only aggregate counts.
+
+```sh
+python tools/acquisition_preservation_backfill.py --owner "$OWNER_UUID" \
+  --index /published --state /checkpoints
+```
+
+Each indexed receipt must match its owner, track key and receipt checksum.
+The lookup uses the exact file SHA-256 and size to find that owner's verified
+bridge upload, even if a different variant now plays. A valid YouTube video ID
+or numeric SoundCloud track ID must come from matching source metadata. Search
+hits and titles cannot fill a missing ID. A saved ID alone cannot establish
+which publication appeared first.
+
+Each receipt contributes to one bucket. `ready` means both a publication ID and
+a full Chromaprint fingerprint are available. `missing_id` takes precedence
+when both are absent. `missing_print` means only the full fingerprint is absent.
+`unsupported` counts other providers, `invalid` counts rejected index entries
+and `unverified` counts receipts without a verified owner upload.
+
+To save the available evidence after reviewing the counts, the archive must
+already be `enabled` in `/checkpoints/preservation/mode.txt`.
+
+```sh
+python tools/acquisition_preservation_backfill.py --owner "$OWNER_UUID" \
+  --index /published --state /checkpoints --apply
+```
+
+Each receipt commits separately. Repeating the command after an interruption
+is safe. Previously saved associations with no new evidence count as `unchanged`.
+Invalid entries produce a nonzero exit status even when other entries succeed.
