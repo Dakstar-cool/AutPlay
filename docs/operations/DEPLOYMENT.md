@@ -1,5 +1,18 @@
 # Production Deployment Boundary
 
+## Android and Sona 1.1.13 candidate
+
+Follow the [1.1.12 → 1.1.13 procedure](CI_RELEASE.md#upgrade-1113) and
+[candidate notes](../release/RELEASE_NOTES_1.1.13.md). Android build 62 keeps
+Room 37; Sona requires the single `0103_admin_access` head. Determine the live
+starting schema instead of assuming it from a 1.1.12 version label. The original
+tag and intermediate administrative builds use different heads.
+
+Bind the exact source, signed APK, server archive, backup generation and operator
+components to the target acceptance. Domain, DNS and transport changes follow
+their own [Admin Web acceptance](ADMIN_WEB_ACCESS.md); installing this release
+does not authorize an untested network switch.
+
 ## Sona with administrative account deletion and Vault integrity jobs
 
 For builds containing `0101_admin_deletion`, `0102_vault_integrity` or

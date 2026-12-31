@@ -5,6 +5,7 @@ name. A newer date does not automatically make a report authoritative for a diff
 
 ## Current entry points
 
+- [AutPlay 1.1.13 candidate](RELEASE_NOTES_1.1.13.md) consolidates accounts, devices, storage, personal releases and Admin Web maintenance after 1.1.12. Android build 62 keeps Room 37; Sona requires `0103_admin_access`. See the [branch review](CONSOLIDATION_1.1.13.md) and [upgrade procedure](../operations/CI_RELEASE.md#upgrade-1113). Publication and target acceptance are pending.
 - The [latest stable release](https://github.com/Dakstar-cool/AutPlay/releases/latest) lists the available Android APK and Sona server package.
 - [AutPlay 1.1.12](RELEASE_NOTES_1.1.12.md) covers faster My Wave requests, offline packs, the Pulse wheel, new releases, artist pages, account setup and [fixes](RELEASE_NOTES_1.1.12.md#исправления). See [measurement limits](RELEASE_NOTES_1.1.12.md#скорость-и-ограничения) and the [in-place upgrade from 1.1.11](../operations/CI_RELEASE.md#upgrade-1112) for Sona and Android build 61.
 - [AutPlay 1.1.11](RELEASE_NOTES_1.1.11.md) includes [Galaxy M52 screenshots](RELEASE_NOTES_1.1.11.md#моя-волна-и-пульс) and covers unfamiliar tracks in My Wave, automatic Vault search, the Moments editor, device access and [known delays and HTTP 503 responses](RELEASE_NOTES_1.1.11.md#совместимость-и-ограничения) in large libraries. See the [Sona connection history and game mode](RELEASE_NOTES_1.1.11.md#для-владельцев-sona), [fixes](RELEASE_NOTES_1.1.11.md#исправления) and [upgrade from 1.1.9 or 1.1.10](../operations/CI_RELEASE.md#upgrade-1111).

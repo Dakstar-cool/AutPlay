@@ -198,6 +198,44 @@ approval. The audit sub-package also retains its evidence-only boundary and neve
 deployment. No caller may rewrite either boundary into `PRODUCTION_RELEASE` merely because the
 local finalizer passed.
 
+<a id="upgrade-1113"></a>
+
+## Upgrading from 1.1.12 to 1.1.13
+
+The [1.1.13 candidate notes](../release/RELEASE_NOTES_1.1.13.md) cover Android
+build 62 and the consolidated Sona revision. Keep `v1.1.12` immutable.
+
+1. Verify the approved source commit, all applicable CI jobs and test steps
+   against that revision's workflows, signed APK identity, server archive,
+   operator components and fresh audit. Bind the target decision and acceptance
+   evidence under [DEPLOYMENT.md](DEPLOYMENT.md).
+2. Back up PostgreSQL and Vault as one generation and verify restoration in
+   isolation. Preserve the independent privacy ledger. Determine the actual
+   starting head, including any intermediate administrative builds, and rehearse
+   the migration to the single `0103_admin_access` head. Stop writers before
+   migration and follow the administrative upgrade procedure below.
+3. Start the matching API, Admin Web, Stream, workers and configured service
+   agent. Check readiness, retained data, owner isolation, authorized byte ranges,
+   sync and playback with the previous Android client. If shared acquisition is
+   enabled, align the agent, launcher, downloader image and Vault bridge with the
+   same source revision while preserving the queue and receipts.
+4. Reauthenticate Admin Web sessions issued before origin binding. Keep the
+   existing approved private route until the separate domain/network acceptance
+   is complete. Test Vault integrity and recovery on isolated data, and verify
+   the configured service-control permissions before enabling recovery actions.
+5. Test the exact signed `app.autplay` build 62 with the same signer over build
+   61. Room remains 37. Preserve and compare the profile, library, downloads,
+   queue and position. Check first-run registration with a separate test profile,
+   QR pairing, account recovery, device access and explicit profile sync. Check
+   cache clearing, retained downloads, wave artwork, weekly release order,
+   background/offline playback and restart. Record clean installation separately
+   under the agreed device conditions.
+
+On failure, pause writes and retain the current generation. Restore prior
+processes only when they remain compatible with the current schema and writes;
+otherwise use a compatible forward fix. Never downgrade the live schema or
+clear Android data. Reopen intake after target acceptance and operator approval.
+
 <a id="upgrade-1112"></a>
 
 ## Admin Web revision after the original 1.1.12 build
@@ -491,7 +529,9 @@ client. This guard only covers those data formats. It does not certify a rollbac
 
 Publish an approved draft with `scripts/github_release.py`. The public production downloads
 are the signed Android APK and one Sona server package for Linux x86-64. The Mac Community DMG
-accompanies versions released on macOS. For `v1.1.12`, upload exactly
+accompanies versions released on macOS. For `v1.1.13`, upload exactly
+`autplay-1.1.13-production.apk` and `autplay-server-v1.1.13.docker.tar.gz`.
+For `v1.1.12`, upload exactly
 `autplay-1.1.12-production.apk` and `autplay-server-v1.1.12.docker.tar.gz`.
 The corresponding `v1.1.11` downloads remain
 `autplay-1.1.11-production.apk` and `autplay-server-v1.1.11.docker.tar.gz`.
