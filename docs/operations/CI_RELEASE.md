@@ -202,7 +202,7 @@ local finalizer passed.
 
 ## Upgrading from 1.1.12 to 1.1.13
 
-The [1.1.13 candidate notes](../release/RELEASE_NOTES_1.1.13.md) cover Android
+The [1.1.13 release notes](../release/RELEASE_NOTES_1.1.13.md) cover Android
 build 62 and the consolidated Sona revision. Keep `v1.1.12` immutable.
 
 1. Verify the approved source commit, all applicable CI jobs and test steps

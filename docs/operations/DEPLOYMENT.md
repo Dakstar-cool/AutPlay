@@ -1,9 +1,9 @@
 # Production Deployment Boundary
 
-## Android and Sona 1.1.13 candidate
+## Android and Sona 1.1.13
 
 Follow the [1.1.12 → 1.1.13 procedure](CI_RELEASE.md#upgrade-1113) and
-[candidate notes](../release/RELEASE_NOTES_1.1.13.md). Android build 62 keeps
+[release notes](../release/RELEASE_NOTES_1.1.13.md). Android build 62 keeps
 Room 37; Sona requires the single `0103_admin_access` head. Determine the live
 starting schema instead of assuming it from a 1.1.12 version label. The original
 tag and intermediate administrative builds use different heads.
