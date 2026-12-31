@@ -29,6 +29,8 @@
     <string name="admission_connecting_device">Connecting approved device…</string>
     <string name="admission_connected">Connected</string>
     <string name="admission_retry">Try again</string>
+    <string name="admission_discard_request">Forget this request on this phone</string>
+    <string name="admission_cannot_resume">This request cannot be resumed. Forget it on this phone to start over.</string>
     <string name="admission_rejected">Approval was rejected.</string>
     <string name="admission_blocked">This device key is blocked.</string>
     <string name="admission_expired">Approval request expired.</string>

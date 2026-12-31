@@ -84,7 +84,7 @@ internal fun ArtistPortraitEditButton(
         Box(modifier) {
             TrackActionsMenu(Modifier.background(MaterialTheme.colorScheme.surface, CircleShape)
                 .testTag("artist-portrait-menu")) { dismiss ->
-                androidx.compose.material3.DropdownMenuItem(
+                AutPlayDropdownMenuItem(
                     text = { Text(stringResource(R.string.artist_portrait_choose)) },
                     onClick = { dismiss(); show = true },
                     modifier = Modifier.testTag("artist-portrait-edit"),

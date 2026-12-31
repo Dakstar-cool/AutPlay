@@ -29,6 +29,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
@@ -38,6 +39,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -280,27 +282,31 @@ class HomePlaybackHeroTest {
     }
 
     @Test
-    fun pausedProgressFillsTheEntireClippedTransport() {
+    fun progressFillsOneStableTransportAcrossPlayAndPause() {
         val position = mutableLongStateOf(0L)
+        val playing = mutableStateOf(false)
         val duration = 120_000L
         composeRule.setContent {
-            AutPlayTheme {
+            AutPlayTheme(interfaceAnimationsEnabled = false) {
                 HomePlaybackHero(
                     state = HomePlaybackHeroUiState(
-                        trackId = "track", title = "Paused song", artist = "Artist",
-                        isPlaying = false, hasActivePlayback = true, liked = false,
+                        trackId = "track", title = "A long song title that should keep its width", artist = "Artist",
+                        isPlaying = playing.value, hasActivePlayback = true, liked = false,
                     ),
                     localMode = true,
-                    onOpenPlayer = {}, onPlayTrack = {}, onTogglePlayPause = {}, onLike = {},
+                    onOpenPlayer = {}, onPlayTrack = {}, onTogglePlayPause = { playing.value = !playing.value }, onLike = {},
                     playerState = PlaybackPresentationState(
                         mediaId = "entry", positionMs = position.longValue, durationMs = duration,
                     ),
                 )
             }
         }
-        val transport = composeRule.onNodeWithTag("home-paused-transport")
+        val transport = composeRule.onNodeWithTag("home-transport")
+        val title = composeRule.onNodeWithTag("home-track-title")
+        val titleBounds = title.getUnclippedBoundsInRoot()
         val empty = transport.captureToImage().asAndroidBitmap()
-        val start = empty.width / 12
+        // Between the 48 dp button and the title padding. A detached pill starts at 55 dp.
+        val start = with(composeRule.density) { 51.dp.roundToPx() }
         val end = empty.width - 1 - start
         val row = empty.height / 4
         composeRule.runOnIdle { position.longValue = duration / 4 }
@@ -308,10 +314,60 @@ class HomePlaybackHeroTest {
         assertNotEquals(empty.getPixel(start, row), quarter.getPixel(start, row))
         assertEquals(empty.getPixel(end, row), quarter.getPixel(end, row))
 
+        // The native ripple is independent of the app's animation setting and the Compose clock.
+        composeRule.onNodeWithContentDescription(context.getString(R.string.action_play))
+            .performSemanticsAction(SemanticsActions.OnClick)
+        assertEquals(titleBounds, title.getUnclippedBoundsInRoot())
+        val playingQuarter = transport.captureToImage().asAndroidBitmap()
+        assertEquals(quarter.getPixel(start, row), playingQuarter.getPixel(start, row))
+        assertEquals(quarter.getPixel(end, row), playingQuarter.getPixel(end, row))
         composeRule.runOnIdle { position.longValue = duration }
         val full = transport.captureToImage().asAndroidBitmap()
         assertNotEquals(empty.getPixel(end, row), full.getPixel(end, row))
         assertEquals(empty.getPixel(0, 0), full.getPixel(0, 0))
+        composeRule.onNodeWithContentDescription(context.getString(R.string.action_pause)).performClick()
+        assertEquals(titleBounds, title.getUnclippedBoundsInRoot())
+        composeRule.onNodeWithContentDescription(context.getString(R.string.action_play)).assertIsDisplayed()
+    }
+
+    @Test
+    fun transportDropsSeparateAndReverseWithoutMovingTheControls() {
+        org.junit.Assume.assumeTrue(android.animation.ValueAnimator.areAnimatorsEnabled())
+        val playing = mutableStateOf(false)
+        val palette = mutableStateOf(app.autplay.ui.player.ArtworkPalette(Color.White, Color.White))
+        composeRule.mainClock.autoAdvance = false
+        composeRule.setContent {
+            AutPlayTheme {
+                Box(Modifier.width(290.dp).background(Color.Black)) {
+                    HomeTransport(playing.value, .5f, palette) {
+                        Box(Modifier.size(50.dp).testTag("fixed-target"))
+                    }
+                }
+            }
+        }
+        val bar = composeRule.onNodeWithTag("home-transport")
+        val target = composeRule.onNodeWithTag("fixed-target")
+        val bounds = target.getUnclippedBoundsInRoot()
+        fun frame() = bar.captureToImage().asAndroidBitmap()
+        val paused = frame()
+        val x = with(composeRule.density) { 20.dp.roundToPx() }
+        val y = paused.height / 2
+        composeRule.runOnIdle { playing.value = true }
+        composeRule.mainClock.advanceTimeBy(300)
+        val opening = frame()
+        // The progress fill has moved inward while the left drop is still visible.
+        assertNotEquals(paused.getPixel(x, y), opening.getPixel(x, y))
+        assertNotEquals(android.graphics.Color.BLACK, opening.getPixel(x, y))
+        assertEquals(bounds, target.getUnclippedBoundsInRoot())
+        composeRule.runOnIdle { playing.value = false }
+        composeRule.mainClock.advanceTimeBy(800)
+        assertTrue(paused.sameAs(frame()))
+        composeRule.runOnIdle { playing.value = true }
+        composeRule.mainClock.advanceTimeBy(800)
+        val detached = frame()
+        assertEquals(android.graphics.Color.BLACK, detached.getPixel(x, y))
+        assertNotEquals(android.graphics.Color.BLACK, detached.getPixel(paused.width / 3, y))
+        assertEquals(bounds, target.getUnclippedBoundsInRoot())
     }
 
     @Test

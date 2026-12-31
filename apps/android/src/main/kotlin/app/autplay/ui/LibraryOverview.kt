@@ -30,7 +30,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -191,16 +190,16 @@ private fun LibraryShortcuts(
             val item = Modifier.weight(1f)
             LibraryShortcut(R.drawable.ic_autplay_albums_outline, R.string.library_section_albums,
                 albums.take(2).joinToString(", ") { it.title }.ifBlank { empty },
-                albums.take(2).map { it.artworkTrackId }, item.testTag("library-overview-Albums"),
+                albums.firstOrNull()?.artworkTrackId, item.testTag("library-overview-Albums"),
                 release = albums.firstOrNull()?.releaseMbid) { open(LibrarySection.Albums) }
             LibraryShortcut(R.drawable.ic_autplay_playlists_outline, R.string.library_section_playlists,
-                playlists.firstOrNull()?.title ?: empty, playlists.take(2).map { it.artworkTrackId },
+                playlists.firstOrNull()?.title ?: empty, playlists.firstOrNull()?.artworkTrackId,
                 item.testTag("library-overview-Playlists")) { open(LibrarySection.Playlists) }
             LibraryShortcut(R.drawable.ic_autplay_phone_audio, R.string.library_on_device,
                 pluralStringResource(R.plurals.ui_library_refresh_collection_track_count, state.deviceCount, state.deviceCount),
-                state.deviceArtwork, item.testTag("library-device"), onClick = openDevice)
+                state.deviceArtwork.firstOrNull(), item.testTag("library-device"), onClick = openDevice)
             LibraryShortcut(R.drawable.ic_autplay_wave, R.string.moments_title,
-                state.momentLists.firstOrNull()?.title ?: empty, state.momentLists.map { it.artworkTrackId },
+                state.momentLists.firstOrNull()?.title ?: empty, state.momentLists.firstOrNull()?.artworkTrackId,
                 item.testTag("library-overview-Moments"), onClick = openMoments)
         }
     }
@@ -209,27 +208,21 @@ private fun LibraryShortcuts(
 @Composable
 private fun LibraryShortcut(
     @DrawableRes icon: Int, @StringRes label: Int, detail: String,
-    tracks: List<String?>, modifier: Modifier, release: String? = null, onClick: () -> Unit,
+    track: String?, modifier: Modifier, release: String? = null, onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(6.dp)
-    val front = rememberTrackArtwork(tracks.firstOrNull(), release)
+    val artwork = rememberTrackArtwork(track, release)
         ?: if (release != null) rememberCatalogCover(release) else null
-    val back = rememberTrackArtwork(tracks.getOrNull(1))
     Row(
-        modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onClick),
+        modifier.heightIn(min = 48.dp).clip(MaterialTheme.shapes.medium).clickable(role = Role.Button, onClick = onClick),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Box(Modifier.size(48.dp)) {
-            val rear = Modifier.align(Alignment.TopEnd).size(40.dp).clip(shape).alpha(.44f)
-            if (back != null) Image(back, null, rear, contentScale = ContentScale.Crop)
-            else Box(rear.background(colors.surfaceVariant))
-            Box(Modifier.align(Alignment.BottomStart).size(40.dp).clip(shape).background(colors.surfaceContainer),
-                contentAlignment = Alignment.Center) {
-                if (front != null) Image(front, null, Modifier.size(40.dp).testTag("library-shortcut-cover"),
-                    contentScale = ContentScale.Crop)
-                else Icon(painterResource(icon), null, Modifier.size(26.dp), tint = colors.primary)
-            }
+        Box(Modifier.size(48.dp).padding(4.dp).clip(shape).background(colors.surfaceContainer),
+            contentAlignment = Alignment.Center) {
+            if (artwork != null) Image(artwork, null, Modifier.size(40.dp).testTag("library-shortcut-cover"),
+                contentScale = ContentScale.Crop)
+            else Icon(painterResource(icon), null, Modifier.size(26.dp), tint = colors.primary)
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(stringResource(label), style = MaterialTheme.typography.titleSmall)

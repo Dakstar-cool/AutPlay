@@ -3,12 +3,16 @@ package app.autplay.playback.presentation
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import app.autplay.application.playback.ActiveQueueContext
+import app.autplay.playback.PlaybackUnavailableReason
 import app.autplay.playback.isResolvedPlaybackSource
 
 /** Narrow command port used to prove that fail-closed policy reaches the Media3 boundary. */
 internal interface PlaybackCommandPort {
     val mediaId: String?
     val sourceAvailable: Boolean
+    val unavailableReason: String?
+    val variantLookupFailed: Boolean
+        get() = unavailableReason == PlaybackUnavailableReason.VAULT_NETWORK_UNAVAILABLE.name
     val hasPlayIntent: Boolean
     var shuffleModeEnabled: Boolean
     fun cycleTrackRepeat(entry: String)
@@ -29,6 +33,8 @@ internal class MediaControllerCommandPort(
         get() = controller.currentMediaItem?.mediaId
     override val sourceAvailable: Boolean
         get() = controller.currentMediaItem.isResolvedPlaybackSource()
+    override val unavailableReason: String?
+        get() = controller.currentMediaItem?.mediaMetadata?.extras?.getString("unavailable_reason")
     override val hasPlayIntent: Boolean
         get() = controller.playWhenReady && controller.playbackState != Player.STATE_ENDED
     override var shuffleModeEnabled: Boolean
@@ -62,21 +68,22 @@ internal object PlaybackCommandBoundary {
         commit: TimelineSeekGesture.Commit,
         seekable: Boolean,
     ): Boolean {
-        val allowed = PlaybackCommandGate.evaluate(
-            context = context,
-            mediaId = port.mediaId,
-            commandAvailable = port.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM),
-            sourceAvailable = port.sourceAvailable,
-            seekable = seekable,
-        ) is PlaybackControlGate.Allowed
+        val allowed = gate(port, context, Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, seekable) is PlaybackControlGate.Allowed
         if (!allowed || port.mediaId != commit.mediaId) return false
         port.seekTo(commit.positionMs)
         return true
     }
 
-    fun togglePlayPause(port: PlaybackCommandPort, context: ActiveQueueContext): Boolean {
-        if (port.hasPlayIntent) return pauseForDismissal(port, context)
-        if (!isAllowed(port, context, Player.COMMAND_PLAY_PAUSE)) return false
+    fun togglePlayPause(port: PlaybackCommandPort, context: ActiveQueueContext): Boolean =
+        if (port.hasPlayIntent) pauseForDismissal(port, context) else playIfPaused(port, context)
+
+    fun canRetryVariant(port: PlaybackCommandPort, context: ActiveQueueContext): Boolean =
+        port.variantLookupFailed && !port.hasPlayIntent &&
+            PlaybackCommandGate.evaluate(context, port.mediaId, port.isCommandAvailable(Player.COMMAND_PLAY_PAUSE)) is PlaybackControlGate.Allowed
+
+    fun playIfPaused(port: PlaybackCommandPort, context: ActiveQueueContext): Boolean {
+        if (port.hasPlayIntent) return false
+        if (!isAllowed(port, context, Player.COMMAND_PLAY_PAUSE) && !canRetryVariant(port, context)) return false
         port.play()
         return true
     }
@@ -101,14 +108,19 @@ internal object PlaybackCommandBoundary {
         return true
     }
 
-    private fun isAllowed(
+    internal fun gate(
         port: PlaybackCommandPort,
         context: ActiveQueueContext,
         command: Int,
-    ): Boolean = PlaybackCommandGate.evaluate(
+        seekable: Boolean? = null,
+    ): PlaybackControlGate = PlaybackCommandGate.evaluate(
         context = context,
         mediaId = port.mediaId,
         commandAvailable = port.isCommandAvailable(command),
         sourceAvailable = port.sourceAvailable,
-    ) is PlaybackControlGate.Allowed
+        seekable = seekable,
+    )
+
+    private fun isAllowed(port: PlaybackCommandPort, context: ActiveQueueContext, command: Int): Boolean =
+        gate(port, context, command) is PlaybackControlGate.Allowed
 }

@@ -9,6 +9,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
@@ -34,6 +36,26 @@ import org.junit.Test
 
 class SettingsNavigationTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun pressedSwitchKeepsRoundedCornersAndCancelDoesNotToggle() {
+        var changes = 0
+        compose.setContent {
+            AutPlayTheme(interfaceAnimationsEnabled = false) {
+                SettingsSwitchRow("Mobile data", false, Modifier.testTag("metered")) { changes++ }
+            }
+        }
+        val row = compose.onNodeWithTag("metered")
+        val idle = row.captureToImage().toPixelMap()
+        row.performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(250)
+        val pressed = row.captureToImage().toPixelMap()
+        row.performTouchInput { cancel() }
+        assertEquals(idle[0, 0], pressed[0, 0])
+        org.junit.Assert.assertNotEquals(idle[idle.width / 2, 5], pressed[pressed.width / 2, 5])
+        assertEquals(0, changes)
+        row.performClick()
+        compose.runOnIdle { assertEquals(1, changes) }
+    }
 
     @Test fun elevenTapsOpenOneRiddleAndAnswerOrGithubDismissesIt() {
         val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
@@ -185,30 +207,35 @@ class SettingsNavigationTest {
         }
     }
 
-    @Test fun recommendationsExpandInPlaceAndRespectAvailableActions() {
+    @Test fun recommendationsOpenTheirOwnPageAndBackReturnsToSettings() {
         var edits = 0
+        val navigation = AutPlayNavigationState(UiDestination.Settings, emptyList())
         val signedOut = mutableStateOf(false)
         compose.setContent {
             AutPlayTheme(interfaceAnimationsEnabled = false) {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     SettingsProductScreen(
                         NonSecretSettings(accountSignedOut = signedOut.value), {}, {}, {}, {}, {}, {},
-                        onNavigate = { error("Inline controls should leave the settings screen open") },
+                        onNavigate = navigation::navigate, page = navigation.current,
                         editArtistChoices = if (signedOut.value) null else ({ edits++ }),
                     )
                 }
             }
         }
         val artists = compose.onNodeWithTag("settings-edit-artists")
-        val exclusions = compose.onNodeWithTag("recommendation-exclusions")
-        val section = compose.onNodeWithTag("settings-recommendations")
+        val exclusions = compose.onNodeWithTag("settings-row-settings-exclusions")
+        val section = compose.onNodeWithTag("settings-row-settings-recommendations")
         artists.assertDoesNotExist()
         exclusions.assertDoesNotExist()
         section.performScrollTo().performClick()
+        section.assertDoesNotExist()
+        compose.onNodeWithTag("settings-row-settings-playback").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(UiDestination.SettingsRecommendations, navigation.current) }
         artists.performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
         compose.runOnIdle { assertEquals(1, edits) }
         exclusions.performScrollTo().assertHasClickAction()
-        section.performScrollTo().performClick()
+        compose.runOnIdle { check(navigation.navigateBack()) }
+        section.performScrollTo().assertIsDisplayed()
         exclusions.assertDoesNotExist()
         compose.runOnIdle { signedOut.value = true }
         section.assertDoesNotExist()
@@ -249,6 +276,47 @@ class SettingsNavigationTest {
         compose.onNodeWithTag("settings-row-settings-diagnostics").performScrollTo().assertIsDisplayed()
     }
 
+    @Test fun storageKeepsButtonsInPlaceAndRetainsSizesOnlyWhileValid() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val usage = StorageUsage(4000, 100, 200, 300, 0, 1000, 0, 200, 10, 0)
+        val first = CompletableDeferred<StorageResult>()
+        val refresh = CompletableDeferred<StorageResult>()
+        var measurements = 0
+        compose.setContent {
+            AutPlayTheme(interfaceAnimationsEnabled = false) {
+                Column(Modifier.width(288.dp).verticalScroll(rememberScrollState())) {
+                    StoragePage { clear ->
+                        if (clear) throw IOException("inventory after clearing failed")
+                        if (++measurements == 1) first.await() else refresh.await()
+                    }
+                }
+            }
+        }
+        val update = compose.onNodeWithTag("storage-refresh")
+        val clear = compose.onNodeWithTag("storage-clear")
+        val total = compose.onNodeWithText(android.text.format.Formatter.formatShortFileSize(context, usage.total))
+        val initialBounds = update.assertIsNotEnabled().getUnclippedBoundsInRoot()
+        clear.assertIsNotEnabled()
+        compose.onNodeWithText(context.getString(R.string.storage_temporary)).assertExists()
+        compose.onNodeWithText(context.getString(R.string.storage_kept)).assertExists()
+        compose.mainClock.advanceTimeBy(500)
+        update.assertTextEquals(context.getString(R.string.storage_measuring))
+        assertEquals(initialBounds, update.getUnclippedBoundsInRoot())
+        compose.runOnIdle { first.complete(StorageResult(usage)) }
+        assertEquals(initialBounds, update.assertIsEnabled().getUnclippedBoundsInRoot())
+        total.assertExists()
+        update.performScrollTo().performClick()
+        clear.assertIsNotEnabled()
+        total.assertExists()
+        compose.runOnIdle { refresh.complete(StorageResult(usage)) }
+        clear.performScrollTo().assertIsEnabled().performClick()
+        compose.onNodeWithTag("storage-confirm").performClick()
+        total.assertDoesNotExist()
+        clear.assertIsNotEnabled()
+        update.assertIsEnabled()
+        compose.onNodeWithTag("storage-status").assertTextEquals(context.getString(R.string.storage_error))
+    }
+
     @Test fun storageConfirmsOnceReportsActualResultAndSupportsLargeText() {
         val before = StorageUsage(4000, 100, 200, 300, 0, 1000, 0, 200, 10, 0)
         val finished = CompletableDeferred<StorageResult>()
@@ -284,7 +352,7 @@ class SettingsNavigationTest {
         compose.onNodeWithTag("storage-refresh").assertIsEnabled()
     }
 
-    @Test fun profileAndSevenSectionsNavigateAndLocalAudioActionIsDirect() {
+    @Test fun profileAndEightSectionsNavigateAndLocalAudioActionIsDirect() {
         val page = mutableStateOf<UiDestination>(UiDestination.Settings)
         var audioRequests = 0
         compose.setContent {
@@ -298,7 +366,7 @@ class SettingsNavigationTest {
         compose.onNodeWithTag("settings-row-settings-downloads").assertDoesNotExist()
         compose.onNodeWithTag("settings-row-profile").performClick()
         compose.runOnIdle { assertEquals(UiDestination.Profile, page.value) }
-        assertEquals(7, UiDestination.settingsNavigation.size)
+        assertEquals(8, UiDestination.settingsNavigation.size)
         assertEquals(UiDestination.SettingsStorage, UiDestination.fromRoute("settings-storage"))
         UiDestination.settingsNavigation.forEach { destination ->
             compose.runOnIdle { page.value = UiDestination.Settings }

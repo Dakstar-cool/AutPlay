@@ -57,7 +57,8 @@ class ProfilePairingFoundationTest {
             assertEquals(PlayerServerConnection.Offline, status(connected, late.copy(networkAvailable = false)))
             assertEquals(PlayerServerConnection.Checking, status(restoring, late))
         }
-        for (error in listOf("SESSION_REQUIRED", "SYNC_HTTP_403", "SYNC_TRUST_ERROR")) {
+        for (error in listOf("SESSION_REQUIRED", "SYNC_HTTP_403", "SYNC_TRUST_ERROR",
+            "SYNC_HTTP_502", "SYNC_HTTP_503", "SYNC_HTTP_504", "SERVER_NOT_RESPONDING")) {
             assertEquals(PlayerServerConnection.Offline, status(connected, oldFailure.copy(lastAttemptAtMs = 110, lastErrorCode = error)))
             assertEquals(PlayerServerConnection.Connected, status(connected, oldFailure.copy(lastErrorCode = error)))
         }

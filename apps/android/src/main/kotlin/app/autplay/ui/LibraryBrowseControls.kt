@@ -42,7 +42,7 @@ internal fun LibraryBrowseControls(
                 Text(stringResource(R.string.library_sort_label))
             }
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                if (!loved) DropdownMenuItem(
+                if (!loved) AutPlayDropdownMenuItem(
                     text = { Text(stringResource(if (removed) R.string.library_show_current_tracks else R.string.library_removed_tracks)) },
                     modifier = Modifier.testTag("library-removed"),
                     onClick = {
@@ -51,7 +51,7 @@ internal fun LibraryBrowseControls(
                     },
                 )
                 LibrarySort.entries.forEach { sort ->
-                    DropdownMenuItem(
+                    AutPlayDropdownMenuItem(
                         text = { Text(librarySortLabel(sort)) },
                         trailingIcon = { if (sort == state.sort) AutPlayPlatformIcon(AutPlayIcon.Check, null) },
                         modifier = Modifier.testTag("library-sort-$sort").semantics { selected = state.sort == sort },
@@ -68,7 +68,7 @@ internal fun LibraryBrowseControls(
                         style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                     LikedGrouping.entries.forEach { option ->
                         val available = option != LikedGrouping.Mood
-                        DropdownMenuItem(
+                        AutPlayDropdownMenuItem(
                             text = { Text(groupingLabel(option)) },
                             enabled = available,
                             trailingIcon = {

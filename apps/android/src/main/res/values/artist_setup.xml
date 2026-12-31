@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="artist_setup_title">Who do you like listening to?</string>
+    <string name="artist_setup_hint">You can change your choices under Recommendations in Settings.</string>
+    <string name="artist_setup_search">Find an artist</string>
+    <string name="artist_setup_clear">Clear search</string>
+    <string name="artist_setup_photo">Photo credit</string>
+    <string name="artist_setup_progress">%1$d of %2$d selected</string>
+    <string name="artist_setup_selected">%1$d selected</string>
+    <string name="artist_setup_imported">From your favorites · %1$d</string>
+    <string name="artist_setup_limit">60 artists selected. Deselect one to add another.</string>
+    <string name="artist_setup_empty">There are no artists in the catalog yet.</string>
+    <string name="artist_setup_no_results">No artists found. Try a different name.</string>
+    <string name="artist_setup_loading">Loading artists…</string>
+    <string name="artist_setup_saving">Saving your choices…</string>
+    <string name="artist_setup_save_failed">Could not save your choices. Try again.</string>
+    <string name="artist_setup_load_failed">Could not load artists. Check the connection to Sona.</string>
+    <string name="artist_setup_retry_load">Could not load · retry</string>
+    <string name="artist_setup_retry">Retry</string>
+    <string name="artist_setup_continue">Continue</string>
+    <string name="artist_setup_cancel">Cancel</string>
+    <string name="artist_setup_confirm">Save your choices?</string>
+    <string name="artist_setup_warning">Your new choices may replace the current My Wave mix. Listening history and likes will still shape recommendations.</string>
+    <string name="artist_setup_save">Save choices</string>
+    <string name="artist_setup_offer">Import your favorite tracks?</string>
+    <string name="artist_setup_offer_body">Paste a link to your favorites or a playlist. You can review the tracks before adding them, or import later from My Music.</string>
+    <string name="artist_setup_link">Link to favorites or a playlist</string>
+    <string name="artist_setup_wrong_import">Use “Import by link” to save this collection separately. Enter a different link to import favorites.</string>
+    <string name="artist_setup_later">Later</string>
+</resources>

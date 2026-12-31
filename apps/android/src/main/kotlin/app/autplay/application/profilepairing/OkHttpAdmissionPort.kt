@@ -54,7 +54,11 @@ class OkHttpAdmissionPort(
             client.newCall(builder.build()).execute().use { response ->
                 if (!response.header("Cache-Control").orEmpty().contains("no-store")) return@use PairingNetworkResult.Failure("admission_request_unavailable")
                 val raw = response.body.string().take(16384); val root = Json.parseToJsonElement(raw).jsonObject
-                if (!response.isSuccessful) PairingNetworkResult.Failure(root["error"]?.jsonObject?.get("code")?.jsonPrimitive?.content ?: "admission_request_unavailable") else PairingNetworkResult.Success(parse(root))
+                if (!response.isSuccessful) {
+                    val code = root["error"]?.jsonObject?.get("code")?.jsonPrimitive?.content
+                    PairingNetworkResult.Failure(code ?: "admission_response_invalid", connectionIssue =
+                        PairingConnectionIssue(PairingConnectionFailure.HTTP, requestId = "", status = response.code))
+                } else PairingNetworkResult.Success(parse(root))
             }
         } catch (_: Exception) { PairingNetworkResult.Failure("admission_request_unavailable") }
         finally { bearer?.fill(0) }

@@ -2,9 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <application android:usesCleartextTraffic="true">
-        <!-- Lets isolated Compose tests run on a connected, locked physical QA device. -->
+        <!-- Match MainActivity so a phone lying sideways does not rotate between isolated Compose tests. -->
         <activity
             android:name="androidx.activity.ComponentActivity"
+            android:screenOrientation="portrait"
             android:showWhenLocked="true"
             android:turnScreenOn="true"
             tools:targetApi="27" />

@@ -2,6 +2,7 @@ package app.autplay.playback.presentation
 
 import androidx.media3.common.Player
 import app.autplay.application.playback.ActiveQueueContext
+import app.autplay.playback.PlaybackUnavailableReason
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -121,6 +122,44 @@ class PlaybackPresentationPolicyTest {
     }
 
     @Test
+    fun committedSeekSurvivesATickButNotItsAcknowledgementOrATimelineChange() {
+        val state = seekableState(durationMs = 180_000)
+        val previous = state.copy(positionMs = 15_000, seekPreviewPositionMs = 95_000)
+        val tick = state.copy(positionMs = 15_400)
+        assertEquals(95_000L, pendingSeekPosition(previous, tick, positionChanged = false))
+        assertEquals(95_000L, pendingSeekPosition(previous, tick, positionChanged = true))
+        assertNull(pendingSeekPosition(previous, tick.copy(positionMs = 95_030), positionChanged = true))
+        assertNull(pendingSeekPosition(previous, tick.copy(mediaId = "entry-2"), positionChanged = false))
+        assertNull(pendingSeekPosition(previous, tick.copy(context = ordinary.copy(snapshotId = "replacement")), false))
+        assertNull(pendingSeekPosition(previous, tick.copy(durationMs = 190_000), positionChanged = false))
+        assertNull(pendingSeekPosition(previous, tick.copy(seekEnabled = false), positionChanged = false))
+    }
+
+    @Test
+    fun secondDownloadedSeekIgnoresTheFirstReplyAndBufferingUntilItsOwnPositionArrives() {
+        val state = seekableState(durationMs = 180_000).copy(
+            source = PlaybackSourcePresentation.Download, positionMs = 15_000, isPlaying = true,
+        )
+        val port = FakePlaybackCommandPort()
+        fun seek(target: Long): PlaybackPresentationState {
+            val drag = TimelineSeekGesture.drag(TimelineSeekGesture.begin(state, 30_000), target)
+            val result = TimelineSeekGesture.commit(drag, state)
+            val command = requireNotNull(result.commit)
+            assertTrue(PlaybackCommandBoundary.commitSeek(port, ordinary, command, state.canSeek))
+            assertNull(TimelineSeekGesture.commit(result.state, state).commit)
+            return state.copy(seekPreviewPositionMs = command.positionMs)
+        }
+        val first = seek(95_000)
+        val second = seek(42_000)
+        val late = state.copy(positionMs = requireNotNull(first.seekPreviewPositionMs),
+            playbackStatus = PlaybackStatus.Buffering, isPlaying = false)
+        assertEquals(42_000L, pendingSeekPosition(second, late, positionChanged = true))
+        assertEquals(42_000L, pendingSeekPosition(second, late.copy(positionMs = 95_400), positionChanged = false))
+        assertNull(pendingSeekPosition(second, late.copy(positionMs = 42_000), positionChanged = true))
+        assertEquals(listOf(95_000L, 42_000L), port.seekPositions)
+    }
+
+    @Test
     fun positionTicksAndPauseDoNotInvalidateTheDisplayedTrack() {
         val displayed = seekableState(durationMs = 90_000).copy(isPlaying = true, positionMs = 500)
         val paused = displayed.copy(isPlaying = false, positionMs = 900)
@@ -217,6 +256,52 @@ class PlaybackPresentationPolicyTest {
     }
 
     @Test
+    fun temporaryVariantOutageAllowsPlayOnlyForTheCurrentOrdinaryEntry() {
+        val port = FakePlaybackCommandPort(
+            sourceAvailable = false, unavailableReason = PlaybackUnavailableReason.VAULT_NETWORK_UNAVAILABLE.name,
+        )
+        assertFalse(PlaybackCommandBoundary.togglePlayPause(port, ActiveQueueContext.Loading))
+        assertFalse(PlaybackCommandBoundary.togglePlayPause(port, ordinary.copy(queueType = "WAVE")))
+        assertFalse(PlaybackCommandBoundary.togglePlayPause(port, ordinary.copy(queueType = "GUEST_WAVE")))
+        assertFalse(PlaybackCommandBoundary.togglePlayPause(port, ordinary.copy(currentEntryId = "entry-2")))
+        port.commandAvailable = false
+        assertFalse(PlaybackCommandBoundary.canRetryVariant(port, ordinary))
+        assertFalse(PlaybackCommandBoundary.togglePlayPause(port, ordinary))
+        port.commandAvailable = true
+        assertFalse(PlaybackCommandBoundary.toggleShuffle(port, ordinary))
+        assertFalse(PlaybackCommandBoundary.cycleRepeatMode(port, ordinary))
+        assertFalse(PlaybackCommandBoundary.commitSeek(
+            port, ordinary, TimelineSeekGesture.Commit("entry-1", 500), seekable = true,
+        ))
+        assertEquals(0, port.totalLocalCalls)
+        assertTrue(PlaybackCommandBoundary.togglePlayPause(port, ordinary))
+        assertEquals(1, port.playCalls)
+        assertFalse(PlaybackCommandBoundary.playIfPaused(port, ordinary))
+        assertTrue(PlaybackCommandBoundary.togglePlayPause(port, ordinary))
+        assertEquals(1, port.pauseCalls)
+    }
+
+    @Test
+    fun onlyVaultNetworkFailureEnablesPlayOnAnUnresolvedSource() {
+        val reasons = PlaybackUnavailableReason.entries.map { it.name } + listOf(null, "NETWORK_RECOVERY_EXHAUSTED", "WAVE_EXCLUDED")
+        for (reason in reasons) {
+            val port = FakePlaybackCommandPort(sourceAvailable = false, unavailableReason = reason)
+            val state = PlaybackPresentationState(
+                mediaId = port.mediaId,
+                context = ordinary,
+                controls = PlaybackCommandBoundary.gate(port, ordinary, Player.COMMAND_PLAY_PAUSE),
+                vaultRetryEnabled = PlaybackCommandBoundary.canRetryVariant(port, ordinary),
+            )
+            val retry = reason == PlaybackUnavailableReason.VAULT_NETWORK_UNAVAILABLE.name
+            assertEquals(reason, retry, state.canTogglePlayPause)
+            assertFalse(reason, state.canNavigateQueue)
+            assertEquals(reason, PlaybackControlGate.Locked(PlaybackControlLockReason.SOURCE_UNAVAILABLE), state.controls)
+            assertEquals(reason, retry, PlaybackCommandBoundary.togglePlayPause(port, ordinary))
+            assertEquals(reason, if (retry) 1 else 0, port.totalLocalCalls)
+        }
+    }
+
+    @Test
     fun unavailableMarkerCannotReachTheMedia3PlayCommand() {
         val port = FakePlaybackCommandPort(sourceAvailable = false)
 
@@ -287,7 +372,9 @@ class PlaybackPresentationPolicyTest {
     private class FakePlaybackCommandPort(
         override val sourceAvailable: Boolean = true,
         override val mediaId: String = "entry-1",
+        override val unavailableReason: String? = null,
     ) : PlaybackCommandPort {
+        var commandAvailable = true
         override var hasPlayIntent: Boolean = false
         override var shuffleModeEnabled: Boolean = false
             set(value) {
@@ -304,7 +391,7 @@ class PlaybackPresentationPolicyTest {
         val totalLocalCalls: Int
             get() = seekPositions.size + playCalls + pauseCalls + shuffleCalls + repeatCalls
 
-        override fun isCommandAvailable(command: Int): Boolean = true
+        override fun isCommandAvailable(command: Int): Boolean = commandAvailable
 
         override fun seekTo(positionMs: Long) {
             seekPositions += positionMs

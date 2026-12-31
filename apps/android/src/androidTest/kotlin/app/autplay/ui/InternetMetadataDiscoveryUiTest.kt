@@ -34,6 +34,7 @@ import app.autplay.data.settings.NonSecretSettings
 import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
+import app.autplay.ui.core.DetailKind
 import app.autplay.ui.core.DetailTarget
 import app.autplay.ui.core.LibrarySection
 import java.io.IOException
@@ -156,6 +157,50 @@ class InternetMetadataDiscoveryUiTest {
         waitTag("catalogue-card-musicbrainz:release_track:$TRACK_ONE")
         compose.onNodeWithTag("catalogue-back").assertDoesNotExist()
         assertTrue(port.pages.isEmpty() && port.searches.isEmpty() && work.requests.isEmpty())
+    }
+
+    @Test fun hidingArtistProgressKeepsTheSelectedAlbumsAndTheirPendingRequest() {
+        val loading = mutableStateOf(true)
+        val response = CompletableDeferred<InternetMetadataDiscoveryPage>()
+        val requests = CopyOnWriteArrayList<String>()
+        val port = FakePort().apply {
+            artistTracks = { artist, offset ->
+                requests += "tracks/$artist/$offset"
+                page(emptyList())
+            }
+            artistReleases = { artist, offset ->
+                requests += "albums/$artist/$offset"
+                response.await()
+            }
+        }
+        val session = InternetMusicUiSession(BINDING, port, FakeWork())
+        val target = DetailTarget(DetailKind.CatalogArtistTracks, ARTIST)
+        compose.setContent {
+            CompositionLocalProvider(LocalInternetMusicSession provides session) {
+                AutPlayTheme(interfaceAnimationsEnabled = false) {
+                    CoreProductDetailScreen(CoreProductDetailUiState(target, recordingsLoading = loading.value))
+                }
+            }
+        }
+        val albums = context.getString(R.string.library_section_albums)
+        val tracks = context.getString(R.string.catalog_popular_tracks)
+        val status = context.getString(R.string.detail_loading)
+        compose.onNodeWithText(context.getString(R.string.music_internet_empty)).assertExists()
+        compose.onNode(hasText(albums) and hasClickAction()).performClick()
+        compose.onNodeWithTag("artist-metadata-progress").assertIsDisplayed()
+        compose.onNodeWithText(status).assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(2, requests.size)
+            loading.value = false
+        }
+        compose.onNodeWithTag("artist-metadata-progress").assertDoesNotExist()
+        compose.onNodeWithText(status).assertIsDisplayed()
+        compose.onNode(hasText(tracks) and hasClickAction()).assertExists()
+        response.complete(page(listOf(release("Pending album"))))
+        waitTag("catalogue-card-musicbrainz:release:$RELEASE")
+        compose.onNodeWithText(status).assertDoesNotExist()
+        compose.onNodeWithText("Pending album").assertExists()
+        assertEquals(listOf("tracks/$ARTIST/0", "albums/$ARTIST/0"), requests.toList())
     }
 
     @Test fun artistCardsKeepRankButHideKnownZeroAndMissingCountsInBothLanguages() {
@@ -1108,13 +1153,16 @@ class InternetMetadataDiscoveryUiTest {
         var discovery: suspend (String, InternetMetadataDiscoveryKind, Int) -> InternetMetadataDiscoveryPage = { _, _, _ -> error("Unexpected discovery") }
         var releaseTracks: suspend (String, Int) -> InternetMetadataDiscoveryPage = { _, _ -> error("Unexpected release navigation") }
         var artistTracks: suspend (String, Int) -> InternetMetadataDiscoveryPage = { _, _ -> error("Unexpected artist navigation") }
+        var artistReleases: suspend (String, Int) -> InternetMetadataDiscoveryPage = { id, offset -> artistTracks(id, offset) }
         var hydrate: suspend (MusicCatalogueContextRequest) -> MusicCatalogueContext = { error("Unexpected context admission") }
         var source: suspend (String, String, String?) -> InternetMusicSearch = { _, _, _ -> error("Unexpected source search") }
         override suspend fun discoverMusic(query: String, kind: InternetMetadataDiscoveryKind, limit: Int, offset: Int): InternetMetadataDiscoveryPage {
             assertEquals(25, limit); pages += query; return discovery(query, kind, offset)
         }
-        override suspend fun discoveryArtistReleases(id: String, limit: Int, offset: Int): InternetMetadataDiscoveryPage =
-            discoveryArtistTracks(id, limit, offset)
+        override suspend fun discoveryArtistReleases(id: String, limit: Int, offset: Int): InternetMetadataDiscoveryPage {
+            assertEquals(25, limit)
+            return artistReleases(id, offset)
+        }
 
         override suspend fun discoveryArtistTracks(id: String, limit: Int, offset: Int): InternetMetadataDiscoveryPage {
             assertEquals(25, limit); return artistTracks(id, offset)

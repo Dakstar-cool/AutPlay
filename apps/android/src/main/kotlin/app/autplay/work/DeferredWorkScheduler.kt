@@ -64,14 +64,24 @@ interface DeferredWorkScheduler {
 // Shared across the foreground poll, manual taps and worker instances. Never hold across I/O
 // with Sona. The worker rechecks its admission after an overlapping backoff replacement.
 internal val syncWorkAdmission = Mutex()
+internal const val MANUAL_SYNC_TAG = "autplay-manual-sync"
 
 /** WorkManager adapter which passes only typed stable IDs through input [Data]. */
 class WorkManagerDeferredWorkScheduler(
     private val workManager: WorkManager,
     private val workerClass: Class<out ListenableWorker>,
 ) : DeferredWorkScheduler {
-    // Keep an edit committed while a worker is draining durable even across a manual retry.
+    // The durable payload lives in Room. Keep one successor for edits committed during a
+    // running exchange. A queued (including backed-off) worker has not read those edits yet,
+    // so appending once per play/import would just replay empty bind/pull cycles on reconnect.
+    // SyncWorker takes this same lock before reading the journal.
     override suspend fun enqueue(request: DeferredWorkRequest) = syncWorkAdmission.withLock {
+        if (request.kind == DeferredWorkKind.SYNC) {
+            val chain = workManager.getWorkInfosForUniqueWorkFlow(request.uniqueName()).first()
+            if (chain.any { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.BLOCKED }) {
+                return@withLock
+            }
+        }
         enqueue(request, ExistingWorkPolicy.APPEND_OR_REPLACE)
     }
 
@@ -83,14 +93,16 @@ class WorkManagerDeferredWorkScheduler(
         scheduleIfNeeded(request, advanceRetry = false, existingOnly = true)
 
     override suspend fun enqueueManual(request: DeferredWorkRequest, networkAvailable: Boolean) =
-        scheduleIfNeeded(request, advanceRetry = networkAvailable)
+        scheduleIfNeeded(request, advanceRetry = networkAvailable, manual = true)
 
-    private suspend fun scheduleIfNeeded(request: DeferredWorkRequest, advanceRetry: Boolean, existingOnly: Boolean = false) =
+    private suspend fun scheduleIfNeeded(
+        request: DeferredWorkRequest, advanceRetry: Boolean, existingOnly: Boolean = false, manual: Boolean = false,
+    ) =
         syncWorkAdmission.withLock {
             val active = workManager.getWorkInfosForUniqueWorkFlow(request.uniqueName())
                 .first().filterNot { it.state.isFinished }
             if (active.isEmpty()) {
-                if (!existingOnly) enqueue(request, ExistingWorkPolicy.KEEP)
+                if (!existingOnly) enqueue(request, ExistingWorkPolicy.KEEP, manual)
                 return@withLock
             }
             // Blocked successors represent edits already in Room. If the head is waiting for
@@ -99,12 +111,12 @@ class WorkManagerDeferredWorkScheduler(
             val queued = active.singleOrNull { it.state == WorkInfo.State.ENQUEUED } ?: return@withLock
             val legacyRestriction = queued.constraints.requiredNetworkType == NetworkType.UNMETERED
             val delayed = queued.runAttemptCount > 0 && queued.nextScheduleTimeMillis > System.currentTimeMillis()
-            if (legacyRestriction || (advanceRetry && delayed)) enqueue(request, ExistingWorkPolicy.REPLACE)
+            if (legacyRestriction || (advanceRetry && delayed)) enqueue(request, ExistingWorkPolicy.REPLACE, manual)
         }
 
     override suspend fun reconcile(request: DeferredWorkRequest) = enqueueIfIdle(request)
 
-    private suspend fun enqueue(request: DeferredWorkRequest, policy: ExistingWorkPolicy) {
+    private suspend fun enqueue(request: DeferredWorkRequest, policy: ExistingWorkPolicy, manual: Boolean = false) {
         val workRequest = OneTimeWorkRequest.Builder(workerClass)
             .setInputData(request.toInputData())
             .setConstraints(
@@ -114,6 +126,7 @@ class WorkManagerDeferredWorkScheduler(
             )
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, java.time.Duration.ofSeconds(10))
             .addTag("autplay-deferred-${request.kind.name.lowercase()}")
+            .apply { if (manual && request.kind == DeferredWorkKind.SYNC) addTag(MANUAL_SYNC_TAG) }
             .build()
         workManager.enqueueUniqueWork(
             request.uniqueName(),

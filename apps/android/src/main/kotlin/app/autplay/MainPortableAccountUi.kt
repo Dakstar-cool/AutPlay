@@ -50,7 +50,9 @@ internal fun rememberPortableAccountUi(runtime: PortableAccountRuntime, settings
     }
     return MainPortableAccountUi(PortableAccountUiState(status, settings.activeServerProfileId != null,
         pairing.pairing is PairingState.AwaitingTrust && pairing.trustConfirmed, status.serverPublicId ?: settings.pendingPublicId),
-        PortableAccountActions(create = runtime::create, connect = runtime::connect, signOut = runtime::signOut,
+        PortableAccountActions(create = runtime::create, connect = runtime::connect, registerNew = runtime::registerNew,
+            registerProfile = runtime::registerProfile,
+            signOut = runtime::signOut,
             refreshProfile = { scope.launch { runtime.refresh() } },
             revokeOtherDevice = runtime::revokeOtherDevice,
             exportRecovery = { restore.showCopy(code = false) },

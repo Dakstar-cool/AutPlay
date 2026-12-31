@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -39,6 +40,17 @@ internal const val HOME_RELEASE_REFRESH_MS = 60 * 60_000L
 internal const val HOME_PENDING_RELEASE_REFRESH_MS = 30_000L
 private const val UNRESOLVED_ARTIST = """{"artist_mbid":null}"""
 
+// Keep a server cooldown across Home visits and lifecycle restarts for this binding.
+internal class HomeReleaseBackoff {
+    private var notBeforeMs = 0L
+
+    fun pause(now: Long, retryAfterMs: Long) {
+        notBeforeMs = now + maxOf(HOME_PENDING_RELEASE_REFRESH_MS, retryAfterMs)
+    }
+
+    fun remaining(now: Long) = (notBeforeMs - now).coerceIn(0L, 86_400_000L)
+}
+
 // The transport turns a final 401 or 403 into SessionRequiredException before returning to Home.
 internal fun stopsHomeReleaseRefresh(error: Throwable?): Boolean =
     error is SessionRequiredException ||
@@ -48,6 +60,7 @@ internal fun stopsHomeReleaseRefresh(error: Throwable?): Boolean =
 internal fun rememberPersonalReleases(
     context: Context, binding: ClientEventBinding?, visible: Boolean, retry: Boolean,
 ): HomeReleaseFeed {
+    val backoff = remember(binding) { HomeReleaseBackoff() }
     if (!visible || binding == null) return HomeReleaseFeed()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     return key(binding, retry) {
@@ -90,6 +103,7 @@ internal fun rememberPersonalReleases(
                         audience.keys, true, binding.userId.value, profile,
                         { LocalDate.now(ZoneOffset.UTC) },
                         explicitSubscriptions = audience.filterValues { it }.keys,
+                        backoff = backoff,
                         read = { tryCatalogCache { dao.catalogPage(profile, it) } },
                         save = { page -> tryCatalogCache { dao.putCatalogPage(page) } },
                         discard = { page -> tryCatalogCache {
@@ -133,6 +147,7 @@ internal suspend fun loadHomeCatalogueReleases(
     explicitSubscriptions: Set<String>? = null,
     publishEditions: ((List<CoreReleaseSummary>, List<CoreReleaseSummary>) -> Unit)? = null,
     report: (HomeReleaseStatus) -> Unit = {},
+    backoff: HomeReleaseBackoff = HomeReleaseBackoff(),
 ) {
     val selected = artists.distinct()
     val results = linkedMapOf<String, HomeReleaseFeed>()
@@ -263,14 +278,18 @@ internal suspend fun loadHomeCatalogueReleases(
 
     suspend fun refresh(batch: List<HomeReleaseArtist>): Boolean {
         if (batch.isEmpty()) return true
+        val remaining = backoff.remaining(now())
+        if (remaining > 0) waitForRefresh(remaining)
         val api = server() ?: return batch.all(::externalOnly)
         var written = false
         // Bound in-flight work independently of the size of the listening history.
-        for (group in batch.chunked(if (followed) 1 else 2)) {
+        val width = if (followed) 1 else 2
+        for ((index, group) in batch.chunked(width).withIndex()) {
             val pages = coroutineScope {
                 group.map { artist -> async { fetch(artist, api) } }.awaitAll()
             }
             var stop = false
+            var defer = false
             for ((artist, response) in group.zip(pages)) {
                 val (revoked, result, unresolved) = response
                 if (revoked != null) {
@@ -287,8 +306,18 @@ internal suspend fun loadHomeCatalogueReleases(
                 }
                 val fresh = result.getOrNull()
                 if (fresh == null) {
-                    if (externalOnly(artist)) continue
                     val error = result.exceptionOrNull()
+                    if (error is ServerFeatureHttpException && error.status == 503 &&
+                        (error.retryable != false || error.errorCode == "music_discovery_disabled")) {
+                        // All artists share catalogue capacity. A new artist must not bypass
+                        // Retry-After or multiply the two retries by the size of the audience.
+                        val wait = error.retryAfterMs ?: 0L
+                        backoff.pause(now(), wait)
+                        if (followed && wait <= HOME_PENDING_RELEASE_REFRESH_MS &&
+                            error.errorCode != "music_discovery_disabled") defer = true
+                        else stop = true
+                    }
+                    if (externalOnly(artist)) continue
                     val retryable = error == null || error is java.io.IOException ||
                         (error is ServerFeatureHttpException && error.status in listOf(502, 503, 504) &&
                             error.retryable != false && (error.retryAfterMs ?: 0) <= HOME_PENDING_RELEASE_REFRESH_MS)
@@ -309,6 +338,14 @@ internal suspend fun loadHomeCatalogueReleases(
             if (stop) {
                 if (written) trim()
                 return batch.all(::externalOnly)
+            }
+            if (defer) {
+                for (artist in batch.drop((index + 1) * width)) {
+                    if (!externalOnly(artist)) statuses[artist.source] = HomeReleaseStatus.Unavailable
+                    pending += artist
+                }
+                lastPendingMs = now()
+                break
             }
         }
         if (written) trim()

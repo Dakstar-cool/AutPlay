@@ -399,6 +399,7 @@ class InternetMetadataTransportTest {
     }
 
     private class HomePages {
+        val backoff = app.autplay.HomeReleaseBackoff()
         var clock = 5_000_000L
         val cache = mutableMapOf<String, CatalogPage>()
         val waits = mutableListOf<Long>()
@@ -417,6 +418,7 @@ class InternetMetadataTransportTest {
             loadHomeCatalogueReleases(
                 artists, followed, "owner", "profile", { today },
                 explicitSubscriptions = explicit,
+                backoff = backoff,
                 read = { cache[it] }, save = { cache[it.pageKey] = it }, server = { repository },
                 discard = { cache.remove(it.pageKey, it) },
                 publish = { cards = it },
@@ -488,6 +490,62 @@ class InternetMetadataTransportTest {
             pages.load(repository)
             assertTrue(pages.cards.isEmpty())
             assertEquals(3, server.requestCount)
+        }
+    }
+
+    @Test
+    fun busyCatalogueDefersTheWholeAudienceAndResumesWithoutLosingCards() = runBlocking {
+        withRepository { server, repository ->
+            val pages = HomePages()
+            server.enqueue(success(homeOverview(false)))
+            server.enqueue(errorResponse(503, "music_discovery_busy", true).setHeader("Retry-After", "2"))
+            server.enqueue(success(homeOverview(false, OTHER_RELEASE, OTHER_OPERATION)))
+            server.enqueue(success(homeOverview(false, null, OPERATION)))
+            pages.load(repository, artists = listOf(ARTIST, OTHER_OPERATION, OPERATION)) {
+                assertEquals(2, server.requestCount)
+                assertEquals(RELEASE, pages.cards.single().mbid)
+            }
+            assertEquals(listOf(30_000L), pages.waits)
+            assertEquals(HomeReleaseStatus.Ready, pages.statuses.last())
+            assertEquals(3, pages.cache.size)
+            for (id in listOf(ARTIST, OTHER_OPERATION, OTHER_OPERATION, OPERATION)) {
+                assertGet(take(server), "/api/v1/music/discovery/artists/$id/overview")
+            }
+        }
+    }
+
+    @Test
+    fun catalogueOutageHasOneRetryBudgetForHundredsOfArtists() = runBlocking {
+        val artists = (1..250).map { java.util.UUID(0, it.toLong()).toString() }
+        for (retryAfter in listOf("2", "60")) withRepository { server, repository ->
+            val pages = HomePages()
+            val attempts = if (retryAfter == "2") 3 else 1
+            repeat(attempts) {
+                server.enqueue(errorResponse(503, "music_discovery_unavailable", true).setHeader("Retry-After", retryAfter))
+            }
+            server.enqueue(errorResponse(429, "rate_limited", true))
+            pages.load(repository, artists = artists) {
+                assertEquals(pages.waits.size, server.requestCount)
+            }
+            assertEquals(attempts, server.requestCount)
+            assertEquals(List(attempts - 1) { 30_000L }, pages.waits)
+            assertEquals(HomeReleaseStatus.Unavailable, pages.statuses.last())
+            assertTrue(pages.cache.isEmpty())
+        }
+    }
+
+    @Test
+    fun reopeningHomeHonoursTheRemainingCatalogueCooldown() = runBlocking {
+        withRepository { server, repository ->
+            val pages = HomePages()
+            server.enqueue(errorResponse(503, "music_discovery_busy", true).setHeader("Retry-After", "60"))
+            pages.load(repository)
+            assertEquals(HomeReleaseStatus.Unavailable, pages.statuses.last())
+            pages.clock += 12_000
+            server.enqueue(success(homeOverview(false)))
+            pages.load(repository) { assertEquals(1, server.requestCount) }
+            assertEquals(listOf(48_000L), pages.waits)
+            assertEquals(HomeReleaseStatus.Ready, pages.statuses.last())
         }
     }
 

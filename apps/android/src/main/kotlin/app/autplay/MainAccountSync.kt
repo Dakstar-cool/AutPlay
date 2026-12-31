@@ -105,7 +105,8 @@ internal fun rememberAccountSync(
             }
         }
 
-        fun submit(repair: Boolean) {
+        fun submit(repair: Boolean, includeAccount: Boolean = true) {
+            if (repair && latest.journalMismatch) return
             if (submitting || latest.work == SyncWorkState.RUNNING || latest.work == SyncWorkState.QUEUED) return
             submitting = true
             failed = false
@@ -117,7 +118,7 @@ internal fun rememberAccountSync(
                         if (!settingsStore.settings.first().ownsSync(binding, settings)) return@launch
                     }
                     scheduler.enqueueManual(request, latest.networkAvailable)
-                    enqueueAccount()
+                    if (includeAccount && !latest.journalMismatch) enqueueAccount()
                     if (repair && latest.networkAvailable && settingsStore.settings.first().ownsSync(binding, settings)) {
                         AutPlayRuntime.reconcileListeningSync(context, binding)
                     }
@@ -131,12 +132,29 @@ internal fun rememberAccountSync(
             }
         }
 
-        // A successful worker can be the first evidence of recovery on an unchanged Wi-Fi link.
-        // Never replay enrollment. Only a fresh capabilities check can restore a blocked binding.
         val observingSince = remember { System.currentTimeMillis() }
+        var accountIdleSince by remember { mutableStateOf(observingSince) }
+        // A large account transfer can outlast the library polling interval. Start
+        // its quiet period at completion, not at screen creation or library success.
+        LaunchedEffect(work.accountWork) {
+            if (work.accountWork == SyncWorkState.IDLE) accountIdleSince = System.currentTimeMillis()
+        }
+        var lostNetwork by remember { mutableStateOf(!initiallyOnline) }
+        LaunchedEffect(online) {
+            if (!online) {
+                lostNetwork = true
+            } else if (lostNetwork) {
+                lostNetwork = false
+                // Only advance a network retry. Never advance business backoff (such
+                // as rate limiting), replay enrolment or replace a running exchange.
+                if (latest.shouldResumeAfterNetworkLoss()) submit(false, includeAccount = false)
+            }
+        }
         LaunchedEffect(work.work, stored.lastAttemptAtMs) {
             if (work.work == SyncWorkState.RUNNING || (stored.lastAttemptAtMs ?: 0L) >= observingSince) failed = false
         }
+        // A successful worker can be the first evidence of recovery on an unchanged Wi-Fi link.
+        // Never replay enrollment. Only a fresh capabilities check can restore a blocked binding.
         LaunchedEffect(stored.lastSuccessAtMs) {
             val completed = stored.lastSuccessAtMs ?: return@LaunchedEffect
             if (commit != null && completed >= observingSince && settingsStore.settings.first().ownsSync(binding, settings)) {
@@ -165,7 +183,7 @@ internal fun rememberAccountSync(
                             foreground.enqueueIfIdle(request)
                             // The account worker owns its own backoff and retry budget.
                             // After a terminal failure, leave it for an explicit refresh.
-                            if (latest.shouldPollAccount(observingSince, System.currentTimeMillis())) enqueueAccount()
+                            if (latest.shouldPollAccount(accountIdleSince, System.currentTimeMillis())) enqueueAccount()
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -184,14 +202,19 @@ private const val IDLE_POLL_INTERVAL_MS = 30_000L
 
 // MainActivity already schedules an initial account pass immediately after persisting ownership.
 // A fast response can finish before Room emits its first sync status. KEEP alone cannot join it then.
-internal fun SyncStatus.shouldPollAccount(observingSince: Long, nowMs: Long): Boolean =
+internal fun SyncStatus.shouldPollAccount(idleSince: Long, nowMs: Long): Boolean =
     accountWork == SyncWorkState.IDLE &&
-        (pending > 0 || nowMs - observingSince !in 0L until IDLE_POLL_INTERVAL_MS)
+        (pending > 0 || nowMs - idleSince !in 0L until IDLE_POLL_INTERVAL_MS)
+
+internal fun SyncStatus.shouldResumeAfterNetworkLoss(): Boolean =
+    networkAvailable && work == SyncWorkState.RETRY &&
+        (serverUnavailable || timedOut || lastErrorCode == "NETWORK_INTERRUPTED")
 
 internal fun SyncStatus.shouldPoll(verifiedAtMs: Long?, nowMs: Long): Boolean {
     if (bootstrapState == "LOADING" || work == SyncWorkState.RUNNING || work == SyncWorkState.QUEUED ||
         work == SyncWorkState.RETRY) return false
     if (sessionRequired || trustError || accessDenied) return (verifiedAtMs ?: 0L) > (lastAttemptAtMs ?: 0L)
+    if (journalMismatch || lastErrorCode == "SYNC_PAGE_STALLED" || work == SyncWorkState.FAILED) return false
     // Keep checking local changes every five seconds. Do not start two empty exchanges
     // on every tick or immediately after the user just refreshed the same profile.
     val elapsed = lastSuccessAtMs?.let { nowMs - it }

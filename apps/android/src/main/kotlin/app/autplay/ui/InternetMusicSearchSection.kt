@@ -437,15 +437,15 @@ internal fun rememberInternetMusicRows(
                 }
                 TrackActionsMenu(Modifier.testTag("source-actions-${candidate.id}")) { dismiss ->
                     if (libraryStatus != null && onAddMatch != null) {
-                        DropdownMenuItem(text = { Text(stringResource(R.string.playlist_add_selected)) },
+                        AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.playlist_add_selected)) },
                             onClick = { dismiss(); onAddMatch(match) })
                     }
-                    DropdownMenuItem(text = { Text(stringResource(R.string.music_add_vault)) },
+                    AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.music_add_vault)) },
                         enabled = !active && !completed && !failed && profile != null, onClick = { dismiss(); acquire(candidate.id, workId, false) })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.music_add_download)) },
+                    AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.music_add_download)) },
                         enabled = canDownload, onClick = { dismiss(); acquire(candidate.id, workId, true) })
                     if (failed) {
-                        DropdownMenuItem(text = { Text(stringResource(R.string.music_retry)) },
+                        AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.music_retry)) },
                             modifier = Modifier.testTag("source-acquisition-retry"), onClick = {
                                 dismiss()
                                 retrySearch(true)
@@ -453,7 +453,7 @@ internal fun rememberInternetMusicRows(
                     }
                     match.sources.filter { it.id != candidate.id && (search.complete || it.actionSearchId != null) }
                         .forEach { other ->
-                            DropdownMenuItem(text = { Text(stringResource(R.string.search_use_source, other.provider)) },
+                            AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.search_use_source, other.provider)) },
                                 modifier = Modifier.testTag("source-switch-${other.id}"),
                                 onClick = {
                                     dismiss()

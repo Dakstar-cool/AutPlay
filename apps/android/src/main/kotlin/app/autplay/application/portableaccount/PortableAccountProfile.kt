@@ -41,6 +41,8 @@ internal fun PortableAccountStatus.forSettings(settings: NonSecretSettings): Por
     val mismatch = !settings.accountSignedOut && settings.m5Binding != null &&
         settings.portableAccountId != null && settings.activeUserId?.value != settings.portableAccountId
     return copy(profileContext = key, verifiedLogin = hint, publicId = null, serverPublicId = null,
+        // A confirmed QR binding supersedes the earlier registration form's login collision.
+        error = error.takeUnless { it == "PUBLIC_ID_UNAVAILABLE" && settings.activeServerProfileId != null && key != null },
         serverCopyReady = false, profileFailure = ProfileLoadFailure.OWNER_MISMATCH.takeIf { mismatch },
         recoveryUnsaved = false, offlineRecoveryAllowed = false)
 }

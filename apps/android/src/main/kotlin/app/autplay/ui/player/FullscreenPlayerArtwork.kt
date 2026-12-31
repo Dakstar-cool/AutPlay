@@ -2,6 +2,7 @@ package app.autplay.ui.player
 
 import android.view.WindowManager
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -22,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -54,6 +56,7 @@ internal fun FullscreenPlayerArtwork(
     painter: Painter?,
     coverOnScreen: Rect,
     animations: Boolean,
+    progress: Animatable<Float, AnimationVector1D> = remember { Animatable(0f) },
     onClosed: () -> Unit,
 ) {
     var closing by remember { mutableStateOf(false) }
@@ -61,31 +64,34 @@ internal fun FullscreenPlayerArtwork(
         onDismissRequest = { closing = true },
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
-        // Only this window goes immersive. Closing it restores the player's system bars.
         val view = LocalView.current
+        val window = (view.parent as DialogWindowProvider).window
+        val controller = remember(view) { WindowCompat.getInsetsController(window, view) }
         DisposableEffect(view) {
-            val window = (view.parent as DialogWindowProvider).window
             window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             window.setWindowAnimations(0)
-            val controller = WindowCompat.getInsetsController(window, view)
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
             onDispose { }
         }
 
-        val progress = remember { Animatable(if (animations) 0f else 1f) }
         var origin by remember { mutableStateOf<Offset?>(null) }
         LaunchedEffect(origin != null, closing, animations) {
             if (origin == null) return@LaunchedEffect
+            // Change the insets behind the opaque viewer so the player's bottom bar cannot flash.
+            if (closing) controller.show(WindowInsetsCompat.Type.systemBars())
             val target = if (closing) 0f else 1f
             if (animations) progress.animateTo(target, tween(if (closing) 200 else 280))
             else progress.snapTo(target)
-            if (closing) onClosed()
+            if (closing) {
+                // Let the player draw its restored cover before removing the separate window.
+                if (animations) withFrameNanos { }
+                onClosed()
+            } else controller.hide(WindowInsetsCompat.Type.systemBars())
         }
         BoxWithConstraints(
             Modifier.fillMaxSize()
                 .onGloballyPositioned { origin = it.positionOnScreen() }
-                .drawBehind { drawRect(Color.Black, alpha = progress.value) }
+                .drawBehind { drawRect(Color.Black, alpha = if (animations) progress.value else 1f) }
                 .pointerInput(Unit) { detectTapGestures { closing = true } }
                 .testTag("fullscreen-artwork"),
             contentAlignment = Alignment.Center,
@@ -97,7 +103,7 @@ internal fun FullscreenPlayerArtwork(
                 shape = RectangleShape,
                 modifier = Modifier.aspectRatio(painter.artworkAspectRatio()).graphicsLayer {
                     val start = origin
-                    if (start != null && !coverOnScreen.isEmpty && size.width > 0f) {
+                    if (animations && start != null && !coverOnScreen.isEmpty && size.width > 0f) {
                         val t = progress.value
                         val scale = lerp(coverOnScreen.width / size.width, 1f, t)
                         scaleX = scale
@@ -106,13 +112,13 @@ internal fun FullscreenPlayerArtwork(
                         translationX = offset.x
                         translationY = offset.y
                     }
-                    alpha = if (start != null) 1f else 0f
+                    alpha = if (!animations || start != null) 1f else 0f
                 }.testTag("fullscreen-artwork-image"),
             )
             IconButton(
                 onClick = { closing = true },
                 modifier = Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.safeDrawing)
-                    .padding(12.dp).graphicsLayer { alpha = progress.value }
+                    .padding(12.dp).graphicsLayer { alpha = if (animations) progress.value else 1f }
                     .background(Color.Black.copy(alpha = 0.64f), CircleShape),
             ) {
                 Icon(painterResource(R.drawable.ic_autplay_back), stringResource(R.string.player_close_artwork), tint = Color.White)

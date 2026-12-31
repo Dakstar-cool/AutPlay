@@ -1,5 +1,8 @@
 package app.autplay.ui
 
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -23,9 +26,11 @@ import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -53,6 +58,45 @@ class ExternalCollectionImportTest {
         val reportCalls = AtomicInteger()
         val reportWork = "remote-import-$jobId"
         val syncWork = "autplay-deferred-sync-device-" + binding.deviceId.value + "-" + binding.serverProfileId.value
+
+        suspend fun workSummary(name: String) = workManager.getWorkInfosForUniqueWorkFlow(name).first()
+            .joinToString(prefix = "[", postfix = "]") {
+                "${it.state} attempts=${it.runAttemptCount} network=${it.constraints.requiredNetworkType}"
+            }
+
+        suspend fun failReport(stage: String, cause: Throwable? = null): Nothing {
+            val network = context.getSystemService(ConnectivityManager::class.java)
+            val active = network.activeNetwork
+            val validated = active?.let(network::getNetworkCapabilities)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            val report = dao.remoteImportJob(binding.serverProfileId.value, jobId)
+            val profileActive = settings.settings.first().activeServerProfileId == binding.serverProfileId
+            throw AssertionError(
+                "$stage: report=${workSummary(reportWork)} sync=${workSummary(syncWork)} " +
+                    "room=${report?.state} error=${report?.lastErrorCode} profileActive=$profileActive " +
+                    "network=${active != null} validated=$validated confirms=${confirmCalls.get()} reports=${reportCalls.get()}",
+                cause,
+            )
+        }
+
+        // The saved label is rendered before the dialog's coroutine hands off work.
+        // Keep advancing Compose while observing WorkManager's real scheduler and retry delay.
+        suspend fun awaitReport(stage: String, timeoutMs: Long, expected: WorkInfo.State, calls: Int) {
+            fun ready(job: WorkInfo) = job.state == expected &&
+                (expected != WorkInfo.State.ENQUEUED || job.runAttemptCount > 0)
+            val watcher = async(Dispatchers.IO) {
+                workManager.getWorkInfosForUniqueWorkFlow(reportWork).first { jobs ->
+                    jobs.any { it.state.isFinished || ready(it) }
+                }
+            }
+            try {
+                compose.waitUntil(timeoutMs) { watcher.isCompleted }
+                if (watcher.await().none(::ready) || reportCalls.get() != calls) failReport(stage)
+            } catch (timeout: ComposeTimeoutException) {
+                failReport(stage, timeout)
+            } finally {
+                watcher.cancelAndJoin()
+            }
+        }
 
         MockWebServer().use { server ->
             server.dispatcher = object : Dispatcher() {
@@ -106,22 +150,13 @@ class ExternalCollectionImportTest {
                 val saved = context.getString(R.string.ext_playlist_saved)
                 val failed = context.getString(R.string.ext_failed)
                 compose.waitUntil(10_000) { compose.onAllNodesWithText(saved).fetchSemanticsNodes().isNotEmpty() }
-                compose.waitUntil(20_000) { reportCalls.get() > 0 }
-                withTimeout(20_000) {
-                    workManager.getWorkInfosForUniqueWorkFlow(reportWork).first { jobs ->
-                        jobs.any { it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount > 0 }
-                    }
-                }
+                awaitReport("Expected retry after first HTTP 503", 40_000, WorkInfo.State.ENQUEUED, 1)
                 compose.onNodeWithText(saved).assertIsDisplayed()
                 compose.onNodeWithText(failed).assertDoesNotExist()
                 assertEquals("ACCEPTED", dao.remoteImportJob(binding.serverProfileId.value, jobId)?.state)
                 assertTrue(workManager.getWorkInfosForUniqueWorkFlow(syncWork).first().isNotEmpty())
 
-                withTimeout(55_000) {
-                    workManager.getWorkInfosForUniqueWorkFlow(reportWork).first { jobs ->
-                        jobs.any { it.state == WorkInfo.State.SUCCEEDED }
-                    }
-                }
+                awaitReport("Expected completed report after retry", 55_000, WorkInfo.State.SUCCEEDED, 2)
                 assertEquals("COMPLETED", dao.remoteImportJob(binding.serverProfileId.value, jobId)?.state)
                 assertEquals(1, confirmCalls.get())
                 assertEquals(2, reportCalls.get())

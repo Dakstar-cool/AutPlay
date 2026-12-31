@@ -26,6 +26,7 @@ ANDROID_SONA_RELEASES = frozenset(
         "v1.1.11",
         "v1.1.12",
         "v1.1.13",
+        "v1.1.14",
     }
 )
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\Z")

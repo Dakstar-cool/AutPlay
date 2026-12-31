@@ -198,6 +198,38 @@ approval. The audit sub-package also retains its evidence-only boundary and neve
 deployment. No caller may rewrite either boundary into `PRODUCTION_RELEASE` merely because the
 local finalizer passed.
 
+<a id="upgrade-1114"></a>
+
+## Upgrading from 1.1.13 to 1.1.14
+
+The [1.1.14 release notes](../release/RELEASE_NOTES_1.1.14.md) cover Android
+build 63 and Sona with Watcher 2.2. Android keeps Room 37. Sona moves from
+`0103_admin_access` to `0107_preservation_copy`.
+
+1. Verify the approved commit, CI jobs and test steps, signed APK, server archive,
+   image digest, operator components and fresh audit for `v1.1.14`. Follow the
+   [production gate](DEPLOYMENT.md#required-production-gate) for this target.
+2. Confirm the starting head. Stop writers, preserve the independent ledgers
+   and record account, queue, receipt and Vault counts. Back up PostgreSQL and
+   Vault as [one generation](BACKUP_RESTORE.md#backup-generation). Verify an
+   [isolated restore](BACKUP_RESTORE.md#isolated-restore) and rehearse the
+   [migration](../../server/migrations/README.md#rehearsing-the-upgrade),
+   including worker startup, before migrating the target.
+3. Check the single 0107 head and compare retained data before restarting
+   the matching API, Admin Web, Stream and workers. On shared acquisition hosts,
+   align the agent, launcher, downloader image and Vault bridge with the same
+   commit. Verify readiness, owner isolation, authorized byte ranges, sync and
+   playback with Android build 62.
+4. Install the signed `app.autplay` build 63 over build 62 with the same signer.
+   Verify that the profile, library, downloads, queue and position survive.
+   Check offline playback of a downloaded track, recovery after a temporary
+   server outage and sync after restart. Test registration and QR pairing
+   separately on a test profile.
+
+On failure, keep writes paused and preserve the current data. Sona 1.1.13
+expects 0103. Use a compatible image or a forward fix on 0107. Never downgrade
+the live schema. Reopen intake after target acceptance and operator approval.
+
 <a id="upgrade-1113"></a>
 
 ## Upgrading from 1.1.11 or 1.1.12 to 1.1.13
@@ -543,7 +575,9 @@ client. This guard only covers those data formats. It does not certify a rollbac
 
 Publish an approved draft with `scripts/github_release.py`. The public production downloads
 are the signed Android APK and one Sona server package for Linux x86-64. The Mac Community DMG
-accompanies versions released on macOS. For `v1.1.13`, upload exactly
+accompanies versions released on macOS. For `v1.1.14`, upload exactly
+`autplay-1.1.14-production.apk` and `autplay-server-v1.1.14.docker.tar.gz`.
+For `v1.1.13`, upload exactly
 `autplay-1.1.13-production.apk` and `autplay-server-v1.1.13.docker.tar.gz`.
 For `v1.1.12`, upload exactly
 `autplay-1.1.12-production.apk` and `autplay-server-v1.1.12.docker.tar.gz`.

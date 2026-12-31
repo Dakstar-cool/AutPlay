@@ -1,6 +1,9 @@
 package app.autplay.playback
 
 import android.net.Uri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.ByteArrayDataSource
@@ -11,16 +14,27 @@ import androidx.media3.exoplayer.offline.Download
 import androidx.media3.exoplayer.offline.DownloadRequest
 import androidx.media3.exoplayer.offline.WritableDownloadIndex
 import androidx.test.platform.app.InstrumentationRegistry
+import app.autplay.application.playback.ActiveQueueContextRepository
 import app.autplay.data.local.entity.DownloadIntentEntity
 import app.autplay.data.settings.StreamQuality
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.domain.LocalId
 import app.autplay.download.MediaDownloadComponents
+import app.autplay.playback.presentation.PlaybackControlGate
+import app.autplay.playback.presentation.PlaybackPresentationAdapter
+import app.autplay.playback.presentation.PlaybackSourcePresentation
+import app.autplay.playback.presentation.canNavigateQueue
+import app.autplay.playback.presentation.canSeek
+import app.autplay.playback.presentation.canTogglePlayPause
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -72,6 +86,9 @@ class PlaybackNetworkRecoveryTest {
             })
             applicationNonSecretSettingsStore(context).mutate { it.copy(streamQuality = quality) }
             suspend fun bindProfile() {
+                val library = fixture.database.libraryDao()
+                val track = requireNotNull(library.trackRef(fixture.tracks.first()))
+                library.upsertTrackRef(track.copy(serverProfileId = profile))
                 val dao = fixture.database.queueDao()
                 dao.upsertSnapshot(requireNotNull(dao.activeSnapshotOnce()).copy(serverProfileId = profile))
             }
@@ -138,6 +155,7 @@ class PlaybackNetworkRecoveryTest {
                 PlaybackRuntimeState.state.value.let { it.queueSnapshotId == fresh.value &&
                     it.source == SelectedAudioSource.MEDIA3_DOWNLOAD.name && it.isPlaying }
             }
+            verifyDownloadedSeek(fixture)
             assertEquals(before, streamRequests.get())
         } finally {
             observerRelease.complete(Unit)
@@ -147,6 +165,54 @@ class PlaybackNetworkRecoveryTest {
                 components.downloadCache.removeResource(uri.toString())
                 components.streamCache.removeResource(uri.toString())
             }
+        }
+    }
+
+    private suspend fun verifyDownloadedSeek(fixture: PlaybackServiceLifecycleTest.Fixture) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val screen = fixture.main {
+            object : LifecycleOwner {
+                override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.CREATED }
+            }
+        }
+        val entry = fixture.entries.first().value
+        try {
+            val adapter = fixture.main {
+                PlaybackPresentationAdapter(
+                    InstrumentationRegistry.getInstrumentation().targetContext, screen.lifecycle,
+                    ActiveQueueContextRepository.fromDatabase(fixture.database, scope),
+                ).also {
+                    it.setSurfaceObserving("full", true)
+                    screen.lifecycle.currentState = Lifecycle.State.STARTED
+                }
+            }
+            fixture.await("downloaded entry is seekable in the player") {
+                val state = adapter.state.value
+                state.mediaId == entry && state.source == PlaybackSourcePresentation.Download && state.canSeek && state.isPlaying
+            }
+            val target = fixture.main {
+                val state = adapter.state.value
+                val position = fixture.controller!!.currentPosition + 7_000L
+                adapter.beginSeek(state, position - 2_000)
+                adapter.updateSeek(position)
+                adapter.commitSeek()
+                assertEquals(position, adapter.state.value.seekPreviewPositionMs)
+                // Cancel a second touch before the main thread delivers the first service reply.
+                adapter.beginSeek(adapter.state.value, 1_000)
+                adapter.cancelSeek()
+                assertEquals(position, adapter.state.value.seekPreviewPositionMs)
+                position
+            }
+            fixture.await("seek within the downloaded original without requesting a stream", timeoutMs = 3_000) {
+                val state = adapter.state.value
+                state.mediaId == entry && state.source == PlaybackSourcePresentation.Download &&
+                    state.seekPreviewPositionMs == null && state.positionMs in target..(target + 3_000) &&
+                    PlaybackRuntimeState.state.value.source == SelectedAudioSource.MEDIA3_DOWNLOAD.name &&
+                    fixture.main { fixture.controller!!.isPlaying && fixture.controller!!.currentPosition in target..(target + 3_000) }
+            }
+        } finally {
+            fixture.main { screen.lifecycle.currentState = Lifecycle.State.DESTROYED }
+            scope.cancel()
         }
     }
 
@@ -314,6 +380,86 @@ class PlaybackNetworkRecoveryTest {
             assertEquals(fixture.entries.first().value, fixture.main { fixture.controller!!.currentMediaItem?.mediaId })
             assertEquals(4, requests.get())
         } finally { fixture.close() }
+    }
+
+    @Test fun systemPlayAfterVariantOutageResolvesTheSameEntryAtItsSavedPosition() =
+        resumeAfterVariantOutage(fromPlayer = false)
+
+    @Test fun playerButtonResumesTheSameEntryAfterVariantOutage() =
+        resumeAfterVariantOutage(fromPlayer = true)
+
+    private fun resumeAfterVariantOutage(fromPlayer: Boolean) = runBlocking {
+        val fixture = PlaybackServiceLifecycleTest.Fixture(1)
+        val requests = AtomicInteger()
+        val available = AtomicBoolean(false)
+        val bytes = fixtureBytes()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        var adapter: PlaybackPresentationAdapter? = null
+        try {
+            fixture.vaultServer(object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path.orEmpty().endsWith("/playback-variant")) {
+                        requests.incrementAndGet()
+                        if (!available.get()) return MockResponse().setResponseCode(503)
+                        return MockResponse().setBody("""{"audio_variant_id":"${fixture.audioIds.single()}"}""")
+                    }
+                    return audioResponse(request, bytes)
+                }
+            })
+            fixture.start(listOf("remote"), startPositionMs = 7_000)
+            val entry = fixture.entries.single().value
+            fixture.await("variant lookup stopped after the outage", timeoutMs = 30_000) {
+                fixture.main {
+                    val player = requireNotNull(fixture.controller)
+                    !player.playWhenReady && player.currentMediaItem?.mediaId == entry &&
+                        player.currentMediaItem?.mediaMetadata?.extras?.getString("unavailable_reason") ==
+                            PlaybackUnavailableReason.VAULT_NETWORK_UNAVAILABLE.name
+                }
+            }
+            val presentation = if (fromPlayer) fixture.main {
+                val owner = object : LifecycleOwner { override val lifecycle = LifecycleRegistry(this) }
+                PlaybackPresentationAdapter(
+                    InstrumentationRegistry.getInstrumentation().targetContext, owner.lifecycle,
+                    ActiveQueueContextRepository.fromDatabase(fixture.database, scope),
+                ).also {
+                    adapter = it
+                    owner.lifecycle.currentState = Lifecycle.State.STARTED
+                }
+            } else null
+            if (presentation != null) {
+                fixture.await("Play enabled for the current failed lookup") {
+                    val state = presentation.state.value
+                    state.mediaId == entry && state.vaultNetworkUnavailable && !state.playWhenReady && state.canTogglePlayPause
+                }
+                val state = presentation.state.value
+                assertTrue(state.vaultRetryEnabled)
+                assertFalse(state.canNavigateQueue)
+                assertFalse(state.controls is PlaybackControlGate.Allowed)
+                assertFalse(state.seekEnabled || state.shuffleEnabled || state.repeatEnabled)
+            }
+            val before = requests.get()
+            available.set(true)
+            fixture.main {
+                if (presentation != null) presentation.togglePlayPause() else fixture.controller!!.play()
+            }
+            fixture.await("play resumes the failed entry") {
+                fixture.main {
+                    val player = requireNotNull(fixture.controller)
+                    player.isPlaying && player.currentMediaItem?.mediaId == entry && player.currentPosition in 7_000L..10_000L
+                }
+            }
+            if (presentation != null) {
+                fixture.await("ordinary controls return when the source becomes playable") {
+                    val state = presentation.state.value
+                    state.isPlaying && !state.vaultRetryEnabled && state.controls is PlaybackControlGate.Allowed
+                }
+            }
+            assertEquals(before + 1, requests.get())
+        } finally {
+            fixture.main { adapter?.close() }
+            scope.cancel()
+            fixture.close()
+        }
     }
 
     @Test fun preparedPersonalWavePlaysFromCachedHeadAndFetchesSuccessorDuringPlayback() = runBlocking {

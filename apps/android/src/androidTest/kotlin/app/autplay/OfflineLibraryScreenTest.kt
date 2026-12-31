@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.isDialog
@@ -152,6 +153,7 @@ class OfflineLibraryScreenTest {
 
     @After
     fun tearDown() = runBlocking {
+        composeRule.mainClock.autoAdvance = true
         if (PlaybackRuntimeState.state.value.isPlaying) {
             ServicePlaybackSessionOwner(context).dispatch(PlaybackCommand.Stop)
             composeRule.waitUntil(10_000) { !PlaybackRuntimeState.state.value.isPlaying }
@@ -2804,12 +2806,9 @@ class OfflineLibraryScreenTest {
                 tap("library-track-${tracks[0]}")
                 composeRule.waitUntil(15_000) { PlaybackRuntimeState.state.value.let { it.isPlaying && it.localUserTrackRefId == tracks[0] } }
                 val queue = requireNotNull(db.queueDao().activeSnapshotOnce())
-                tap("mini-player-open-artists")
-                assertPicker()
-                androidx.test.espresso.Espresso.pressBack()
-                composeRule.onNodeWithTag("mini-player-track", useUnmergedTree = true).performTouchInput {
-                    click(Offset(10f, center.y))
-                }
+                composeRule.onNodeWithTag("mini-player-artist", useUnmergedTree = true).performTouchInput { click() }
+                composeRule.onNodeWithTag("now-playing-panel").assertIsDisplayed()
+                composeRule.onNodeWithTag("player-artist-picker").assertDoesNotExist()
                 tap("player-open-artist")
                 assertPicker()
                 androidx.test.espresso.Espresso.pressBack()
@@ -2833,7 +2832,8 @@ class OfflineLibraryScreenTest {
                 }
                 for (index in artists.indices.reversed()) {
                     if (index != artists.lastIndex) {
-                        tap("mini-player-open-artists")
+                        tap("persistent-mini-player")
+                        tap("player-open-artist")
                         assertPicker()
                     }
                     openArtist(index)
@@ -3232,6 +3232,13 @@ class OfflineLibraryScreenTest {
         composeRule.onNodeWithTag(secondTag).performClick()
         awaitPlaying(1)
         val originalQueue = requireNotNull(PlaybackRuntimeState.state.value.queueSnapshotId)
+        waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        composeRule.onNodeWithTag(secondTag).assertDoesNotExist()
+        awaitTag("mini-player-open-album")
+        composeRule.onNodeWithTag("mini-player-open-album").performTouchInput { click() }
+        awaitTag(secondTag)
+        composeRule.onNodeWithTag(secondTag).assert(active)
+        org.junit.Assert.assertEquals(originalQueue, PlaybackRuntimeState.state.value.queueSnapshotId)
         composeRule.onNodeWithTag("mini-player-track", useUnmergedTree = true).performTouchInput { click() }
         awaitTag("player-track-title")
         composeRule.onNodeWithTag("player-track-title").performClick()
@@ -3500,6 +3507,45 @@ class OfflineLibraryScreenTest {
 
     @Test
     @SdkSuppress(minSdkVersion = 29)
+    fun localFileDragChangesTheLivePositionOnceReleased() {
+        val track = importPlayableSample("Local seek")
+        val strings = localizedAppContext(context, AppLanguage.Russian)
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        openLibraryOverviewSection("Device")
+        val row = hasTestTag("library-track-${track.value}")
+        scrollLibraryTo(row)
+        composeRule.onNode(row).performClick()
+        composeRule.waitUntil(10_000) {
+            PlaybackRuntimeState.state.value.let { it.localUserTrackRefId == track.value && it.isPlaying }
+        }
+        composeRule.onNodeWithTag("mini-player-track", useUnmergedTree = true).performTouchInput { click() }
+        val slider = composeRule.onNodeWithContentDescription(strings.getString(R.string.player_seek_description))
+        val token = androidx.media3.session.SessionToken(context,
+            android.content.ComponentName(context, AutPlayPlaybackService::class.java))
+        val controller = androidx.media3.session.MediaController.Builder(context, token)
+            .buildAsync().get(5, java.util.concurrent.TimeUnit.SECONDS)
+        try {
+            fun playingAt(range: LongRange) = composeRule.runOnUiThread {
+                controller.isPlaying && controller.currentPosition in range
+            }
+            slider.performTouchInput {
+                down(Offset(width * .1f, centerY))
+                moveTo(Offset(width * .55f, centerY))
+                moveTo(Offset(width * .75f, centerY))
+            }
+            org.junit.Assert.assertTrue(playingAt(0L..9_999L))
+            slider.performTouchInput { up() }
+            composeRule.waitUntil("seek forward in local file", 3_000) { playingAt(28_000L..34_000L) }
+            slider.performTouchInput { swipe(Offset(width * .75f, centerY), Offset(width * .2f, centerY), 100) }
+            composeRule.waitUntil("seek backward in local file", 3_000) { playingAt(5_000L..11_000L) }
+            org.junit.Assert.assertEquals("LOCAL_URI", PlaybackRuntimeState.state.value.source)
+            org.junit.Assert.assertEquals(track.value, PlaybackRuntimeState.state.value.localUserTrackRefId)
+        } finally { composeRule.runOnUiThread { controller.release() } }
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
     fun seekThenSwipeKeepsPlayingTrackArtworkTitleAndRhythmTogether() {
         val warm = importPlayableSample("Warm coast", artist = "Second artist", sample = "pulsed-tone")
         val cool = importPlayableSample("Cold coast", artist = "First artist", sample = "tone")
@@ -3563,11 +3609,22 @@ class OfflineLibraryScreenTest {
         val row = hasTestTag("library-track-${cool.value}")
         scrollLibraryTo(row)
         composeRule.onNode(row).performClick()
+        // Home uses an infinite frame loop. The Compose test clock cancels that loop
+        // (and its PCM collector) in automatic mode, so drive frames while Home is open.
+        val clock = composeRule.mainClock
+        fun tick() { if (!clock.autoAdvance) clock.advanceTimeBy(48) }
+        fun openHome() {
+            val home = waitForNavigation(strings.getString(R.string.nav_home))
+            clock.autoAdvance = false
+            home.performClick()
+            clock.advanceTimeBy(600)
+        }
         fun awaitAudio(track: LocalId) = composeRule.waitUntil(10_000) {
+            tick()
             PlaybackRuntimeState.state.value.let { it.localUserTrackRefId == track.value && it.isPlaying }
         }
         awaitAudio(cool)
-        waitForNavigation(strings.getString(R.string.nav_home)).performClick()
+        openHome()
         val title = composeRule.onNodeWithTag("home-track-title")
         val cover = composeRule.onNodeWithTag("home-current-artwork", useUnmergedTree = true)
         val rhythm = app.autplay.playback.HomePlaybackRhythm
@@ -3575,10 +3632,12 @@ class OfflineLibraryScreenTest {
             val titleArea = hasTestTag("home-track-title")
             val song = hasText(name) and (titleArea or hasAnyAncestor(titleArea))
             composeRule.waitUntil("Home title should show $name", 10_000) {
+                tick()
                 composeRule.onAllNodes(song, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
             }
             composeRule.onNodeWithTag("hero-open-artist").assert(hasText(if (warmCover) "Second artist" else "First artist"))
             composeRule.waitUntil("Home artwork should show $name", 10_000) {
+                tick()
                 val pixels = cover.captureToImage().toPixelMap()
                 val color = pixels[pixels.width / 2, pixels.height / 6]
                 if (warmCover) color.red - color.blue > .25f else color.blue - color.red > .1f
@@ -3586,6 +3645,7 @@ class OfflineLibraryScreenTest {
             if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
                 val phase = rhythm.state.value.phase
                 composeRule.waitUntil("Audio should advance the rings for $name", 5_000) {
+                    tick()
                     rhythm.state.value.let {
                         val correctBand = if (warmCover) it.bass > .3f && it.mid < .08f else it.mid > .3f && it.bass < .08f
                         correctBand && it.phase != phase
@@ -3595,6 +3655,7 @@ class OfflineLibraryScreenTest {
                 val hero = composeRule.onNodeWithTag("home-artwork-ring", useUnmergedTree = true)
                 val before = hero.captureToImage().toPixelMap()
                 composeRule.waitUntil("Ring pixels should move while $name plays", 5_000) {
+                    tick()
                     val after = hero.captureToImage().toPixelMap()
                     (before.width / 3 until before.width * 2 / 3 step 2).any { x ->
                         (before.height * 4 / 5 until before.height * 19 / 20 step 2).any { y ->
@@ -3611,11 +3672,14 @@ class OfflineLibraryScreenTest {
                 title.performTouchInput { click(Offset(width * .36f, centerY)) }
             } else {
                 cover.performTouchInput { click() }
+                clock.advanceTimeBy(600)
                 composeRule.onNodeWithContentDescription(strings.getString(R.string.player_seek_description))
                     .performTouchInput { click(Offset(width * .4f, centerY)) }
                 composeRule.onNodeWithContentDescription(strings.getString(R.string.player_collapse)).performClick()
+                clock.advanceTimeBy(600)
             }
             composeRule.waitUntil("Seek should reach the audio service", 10_000) {
+                tick()
                 PlaybackRuntimeState.state.value.let { it.positionMs >= 10_000 && it.isPlaying }
             }
             checkHome(if (toWarm) "Cold coast" else "Warm coast", !toWarm)
@@ -3636,6 +3700,7 @@ class OfflineLibraryScreenTest {
                 for (count in listOf(app.autplay.ui.MinCoverRings, app.autplay.ui.MaxCoverRings)) {
                     var since = 0L
                     composeRule.waitUntil("Playing audio should sustain $count rings", 6_000) {
+                        tick()
                         val now = android.os.SystemClock.elapsedRealtime()
                         val level = rhythm.state.value.level
                         val actual = (0 until app.autplay.ui.MaxCoverRings).count {
@@ -3649,6 +3714,7 @@ class OfflineLibraryScreenTest {
                 }
             }
             waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+            clock.autoAdvance = true
             composeRule.waitUntil("Library should release the visualizer", 5_000) { !rhythm.isObserved }
             val mini = hasText(name) and hasAnyAncestor(hasTestTag("persistent-mini-player"))
             composeRule.onNode(mini, useUnmergedTree = true).assertIsDisplayed()
@@ -3663,14 +3729,22 @@ class OfflineLibraryScreenTest {
                 awaitAudio(warm)
                 composeRule.onNodeWithTag("mini-player-track", useUnmergedTree = true).performTouchInput { click() }
                 composeRule.onNodeWithContentDescription(strings.getString(R.string.player_seek_description))
-                    .performTouchInput { click(Offset(width * .36f, centerY)) }
+                    .performTouchInput {
+                        down(Offset(width * .1f, centerY))
+                        moveTo(Offset(width * .25f, centerY))
+                        moveTo(Offset(width * .36f, centerY))
+                        up()
+                    }
                 composeRule.waitUntil("Seek on the other screen should advance the audio", 10_000) {
                     PlaybackRuntimeState.state.value.let { it.localUserTrackRefId == warm.value && it.positionMs > 10_000 && it.isPlaying }
+                }
+                if (profile == "legacy-unscoped") {
+                    org.junit.Assert.assertEquals("LOCAL_URI", PlaybackRuntimeState.state.value.source)
                 }
                 org.junit.Assert.assertFalse(rhythm.isObserved)
                 composeRule.onNodeWithContentDescription(strings.getString(R.string.player_collapse)).performClick()
             }
-            waitForNavigation(strings.getString(R.string.nav_home)).performClick()
+            openHome()
             if (pass == 1) {
                 checkHome("Warm coast", true)
                 if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
@@ -3691,6 +3765,7 @@ class OfflineLibraryScreenTest {
                 }
             }
         }
+        clock.autoAdvance = true
     }
 
     @Test
@@ -4038,6 +4113,14 @@ class OfflineLibraryScreenTest {
         row("settings-downloads").assertDoesNotExist()
         saveUiScreenshot("settings-hub")
 
+        row("settings-recommendations").performScrollTo().performClick()
+        row("settings-playback").assertDoesNotExist()
+        row("settings-exclusions").performScrollTo().performClick()
+        composeRule.onNodeWithText(strings.getString(R.string.voice_manage)).assertIsDisplayed()
+        back()
+        row("settings-exclusions").assertIsDisplayed()
+        scenario?.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+        row("settings-playback").assertExists()
         row("profile").performClick()
         composeRule.onNodeWithText(strings.getString(R.string.statistics_title)).assertIsDisplayed()
         composeRule.onNodeWithText(strings.getString(R.string.profile_friends)).assertExists()

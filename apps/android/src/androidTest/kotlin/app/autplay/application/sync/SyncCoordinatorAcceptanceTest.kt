@@ -657,6 +657,71 @@ class SyncCoordinatorAcceptanceTest {
         } finally { job.cancelAndJoin() }
     }
 
+    @Test fun socketOutagesThenPartialAckDoNotExhaustEventBudget() = runBlocking {
+        seed(profile, "cursor-a")
+        val event = pending(1).copy(aggregateType = "LISTENING_EVENT", eventType = "LISTENING_EVENT_RECORDED")
+        db.journalDao().insert(event)
+        var clock = 1_000L
+        val offline = object : SyncTransport by FakeTransport() {
+            override suspend fun push(binding: ClientEventBinding, events: List<OfflineJournalEventEntity>): List<SyncAck> {
+                if (clock == 1_000L) throw java.net.SocketTimeoutException()
+                throw java.net.SocketException("reset")
+            }
+        }
+        val interrupted = SyncCoordinator(db, offline, nowMs = { clock })
+        repeat(SyncAttemptPolicy.MAX_ATTEMPTS - 1) {
+            assertTrue(runCatching { interrupted.run(binding) }.exceptionOrNull() is IOException)
+            val retained = requireNotNull(db.journalDao().event(event.eventId))
+            assertEquals("PENDING", retained.state)
+            assertEquals(0, retained.attemptCount)
+            assertNull(retained.nextAttemptAtMs)
+            assertNull(retained.leaseToken)
+            clock++
+        }
+        assertTrue(SyncStatusRepository(db).observe(binding).first().serverUnavailable)
+        val partial = SyncCoordinator(db, FakeTransport(), nowMs = { clock })
+        assertEquals(SyncRunOutcome.RETRY, partial.runForWorker(binding))
+        val waiting = requireNotNull(db.journalDao().event(event.eventId))
+        assertEquals("PARTIAL_ACK", waiting.lastErrorCode)
+        assertEquals("PENDING", waiting.state)
+        assertEquals(1, waiting.attemptCount)
+        clock = requireNotNull(waiting.nextAttemptAtMs) + 1
+        val online = FakeTransport(acks = listOf(SyncAck(event.eventId, "APPLIED",
+            aggregateType = event.aggregateType, aggregateLocalId = event.aggregateLocalId,
+            aggregateServerId = event.eventId, serverRowVersion = 1)))
+        assertTrue(SyncCoordinator(db, online, nowMs = { clock }).run(binding))
+        assertEquals("ACKED", db.journalDao().event(event.eventId)?.state)
+        org.junit.Assert.assertArrayEquals(event.requestHash, online.sent.single().requestHash)
+    }
+
+    @Test fun gatewayOutagePreservesEventBudgetAndResumesWithoutLosingIdentity() = runBlocking {
+        seed(profile, "cursor-a")
+        val event = pending(1).copy(aggregateType = "LISTENING_EVENT", eventType = "LISTENING_EVENT_RECORDED",
+            attemptCount = SyncAttemptPolicy.MAX_ATTEMPTS - 1)
+        db.journalDao().insert(event)
+        val unavailable = object : SyncTransport by FakeTransport() {
+            override suspend fun push(binding: ClientEventBinding, events: List<OfflineJournalEventEntity>): List<SyncAck> =
+                error("SYNC_HTTP_503")
+        }
+        val status = SyncStatusRepository(db).observe(binding)
+        val coordinator = SyncCoordinator(db, unavailable)
+        repeat(2) {
+            assertEquals("SYNC_HTTP_503", runCatching { coordinator.run(binding) }.exceptionOrNull()?.message)
+            assertTrue(status.first().serverUnavailable)
+            val retained = requireNotNull(db.journalDao().event(event.eventId))
+            assertEquals("PENDING", retained.state)
+            assertEquals(event.attemptCount, retained.attemptCount)
+            assertNull(retained.leaseToken)
+        }
+        val online = FakeTransport(acks = listOf(SyncAck(event.eventId, "APPLIED",
+            aggregateType = event.aggregateType, aggregateLocalId = event.aggregateLocalId,
+            aggregateServerId = event.eventId, serverRowVersion = 1)))
+        assertTrue(SyncCoordinator(db, online).run(binding))
+        assertFalse(status.first().serverUnavailable)
+        assertEquals("ACKED", db.journalDao().event(event.eventId)?.state)
+        org.junit.Assert.assertArrayEquals(event.requestHash, online.sent.single().requestHash)
+    }
+
     @Test fun serverAvailabilityTracksConnectionFailureAndRecoveryWithNetworkStillPresent() = runBlocking {
         seed(profile, "cursor-a")
         val transport = object : SyncTransport by FakeTransport() {
@@ -758,6 +823,38 @@ class SyncCoordinatorAcceptanceTest {
         assertEquals(listOf(stale to "stale-page", null to null), transport.bootstrapRequests)
         assertEquals("fresh-cursor", db.syncDao().cursor(profile.value)?.opaqueCursor)
         assertEquals("PENDING", db.journalDao().event(pending.eventId)?.state)
+    }
+
+    @Test fun repeatedPageCannotCreateAnEndlessWorkerChain() = runBlocking {
+        seed(profile, "same")
+        val pull = SyncCoordinator(db, FakeTransport(pull = PullPage("same", true, emptyList())))
+        assertEquals("SYNC_PAGE_STALLED", runCatching { pull.runForWorker(binding) }.exceptionOrNull()?.message)
+        val cursor = requireNotNull(db.syncDao().cursor(profile.value))
+        db.syncDao().upsertCursor(cursor.copy(bootstrapState = "NOT_STARTED"))
+        val page = BootstrapPage("abababab-abab-4bab-8bab-abababababab", "next", null, true, emptyList())
+        val transfer = FakeTransport(bootstrapPages = listOf(page, page))
+        val snapshot = SyncCoordinator(db, transfer)
+        assertEquals("SYNC_PAGE_STALLED", runCatching { snapshot.runForWorker(binding) }.exceptionOrNull()?.message)
+        assertEquals(2, transfer.bootstrapRequests.size)
+        assertEquals("same", db.syncDao().cursor(profile.value)?.opaqueCursor)
+        assertNull(SyncStatusRepository(db).observe(binding).first().lastSuccessAtMs)
+    }
+
+    @Test fun slowBootstrapContinuesAtLastCommittedPage() = runBlocking {
+        seed(profile, "old")
+        db.syncDao().upsertCursor(requireNotNull(db.syncDao().cursor(profile.value)).copy(bootstrapState = "NOT_STARTED"))
+        val id = "abababab-abab-4bab-8bab-abababababab"
+        val transfer = FakeTransport(bootstrapPages = listOf(
+            BootstrapPage(id, "next", null, true, emptyList()),
+            BootstrapPage(id, null, "done", false, emptyList()),
+        ))
+        var clock = 0L
+        val coordinator = SyncCoordinator(db, transfer, monotonicNanos = { clock.also { clock += 130_000_000_000L } })
+        assertEquals(SyncRunOutcome.CONTINUE, coordinator.runForWorker(binding))
+        assertEquals("next", db.syncDao().bootstrapState(profile.value)?.pageToken)
+        assertEquals(SyncRunOutcome.COMPLETE, coordinator.runForWorker(binding))
+        assertEquals(id to "next", transfer.bootstrapRequests.last())
+        assertEquals("done", db.syncDao().cursor(profile.value)?.opaqueCursor)
     }
 
     @Test fun healthyLargeBootstrapContinuesWithoutFailureBackoff() = runBlocking {

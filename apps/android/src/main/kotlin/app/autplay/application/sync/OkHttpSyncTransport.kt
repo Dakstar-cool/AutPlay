@@ -185,7 +185,10 @@ class OkHttpSyncTransport(
                 (root["error"]?.jsonObject ?: root)["code"]?.jsonPrimitive?.content
             }.getOrNull() else null
             if (status == 409 && errorCode == "account_music_reset_required") throw MusicResetRequiredException()
-            if (status == 410 || (status == 409 && errorCode in setOf("CURSOR_INVALID", "DEVICE_RESET_REQUIRED"))) throw InvalidCursorException()
+            // A device epoch conflict cannot be fixed by retrying the same bind or
+            // throwing away a pull cursor. Keep this distinct from cursor expiry.
+            if (status == 409 && errorCode == "DEVICE_RESET_REQUIRED") error("DEVICE_RESET_REQUIRED")
+            if (status == 410 || (status == 409 && errorCode == "CURSOR_INVALID")) throw InvalidCursorException()
             if (status == 422 && path == "/sync/bootstrap" && errorCode == "bootstrap_snapshot_invalid") {
                 throw InvalidBootstrapSnapshotException()
             }

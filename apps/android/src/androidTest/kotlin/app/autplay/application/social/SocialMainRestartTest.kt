@@ -85,8 +85,8 @@ class SocialMainRestartTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             awaitNode(hasTestTag("open-profile-settings")).performClick()
             awaitNode(hasTestTag("settings-row-profile")).performScrollTo().performClick()
-            awaitNode(hasText(strings.getString(R.string.profile_friends)) and hasClickAction())
-                .performScrollTo().performClick()
+            awaitNode(hasText(strings.getString(R.string.profile_friends)))
+                .performScrollTo().assertIsDisplayed().assertHasNoClickAction()
             awaitNode(hasText("@" + initial.text("public_id"))).performScrollTo().assertIsDisplayed()
 
             val remove = strings.getString(R.string.ui_friends_refresh_remove_title).removeSuffix("?")

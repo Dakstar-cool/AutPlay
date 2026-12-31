@@ -32,6 +32,7 @@ import app.autplay.data.local.*
 import app.autplay.playback.MomentMode
 import app.autplay.ui.AutPlayArtwork
 import app.autplay.ui.AutPlayDialog
+import app.autplay.ui.AutPlayDropdownMenuItem
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayIconButton
 import app.autplay.ui.AutPlayTokens
@@ -223,9 +224,9 @@ internal fun MomentList(
                 modifier = Modifier.testTag("moment-toggle-order"), enabled = !busy)
         } else if (canReorder) {
             TrackActionsMenu(Modifier.testTag("moment-actions"), R.string.playlist_actions) { dismiss ->
-                DropdownMenuItem(text = { Text(stringResource(R.string.moments_reorder)) }, enabled = !busy,
+                AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.moments_reorder)) }, enabled = !busy,
                     onClick = { dismiss(); onToggleOrder() })
-                DropdownMenuItem(text = { Text(stringResource(R.string.moments_mode_action)) }, enabled = !busy,
+                AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.moments_mode_action)) }, enabled = !busy,
                     onClick = { dismiss(); onSettings() })
             }
         } else IconButton(onClick = onSettings, enabled = !busy, modifier = Modifier.size(48.dp)) {
@@ -320,9 +321,9 @@ private fun MomentItem(
                         stringResource(R.string.moments_menu, title, bounds))
                 }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text(stringResource(R.string.moments_edit)) },
+                    AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.moments_edit)) },
                         enabled = ref != null, onClick = { menu = false; onEdit() })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.moments_delete),
+                    AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.moments_delete),
                         color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; pendingRemoval = entry })
                 }
             }

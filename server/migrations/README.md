@@ -11,10 +11,10 @@ revisions share the `0098` prefix.
 
 ## Rehearsing the upgrade
 
-Follow the [upgrade procedure for Sona 1.1.13](../../docs/operations/CI_RELEASE.md#upgrade-1113).
+Follow the [1.1.13 → 1.1.14 upgrade procedure](../../docs/operations/CI_RELEASE.md#upgrade-1114).
 Verify an [isolated restore](../../docs/operations/BACKUP_RESTORE.md#isolated-restore)
 of PostgreSQL and Vault before changing a persistent installation. Stop writers
-and record the account, queue and Vault state on the rehearsal copy.
+and record the account, queue, receipt and Vault state on the rehearsal copy.
 
 From the repository root, point `AUTPLAY_DATABASE_URL_FILE` at the private
 connection file for the isolated database. Leave `AUTPLAY_DATABASE_URL` and
@@ -30,26 +30,34 @@ Confirm the starting revision on the isolated copy. Sona 1.1.9 uses
 the original 1.1.12 tag use [`0100_diagnostic_history`](versions/0100_diagnostic_history.py).
 The first Admin Web build with administrative deletion uses [`0101_admin_deletion`](versions/0101_admin_deletion.py).
 The first build with Vault integrity jobs uses `0102_vault_integrity`.
-Watcher 2.0 uses 0105 and Watcher 2.1 uses 0106. For Watcher 2.2, upgrade through
-0107 from the matching checkout. Skip the upgrade only when 0107 is already the
-sole revision. Existing versions, search results and grants remain intact.
-Check that `discovery.preservation_copy` starts empty before restarting the
-bridge. Migration 0107 never infers publication IDs or full fingerprints from
-previous search results or short fingerprints. Configure
-[metadata search](../../docs/development/PRESERVATION_SEARCH.md) separately.
-Set the archive mode to `paused` to suspend work while preserving the schema.
-Downgrades refuse to discard snapshots, cached results and fingerprint history.
-Keep writers stopped. Stop and investigate unknown or multiple heads.
+
+Sona 1.1.13 uses `0103_admin_access`. From that revision, use the 1.1.14
+checkout to apply 0104 through 0107 in order. Watcher 2.0 uses 0105,
+2.1 uses 0106 and 2.2 uses 0107. Skip the upgrade only if `0107_preservation_copy` is
+already the sole revision. Keep writers stopped and investigate any unknown
+or multiple heads.
 
 ```sh
 uv run --project server --frozen alembic -c server/alembic.ini upgrade 0107_preservation_copy
 uv run --project server --frozen alembic -c server/alembic.ini current
 ```
 
-Check the new tables before starting the API. `audit.diagnostic_minute` holds
-aggregated observations and `audit.diagnostic_batch` holds short-lived delivery
-receipts. Both start empty only on the fresh 0099 → 0100 migration. Compare
-account, queue and Vault state with the recorded baseline. After starting the matching API, check
+Confirm the single `0107_preservation_copy` head. Compare accounts, queues,
+receipts and Vault objects with the recorded baseline. Verify that existing
+versions, search results and grants remain intact. When applying 0107 for
+the first time, check that `discovery.preservation_copy` is empty before the
+bridge starts. Migration 0107 never infers publication IDs or full fingerprints
+from previous search results or short fingerprints. Configure
+[metadata search](../../docs/development/PRESERVATION_SEARCH.md) separately.
+Set the archive mode to `paused` to suspend work while preserving the schema.
+Downgrades refuse to discard snapshots, cached results and fingerprint history.
+
+## Checks by revision
+
+Revision 0100 stores aggregated observations in `audit.diagnostic_minute`
+and short-lived delivery receipts in `audit.diagnostic_batch`.
+Both start empty only on the fresh 0099 → 0100 migration.
+After starting the matching API, check
 [connection history](../../docs/operations/OBSERVABILITY.md#connection-history-in-1110)
 with and without the Android version header.
 
@@ -66,8 +74,9 @@ The existing internal I/O budget still applies. Cancelling a job does not
 release a running child process's slot until its exit is confirmed.
 
 Revision 0103 adds two nullable SHA-256 digests to `account.web_passkey`.
-Check that both fields remain empty on every existing key immediately after
-the upgrade. The relying party ID identifies the registration domain. A
+Check that both fields are empty on existing keys immediately after applying
+0103. Preserve any digests recorded since then when upgrading to 0107.
+The relying party ID identifies the registration domain. A
 successful passkey sign-in records the verified HTTPS origin and login time.
 Verify each device separately on the intended domain. Keep the local CLI
 available during the test.

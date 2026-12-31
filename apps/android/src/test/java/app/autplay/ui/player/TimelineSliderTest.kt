@@ -7,6 +7,17 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class TimelineSliderTest {
+    @Test fun seekPositionUsesTheVisibleRailAndClampsFastSwipesAtBothEnds() {
+        fun position(x: Float, rtl: Boolean = false) = timelinePosition(x, 112, 6f, 180_000L, rtl)
+        assertEquals(0L, position(-20f))
+        assertEquals(0L, position(6f))
+        assertEquals(45_000L, position(31f))
+        assertEquals(135_000L, position(31f, rtl = true))
+        assertEquals(180_000L, position(106f))
+        assertEquals(180_000L, position(128f))
+        assertEquals(0L, position(128f, rtl = true))
+    }
+
     @Test fun cancellingADragDropsThePreviewBeforeTheFinishCallback() = runBlocking {
         val slider = TimelineSlider()
         val start = DragInteraction.Start()

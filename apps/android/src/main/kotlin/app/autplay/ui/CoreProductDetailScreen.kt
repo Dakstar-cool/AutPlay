@@ -33,7 +33,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
@@ -194,20 +193,21 @@ public fun CoreProductDetailScreen(
         }
         return@SaveableStateProvider
     }
+    val artistProgress = state.artistProgress()
     if (state.target?.kind == DetailKind.ArtistAlbums && state.artist != null && !state.loading && !state.error) {
         LazyVerticalGrid(columns = GridCells.Adaptive(132.dp),
             state = key(state.target.stableId) { rememberLazyGridState() },
             modifier = Modifier.padding(contentPadding).fillMaxWidth().testTag("collection-details"),
             contentPadding = PaddingValues(AutPlayTokens.dimensions.screenPadding),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            if (artistProgress != null) item(span = { GridItemSpan(maxLineSpan) }) { ArtistMetadataProgress(artistProgress) }
             item(span = { GridItemSpan(maxLineSpan) }) {
                 DetailHeading(stringResource(R.string.library_section_albums), state.artist.summary.name)
             }
             gridItems(albums, key = { it.key }) { album ->
                 ArtistAlbumCover(album, state.albumArtwork, Modifier.fillMaxWidth(), onOpenDetail)
             }
-            if (state.albumsLoading) item(span = { GridItemSpan(maxLineSpan) }) { ArtistMetadataProgress(state) }
-            else if (albums.isEmpty() && state.albumIssue == null) item(span = { GridItemSpan(maxLineSpan) }) {
+            if (!state.albumsLoading && albums.isEmpty() && state.albumIssue == null) item(span = { GridItemSpan(maxLineSpan) }) {
                 Text(stringResource(R.string.library_collection_empty))
             }
             if (state.albumIssue != null) item(span = { GridItemSpan(maxLineSpan) }) {
@@ -325,9 +325,8 @@ public fun CoreProductDetailScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(if (state.release != null || state.target?.kind == DetailKind.CatalogRelease) 6.dp else 12.dp),
     ) {
-        if (state.target?.kind in setOf(DetailKind.Artist, DetailKind.ArtistTracks,
-                DetailKind.ArtistCollaborations, DetailKind.CatalogArtistTracks)) {
-            item(key = "artist-metadata-progress") { ArtistMetadataProgress(state) }
+        if (artistProgress != null) {
+            item(key = "artist-metadata-progress") { ArtistMetadataProgress(artistProgress) }
         }
         when {
             state.target?.kind == DetailKind.CatalogRelease -> {
@@ -355,17 +354,19 @@ public fun CoreProductDetailScreen(
                         trackCount = overview?.tracks?.totalCount?.takeUnless { overview.tracks.truncated },
                         artworkAlpha = artistArtworkAlpha, controls = controls)
                 }
-                item { InternetMetadataDiscoverySection(target.stableId, LibrarySearchKind.Artist, 1,
+                item(key = "catalog-artist-${target.stableId}") { InternetMetadataDiscoverySection(target.stableId, LibrarySearchKind.Artist, 1,
+                    session = LocalInternetMusicSession.current,
                     onPlaylistTrack = { addTrackToPlaylistId = it },
                     onOpenCatalog = onOpenDetail, artistVisits = catalogVisits,
                     onPlayHeardTrack = onPlayTrack,
                     artistOverview = state.serverOverview, overviewLoading = state.overviewLoading,
+                    artistProgressVisible = artistProgress != null,
                     artistPublicCounts = state.publicCounts,
                     artistHeaderIncludesDownload = !target.label.isNullOrBlank(),
                     initialTitle = target.label, initialTarget = InternetMetadataBrowseTarget(
                         InternetMetadataDiscoveryEntity.ARTIST, target.stableId)) }
             }
-            state.loading -> item {
+            state.loading -> if (artistProgress == null) item {
                 AutPlayStateSurface(AutPlayStateKind.Loading, stringResource(R.string.detail_loading))
             }
             state.error || (
@@ -571,10 +572,7 @@ public fun CoreProductDetailScreen(
                 }
                 if (allTracks) {
                     item { DetailHeading(stringResource(if (collaborations) R.string.catalog_guest_tracks else R.string.catalog_popular_tracks), detail.summary.name) }
-                    if (state.recordingsLoading && tracks.isEmpty()) {
-                        item { AutPlayStateSurface(AutPlayStateKind.Loading, stringResource(R.string.detail_loading)) }
-                        return@LazyColumn
-                    }
+                    if (state.recordingsLoading && tracks.isEmpty()) return@LazyColumn
                     items(tracks.take(trackLimit), key = { it.displayKey }) { trackRow(it) }
                     if (tracks.size > trackLimit) item {
                         OutlinedButton(onClick = { trackLimit += 25 }, modifier = Modifier.testTag("artist-tracks-more")) {
@@ -599,9 +597,6 @@ public fun CoreProductDetailScreen(
                         artworkAlpha = artistArtworkAlpha) {
                         ArtistPlaybackControls(state, detail.summary.key.artistId.value, detail.summary.name, detail.summary, state.artistMbid)
                     }
-                }
-                if (state.recordingsLoading && tracks.isEmpty()) {
-                    item { AutPlayStateSurface(AutPlayStateKind.Loading, stringResource(R.string.detail_loading)) }
                 }
                 if (tracks.isNotEmpty() || state.recordingIssue != null || state.moreArtistRecordings) {
                     item { CollectionListHeading(stringResource(R.string.catalog_popular_tracks)) { openList(DetailKind.ArtistTracks) } }
@@ -700,13 +695,13 @@ private fun AlbumHeader(
         menu = {
             ShareAlbumAction(id, local?.title ?: state.target?.label, artist, local, online?.result) { shareable, share ->
                 TrackActionsMenu(Modifier.testTag("album-actions"), R.string.album_actions) { dismiss ->
-                    DropdownMenuItem(text = { Text(stringResource(R.string.music_share_album)) }, enabled = shareable,
+                    AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.music_share_album)) }, enabled = shareable,
                         onClick = { dismiss(); share() })
-                    if (toggleCatalogue != null) DropdownMenuItem(
+                    if (toggleCatalogue != null) AutPlayDropdownMenuItem(
                         text = { Text(stringResource(if (showCatalogue) R.string.catalog_edition_tracks else R.string.album_catalog_actions)) },
                         onClick = { dismiss(); toggleCatalogue() },
                     )
-                    if (online?.selected != null && !online.loading) DropdownMenuItem(
+                    if (online?.selected != null && !online.loading) AutPlayDropdownMenuItem(
                         text = { Text(stringResource(R.string.album_change_edition)) },
                         onClick = {
                             dismiss()
@@ -877,15 +872,20 @@ private fun ArtistCatalogNotice(issue: ArtistCatalogIssue, hasItems: Boolean, re
     }
 }
 
-@Composable
-private fun ArtistMetadataProgress(state: CoreProductDetailUiState) {
-    val pending = listOf(state.loading, state.overviewLoading, state.recordingsLoading, state.albumsLoading)
+private fun CoreProductDetailUiState.artistProgress(): Float? {
+    if (artist == null && target?.kind !in setOf(DetailKind.Artist, DetailKind.ArtistTracks,
+            DetailKind.ArtistCollaborations, DetailKind.ArtistAlbums, DetailKind.CatalogArtistTracks)) return null
+    val pending = listOf(loading, overviewLoading, recordingsLoading, albumsLoading)
     val completed = pending.count { !it }
-    if (completed == pending.size) return
+    return if (completed == pending.size) null else completed.toFloat() / pending.size
+}
+
+@Composable
+private fun ArtistMetadataProgress(progress: Float) {
     Column(Modifier.fillMaxWidth().testTag("artist-metadata-progress")) {
         Text(stringResource(R.string.artist_metadata_loading), style = MaterialTheme.typography.bodySmall)
         LinearProgressIndicator(
-            progress = { completed.toFloat() / pending.size },
+            progress = { progress },
             modifier = Modifier.fillMaxWidth(),
         )
     }

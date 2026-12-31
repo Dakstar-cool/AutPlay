@@ -323,8 +323,9 @@ class AutPlayPlaybackService : MediaSessionService() {
                         artists.values.toList()
                     }.orEmpty().takeIf { it.isNotEmpty() && owner != null && app.autplay.myWaveNetworkAvailable(applicationContext) }
                         ?.let { artists ->
-                            kotlinx.coroutines.coroutineScope {
-                                for (artist in artists) launch(kotlinx.coroutines.Dispatchers.IO) {
+                            // The catalogue has a shared provider gate. Warm the playing artist first.
+                            withContext(Dispatchers.IO) {
+                                for (artist in artists) {
                                     app.autplay.warmArtistCatalogue(applicationContext, requireNotNull(owner), artist)
                                 }
                             }
@@ -544,7 +545,8 @@ class AutPlayPlaybackService : MediaSessionService() {
         // actual player call, after controller authorization, instead of guessing from a seek.
         val sessionPlayer = object : ForwardingPlayer(player) {
             override fun prepare() {
-                if (accountSignedOut == true) return
+                // Only play can re-resolve a failed lookup. Preparing its marker would buffer indefinitely.
+                if (accountSignedOut == true || variantLookupFailed()) return
                 if (playbackState == Player.STATE_IDLE && !playWhenReady &&
                     currentMediaItem?.isEconomyStream() == true && pausedOpusTarget(null) != null) {
                     pausedOpusResume.deferSystemPrepare({ pausedOpusTarget(null) }) {
@@ -560,7 +562,7 @@ class AutPlayPlaybackService : MediaSessionService() {
                 pausedOpusResume.cancel()
                 if (accountSignedOut != false || !ownsMomentQueue()) return
                 if (resumePausedOpus(ResumeOrigin.SYSTEM)) return
-                if (onlinePlayback.needsPlaybackGrant() ||
+                if (variantLookupFailed() || onlinePlayback.needsPlaybackGrant() ||
                     (onlinePlayback.requiresAuthorization() && missingWaveAudio())) {
                     onlinePlayback.start()
                 } else if (!resumeEndedWave()) {
@@ -863,20 +865,13 @@ class AutPlayPlaybackService : MediaSessionService() {
             ACTION_PREVIOUS -> moveWithinOrdinaryQueue(next = false, request = request)
             ACTION_RESUME -> {
                 if (request != null && player.playWhenReady && player.playbackState != Player.STATE_ENDED) return
-                val queue = restored
-                val entry = player.currentMediaItem?.mediaId
                 if (player.playbackState == Player.STATE_ENDED) {
                     onlinePlayback.start { if (request == null || request.live()) resumeSelectedTrack() }
                     return
                 }
                 recovery.cancel()
                 if (resumePausedOpus(ResumeOrigin.ACTION_RESUME, request)) return
-                if (currentUnavailableReason() == PlaybackUnavailableReason.VAULT_NETWORK_UNAVAILABLE.name &&
-                    queue != null && entry != null) {
-                    resolvedQueueEntryIds.remove(entry)
-                    player.replaceMediaItem(player.currentMediaItemIndex, placeholder(entry))
-                    scheduleQueueResolution(queue, queueGeneration)
-                } else settleCurrentSource(allowRetry = true)
+                if (!variantLookupFailed()) settleCurrentSource(allowRetry = true)
                 onlinePlayback.start { if (request == null || request.live()) resumeSelectedTrack() }
             }
             ACTION_PAUSE -> {
@@ -1750,6 +1745,9 @@ class AutPlayPlaybackService : MediaSessionService() {
     private fun currentUnavailableReason(): String? =
         player.currentMediaItem?.mediaMetadata?.extras?.getString("unavailable_reason")
 
+    private fun variantLookupFailed(): Boolean =
+        currentUnavailableReason() == PlaybackUnavailableReason.VAULT_NETWORK_UNAVAILABLE.name
+
     private suspend fun ensureSession(): LogicalListeningCheckpoint? {
         logicalSession?.let { return it }
         val queue = restored ?: return null
@@ -2296,6 +2294,21 @@ class AutPlayPlaybackService : MediaSessionService() {
 
     private fun resumeSelectedTrack() {
         if (!ownsMomentQueue()) return
+        // A lookup can fail while the play grant is pending. Media3 cannot reload
+        // the unavailable marker itself, even on a new play from the system session.
+        if (variantLookupFailed()) {
+            val queue = restored ?: return
+            if (queue.snapshot.queueType !in ORDINARY_QUEUE_TYPES) return
+            val profile = queue.snapshot.serverProfileId
+            if (profile != null && profile != activePlaybackProfileId) return
+            val index = player.currentMediaItemIndex
+            val entry = player.currentMediaItem?.mediaId ?: return
+            val position = sourcePositionMs()
+            resolvedQueueEntryIds.remove(entry)
+            player.replaceMediaItem(index, placeholder(entry))
+            player.seekTo(index, position)
+            scheduleResolveIndex(queue, index, queueGeneration)
+        }
         if (missingWaveAudio()) {
             if (advancePastMissingWaveSource()) player.playWhenReady = true
             return

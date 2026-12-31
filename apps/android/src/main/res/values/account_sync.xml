@@ -7,6 +7,10 @@
     <string name="account_sync_trust_error">Server identity could not be verified</string>
     <string name="account_sync_enqueue_failed">Could not queue sync. Tap to try again.</string>
     <string name="account_sync_running">Syncing…</string>
+    <string name="account_sync_both">Updating your library and account data…</string>
+    <string name="account_sync_server_retry">The server isn’t responding. We’ll retry automatically. Music on this device is available.</string>
+    <string name="account_sync_stalled">The server did not send the next part of your library. Try syncing again later.</string>
+    <string name="account_sync_journal_mismatch">Sync paused. Your changes are saved on this phone. Ask the Sona owner to check this device’s registration, then tap Sync to try again.</string>
     <string name="account_sync_queued">Queued</string>
     <string name="account_sync_waiting_network">Waiting for a network. Sync will resume automatically.</string>
     <string name="account_sync_permission">You do not have permission to sync.</string>

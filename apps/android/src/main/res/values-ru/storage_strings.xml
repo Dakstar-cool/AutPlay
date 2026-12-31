@@ -3,7 +3,7 @@
     <string name="storage_used">Занято на устройстве</string>
     <string name="storage_cache_total">Кэш · %1$s</string>
     <string name="storage_scope">Посчитаны файлы AutPlay для всех профилей на этом устройстве. Музыка из папок телефона сюда не входит.</string>
-    <string name="storage_measuring">Подсчитываем размер файлов…</string>
+    <string name="storage_measuring">Считаем…</string>
     <string name="storage_clearing">Очищаем кэш…</string>
     <string name="storage_error">Не удалось проверить хранилище. Обновите данные и повторите попытку.</string>
     <string name="storage_partial">Освобождено %1$s. Часть файлов осталась. Они могут использоваться плеером.</string>

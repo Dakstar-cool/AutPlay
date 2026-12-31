@@ -1,5 +1,5 @@
 <resources>
-    <string name="account_statistics_description">История прослушиваний аккаунта со всех подключённых устройств. Обновляется при открытии профиля или по кнопке «Обновить».</string>
+    <string name="account_statistics_description">Все устройства</string>
     <string name="portable_account_title">Аккаунт</string>
     <string name="portable_account_summary">Создание и восстановление</string>
     <string name="portable_account_login">Логин</string>
@@ -26,5 +26,17 @@
     <string name="portable_account_transition_unavailable">Сервер использует ключ, которого нет в этой истории восстановления. Нужен файл с этим ключом; уже отозванный ключ не может вернуть доступ к серверу.</string>
     <string name="portable_account_expired">Предыдущее подключение истекло и закрыто. Выберите доверенный сервер и войдите заново.</string>
     <string name="portable_account_pending">Подключение ещё не подтверждено. Повторите проверку, когда сервер будет доступен. Вводить адрес заново не нужно.</string>
-    <string name="portable_account_operation_failed">Не удалось завершить операцию. Проверьте логин, пароль и подключение к серверу. Нельзя привязать аккаунт с другой идентичностью.</string>
+    <string name="portable_account_operation_failed">Не удалось завершить операцию. Повторите попытку. Если ошибка повторится, проверьте настройки аккаунта.</string>
+    <string name="account_link_saved">Введите пароль профиля @%1$s с этого телефона. Если профиля ещё нет на сервере, Sona зарегистрирует его.</string>
+    <string name="account_register_profile">Создайте пароль для профиля @%1$s на этом телефоне. Если подключение прервётся, профиль останется на телефоне.</string>
+    <string name="account_link_conflict">На этой Sona логин занят другим аккаунтом. Данные на телефоне сохранены. Отмените подключение и выберите сервер своего аккаунта или продолжайте слушать офлайн.</string>
+    <string name="account_show_alternatives">Приглашение или подтверждение администратора</string>
+    <string name="account_hide_alternatives">Скрыть другие способы подключения</string>
+    <string name="account_back_to_password">Отменить заявку и перейти к паролю</string>
+    <string name="account_server_address_help">Введите адрес Sona или нажмите значок QR и отсканируйте код сервера. Адрес или код можно получить у владельца сервера.</string>
+    <string name="account_register_help">Придумайте логин и пароль от 8 символов. С ними вы сможете войти на другом телефоне.</string>
+    <string name="account_login_help">Введите логин и пароль вашего аккаунта на этом сервере.</string>
+    <string name="account_register_direct">Зарегистрироваться на Sona</string>
+    <string name="account_registration_detail">Создать аккаунт по адресу или QR-коду сервера</string>
+    <string name="account_source_qr_expired">Срок действия QR-кода истёк. Если вы подтверждали подключение, проверьте список «Мои устройства».</string>
 </resources>

@@ -25,7 +25,9 @@ import app.autplay.application.storage.StorageResult
 import app.autplay.application.storage.appStorage
 import app.autplay.ui.AutPlayDialog
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+
+private enum class StorageOperation { Measure, Clear }
 
 @Composable
 internal fun StorageSettings() {
@@ -35,82 +37,92 @@ internal fun StorageSettings() {
 
 @Composable
 internal fun StoragePage(run: suspend (Boolean) -> StorageResult) {
-    val scope = rememberCoroutineScope()
     var result by remember { mutableStateOf<StorageResult?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var clearing by remember { mutableStateOf(false) }
+    var operation by remember { mutableStateOf<StorageOperation?>(StorageOperation.Measure) }
     var confirm by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
-    fun request(clear: Boolean) {
-        if (busy) return
-        busy = true
-        clearing = clear
+    val request = operation
+    val busy = request != null
+    LaunchedEffect(request) {
+        if (request == null) return@LaunchedEffect
         failed = false
-        scope.launch {
-            try { result = run(clear) }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { failed = true }
-            finally { busy = false }
+        try {
+            result = run(request == StorageOperation.Clear)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Clearing may have removed files before the final inventory failed.
+            if (request == StorageOperation.Clear) result = null
+            failed = true
+        } finally {
+            operation = null
         }
     }
-    LaunchedEffect(Unit) { request(false) }
     val context = LocalContext.current
-    fun size(bytes: Long) = Formatter.formatShortFileSize(context, bytes)
+    fun size(bytes: Long?) = bytes?.let { Formatter.formatShortFileSize(context, it) } ?: "—"
     val current = result
     val usage = current?.usage
     val status = when {
-        busy && clearing -> stringResource(R.string.storage_clearing)
-        busy -> stringResource(R.string.storage_measuring)
+        request == StorageOperation.Clear -> stringResource(R.string.storage_clearing)
+        busy -> null
         failed -> stringResource(R.string.storage_error)
         current?.freed != null -> stringResource(
             if (current.partial) R.string.storage_partial else R.string.storage_freed, size(current.freed))
-        usage?.cache == 0L -> stringResource(R.string.storage_empty)
         else -> null
     }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SettingsPageSurface(stringResource(R.string.storage_used)) {
-            if (usage != null) {
-                Text(size(usage.total), style = MaterialTheme.typography.headlineMedium)
-                val fraction = (usage.cache.toDouble() / usage.total.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f)
-                Box(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant)) {
+            // Reserve the same rows while the first inventory is running.
+            Text(size(usage?.total), style = MaterialTheme.typography.headlineMedium)
+            Box(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant)) {
+                if (usage != null) {
+                    val fraction = (usage.cache.toDouble() / usage.total.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f)
                     Box(Modifier.fillMaxHeight().fillMaxWidth(fraction).background(MaterialTheme.colorScheme.primary))
                 }
-                Text(stringResource(R.string.storage_cache_total, size(usage.cache)),
-                    color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleMedium)
-                SettingsHint(stringResource(R.string.storage_scope))
+            }
+            Text(
+                if (usage?.cache == 0L) stringResource(R.string.storage_empty)
+                else stringResource(R.string.storage_cache_total, size(usage?.cache)),
+                color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleMedium,
+            )
+            SettingsHint(stringResource(R.string.storage_scope))
+            Button(
+                onClick = { confirm = true },
+                enabled = !busy && !failed && usage != null && usage.cache > 0,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("storage-clear"),
+            ) { Text(stringResource(R.string.storage_clear)) }
+            OutlinedButton(
+                onClick = { operation = StorageOperation.Measure }, enabled = !busy,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("storage-refresh"),
+            ) {
+                var showProgress by remember(request) { mutableStateOf(false) }
+                if (request == StorageOperation.Measure) {
+                    LaunchedEffect(Unit) { delay(400); showProgress = true }
+                }
+                Text(stringResource(if (showProgress) R.string.storage_measuring else R.string.action_refresh),
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
             if (status != null) Text(status, Modifier.testTag("storage-status").semantics {
                 liveRegion = LiveRegionMode.Polite
             }, style = MaterialTheme.typography.bodyMedium, color = if (failed) MaterialTheme.colorScheme.error
                 else MaterialTheme.colorScheme.onSurface)
-            if (usage != null) Button(
-                onClick = { confirm = true },
-                enabled = !busy && !failed && usage.cache > 0,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("storage-clear"),
-            ) { Text(stringResource(R.string.storage_clear)) }
-            OutlinedButton(
-                onClick = { request(false) }, enabled = !busy,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("storage-refresh"),
-            ) { Text(stringResource(R.string.action_refresh)) }
         }
-        if (usage != null) {
-            SettingsPageSurface(stringResource(R.string.storage_temporary)) {
-                StorageRow(R.string.storage_streams, size(usage.streams))
-                StorageRow(R.string.storage_covers, size(usage.covers))
-                StorageRow(R.string.storage_portraits, size(usage.portraits))
-                SettingsHint(stringResource(R.string.storage_temporary_hint))
-            }
-            SettingsPageSurface(stringResource(R.string.storage_kept)) {
-                StorageRow(R.string.storage_music, size(usage.downloads))
-                StorageRow(R.string.storage_saved_covers, size(usage.savedArtwork))
-                StorageRow(R.string.storage_databases, size(usage.databases))
-                StorageRow(R.string.storage_voice, size(usage.voice))
-                StorageRow(R.string.storage_updates, size(usage.updates))
-                StorageRow(R.string.storage_apk, size(usage.app))
-                StorageRow(R.string.storage_other, size(usage.other))
-                SettingsHint(stringResource(R.string.storage_kept_hint))
-            }
+        SettingsPageSurface(stringResource(R.string.storage_temporary)) {
+            StorageRow(R.string.storage_streams, size(usage?.streams))
+            StorageRow(R.string.storage_covers, size(usage?.covers))
+            StorageRow(R.string.storage_portraits, size(usage?.portraits))
+            SettingsHint(stringResource(R.string.storage_temporary_hint))
+        }
+        SettingsPageSurface(stringResource(R.string.storage_kept)) {
+            StorageRow(R.string.storage_music, size(usage?.downloads))
+            StorageRow(R.string.storage_saved_covers, size(usage?.savedArtwork))
+            StorageRow(R.string.storage_databases, size(usage?.databases))
+            StorageRow(R.string.storage_voice, size(usage?.voice))
+            StorageRow(R.string.storage_updates, size(usage?.updates))
+            StorageRow(R.string.storage_apk, size(usage?.app))
+            StorageRow(R.string.storage_other, size(usage?.other))
+            SettingsHint(stringResource(R.string.storage_kept_hint))
         }
     }
     if (confirm && usage != null) AutPlayDialog(
@@ -122,7 +134,7 @@ internal fun StoragePage(run: suspend (Boolean) -> StorageResult) {
             TextButton(onClick = {
                 if (confirm) {
                     confirm = false
-                    request(true)
+                    operation = StorageOperation.Clear
                 }
             }, modifier = Modifier.testTag("storage-confirm")) { Text(stringResource(R.string.storage_clear)) }
         },

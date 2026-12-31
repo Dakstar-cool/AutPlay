@@ -169,9 +169,14 @@ internal fun ColumnScope.MomentEditor(
             val title = source.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.track_untitled)
             AutPlayArtwork(title, Modifier.clearAndSetSemantics {}, size = cover, painter = session.artwork(source.ref))
             Spacer(Modifier.height(8.dp))
-            Text(listOfNotNull(source.artist?.takeIf { it.isNotBlank() }, title).joinToString(" · "),
-                textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium,
-                color = AutPlayTokens.colors.mutedText, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val artist = source.artist?.takeIf { it.isNotBlank() }
+            Column(Modifier.semantics(mergeDescendants = true) {}, horizontalAlignment = Alignment.CenterHorizontally) {
+                if (artist != null) Text(artist, style = MaterialTheme.typography.bodyMedium,
+                    color = AutPlayTokens.colors.mutedText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(title, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium,
+                    color = AutPlayTokens.colors.mutedText, maxLines = if (artist == null) 2 else 1,
+                    overflow = TextOverflow.Ellipsis)
+            }
             Spacer(Modifier.height(12.dp))
             MomentName(draft, busy)
             Spacer(Modifier.weight(1f))

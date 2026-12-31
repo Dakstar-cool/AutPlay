@@ -36,12 +36,30 @@ class OnboardingStateTest {
     )
 
     @Test
+    fun onlyConnectivityBackoffIsAdvancedOnNetworkRecoveryAndStalledPagesNeedExplicitRetry() {
+        val retry = SyncStatus(1, 0, 0, 60_000L, "READY", "SYNC_HTTP_503", 65_000L, work = SyncWorkState.RETRY)
+        assertTrue(retry.shouldResumeAfterNetworkLoss())
+        assertFalse(retry.copy(networkAvailable = false).shouldResumeAfterNetworkLoss())
+        assertFalse(retry.copy(work = SyncWorkState.RUNNING).shouldResumeAfterNetworkLoss())
+        for (error in listOf("SYNC_HTTP_429", "SESSION_REQUIRED", "PUSH_DRAIN_PENDING", "UPGRADE_REQUIRED")) {
+            assertFalse(retry.copy(lastErrorCode = error).shouldResumeAfterNetworkLoss())
+        }
+        val stalled = retry.copy(work = SyncWorkState.FAILED, lastErrorCode = "SYNC_PAGE_STALLED")
+        assertFalse(stalled.shouldPoll(70_000L, 100_000L))
+        assertFalse(stalled.copy(work = SyncWorkState.IDLE).shouldPoll(70_000L, 100_000L))
+        val mismatch = stalled.copy(work = SyncWorkState.IDLE, lastErrorCode = "DEVICE_RESET_REQUIRED")
+        assertFalse(mismatch.shouldPoll(70_000L, 100_000L))
+        assertFalse(mismatch.copy(work = SyncWorkState.RETRY).shouldResumeAfterNetworkLoss())
+    }
+
+    @Test
     fun backgroundChecksYieldToManualSyncAndSkipRedundantEmptyExchanges() {
         val status = SyncStatus(0, 0, 0, 60_000L, "READY", lastAttemptAtMs = 58_000L)
         assertFalse(status.shouldPoll(30_000, 60_100))
         assertFalse(status.copy(accountWork = SyncWorkState.FAILED).shouldPoll(30_000, 60_100))
         assertFalse(status.shouldPollAccount(60_000, 65_000))
         assertTrue(status.shouldPollAccount(60_000, 90_000))
+        assertFalse(status.shouldPollAccount(89_000, 90_000))
         assertTrue(status.copy(pending = 1).shouldPollAccount(60_000, 60_100))
         assertFalse(status.copy(accountWork = SyncWorkState.FAILED).shouldPollAccount(60_000, 100_000))
         assertTrue(status.shouldPoll(30_000, 90_000))

@@ -208,14 +208,15 @@ internal fun portraitBinding(): ClientEventBinding? {
 }
 
 @Composable
-internal fun rememberChosenArtistPortrait(target: ArtistPortraitTarget?): Bitmap? {
+internal fun rememberChosenArtistPortrait(target: ArtistPortraitTarget?, includeCatalog: Boolean = false): Bitmap? {
     if (target == null) return null
     val binding = portraitBinding() ?: return null
     val context = LocalContext.current.applicationContext
     val revision by portraitRevision.collectAsState()
-    val name = "${binding.serverProfileId.value}-${if (target.musicbrainz) "mb" else "library"}-${target.id}"
+    val source = if (includeCatalog) "welcome" else if (target.musicbrainz) "mb" else "library"
+    val name = "${binding.serverProfileId.value}-$source-${target.id}"
     val cacheKey = "sona-portrait:$name"
-    return key(binding, target) {
+    return key(binding, target, includeCatalog) {
         produceState(initialValue = decodedImages.get(cacheKey)?.bitmap, revision) {
             withContext(Dispatchers.IO) {
                 val directory = File(context.cacheDir, "sona-artist-portraits")
@@ -236,7 +237,7 @@ internal fun rememberChosenArtistPortrait(target: ArtistPortraitTarget?): Bitmap
                             return@withLock
                         }
                         val bytes = coverRequests.withPermit {
-                            AutPlayRuntime.serverFeatures(context, binding).artistPortraitOverride(target)
+                            AutPlayRuntime.serverFeatures(context, binding).artistPortraitOverride(target, includeCatalog)
                         }
                         val savedAt = System.currentTimeMillis()
                         if (bytes == null) {
@@ -270,9 +271,14 @@ internal fun rememberChosenArtistPortrait(target: ArtistPortraitTarget?): Bitmap
 }
 
 @Composable
-internal fun rememberCatalogArtistPortrait(id: String?): ArtistPortraitImage? {
+internal fun rememberCatalogArtistPortrait(id: String?, welcomeArtistId: String? = null): ArtistPortraitImage? {
+    if (welcomeArtistId != null) {
+        rememberChosenArtistPortrait(artistPortraitTarget(welcomeArtistId, false), includeCatalog = true)?.let {
+            return ArtistPortraitImage(it, null)
+        }
+    }
     if (id == null || runCatching { UUID.fromString(id).toString() }.getOrNull() != id) return null
-    rememberChosenArtistPortrait(artistPortraitTarget(id, true))?.let {
+    if (welcomeArtistId == null) rememberChosenArtistPortrait(artistPortraitTarget(id, true))?.let {
         return ArtistPortraitImage(it, null, serverOverride = true)
     }
     val context = LocalContext.current.applicationContext

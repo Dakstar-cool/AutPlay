@@ -67,6 +67,23 @@ class SyncWorkerLifecycleTest {
         } finally { fixture.close() }
     }
 
+    @Test fun queuedChangesDuringOnePullUseOneDurableSuccessor() = runBlocking {
+        val fixture = Fixture()
+        try {
+            fixture.start()
+            fixture.holdPull = true
+            fixture.scheduler.enqueue(fixture.request)
+            fixture.await { fixture.pullEntered.count == 0L }
+            val events = List(4) { fixture.record() }
+            assertEquals(1, fixture.work().count { it.state == WorkInfo.State.RUNNING })
+            assertEquals(1, fixture.work().count { it.state == WorkInfo.State.BLOCKED })
+            fixture.release.countDown()
+            events.forEach { fixture.awaitAck(it) }
+            fixture.await { fixture.work().all { it.state == WorkInfo.State.SUCCEEDED } }
+            assertEquals(events, fixture.sentIds.toList())
+        } finally { fixture.close() }
+    }
+
     @Test fun historyEnqueuedDuringRunAndAfterCompletionHasDurableSuccessors() = runBlocking {
         val fixture = Fixture()
         try {
@@ -159,6 +176,76 @@ class SyncWorkerLifecycleTest {
         } finally { fixture.close() }
     }
 
+    @Test fun failedManualEpochRecheckDoesNotAllowAnotherAutomaticBind() = runBlocking {
+        val fixture = Fixture()
+        try {
+            fixture.start()
+            fixture.epochMismatch = true
+            val first = fixture.record()
+            fixture.await { fixture.work().singleOrNull()?.state == WorkInfo.State.FAILED }
+            assertEquals("DEVICE_RESET_REQUIRED", fixture.errorCode())
+            val original = fixture.work().single().id
+            fixture.epochMismatch = false
+            fixture.bindUnavailable = true
+            fixture.scheduler.enqueueManual(fixture.request, networkAvailable = true)
+            fixture.await { fixture.work().any { it.id != original && it.state == WorkInfo.State.FAILED } }
+            assertEquals(2, fixture.binds.get())
+            assertEquals("DEVICE_RESET_REQUIRED", fixture.errorCode())
+
+            val finished = fixture.work().map { it.id }
+            fixture.bindUnavailable = false
+            val second = fixture.record()
+            fixture.await { fixture.work().any { it.id !in finished && it.state == WorkInfo.State.FAILED } }
+            assertEquals(2, fixture.binds.get())
+            assertEquals(0, fixture.bootstraps.get())
+            assertTrue(fixture.sentIds.isEmpty())
+            for (event in listOf(first, second)) {
+                val retained = requireNotNull(fixture.database.journalDao().event(event))
+                assertEquals("PENDING", retained.state)
+                assertEquals(0, retained.attemptCount)
+            }
+
+            fixture.scheduler.enqueueManual(fixture.request, networkAvailable = true)
+            fixture.await { fixture.work().any { it.state == WorkInfo.State.SUCCEEDED } }
+            assertEquals(3, fixture.binds.get())
+            assertEquals(1, fixture.bootstraps.get())
+            assertEquals(listOf(first, second), fixture.sentIds.toList())
+            assertEquals(null, fixture.errorCode())
+        } finally { fixture.close() }
+    }
+
+    @Test fun journalMismatchStopsAutomaticBindsUntilAnExplicitVerifiedRetry() = runBlocking {
+        val fixture = Fixture()
+        try {
+            fixture.start()
+            fixture.epochMismatch = true
+            val first = fixture.record()
+            fixture.await { fixture.work().singleOrNull()?.state == WorkInfo.State.FAILED }
+            assertEquals("DEVICE_RESET_REQUIRED", fixture.errorCode())
+            val blocked = fixture.work().single().id
+            val second = fixture.record()
+            fixture.await { fixture.work().any { it.id != blocked && it.state == WorkInfo.State.FAILED } }
+            assertEquals(1, fixture.binds.get())
+            assertEquals(0, fixture.pulls.get())
+            assertEquals(0, fixture.bootstraps.get())
+            assertTrue(fixture.sentIds.isEmpty())
+            val events = listOf(first, second)
+            for (event in events) {
+                val retained = requireNotNull(fixture.database.journalDao().event(event))
+                assertEquals("PENDING", retained.state)
+                assertEquals(0, retained.attemptCount)
+            }
+            fixture.epochMismatch = false
+            fixture.scheduler.enqueueManual(fixture.request, networkAvailable = true)
+            fixture.await { fixture.work().any { it.state == WorkInfo.State.SUCCEEDED } }
+            assertEquals(2, fixture.binds.get())
+            assertEquals(1, fixture.bootstraps.get())
+            assertEquals(events, fixture.sentIds.toList())
+            assertEquals(null, fixture.errorCode())
+            assertTrue(fixture.lastSuccess() != null)
+        } finally { fixture.close() }
+    }
+
     @Test fun forbiddenPullEndsWithoutReportingOfflineOrRetryingLogin() = runBlocking {
         val fixture = Fixture()
         try {
@@ -212,12 +299,16 @@ class SyncWorkerLifecycleTest {
         @Volatile var disconnect = false
         @Volatile var disconnectPull = false
         @Volatile var forbidden = false
+        @Volatile var epochMismatch = false
+        @Volatile var bindUnavailable = false
         @Volatile var holdPush = false
         @Volatile var holdPull = false
         val release = CountDownLatch(1)
         val pushEntered = CountDownLatch(1)
         val pullEntered = CountDownLatch(1)
         val pulls = AtomicInteger()
+        val binds = AtomicInteger()
+        val bootstraps = AtomicInteger()
         val sentIds = CopyOnWriteArrayList<String>()
         val sentHashes = CopyOnWriteArrayList<String>()
         private var previousWifiMetering: String? = null
@@ -230,6 +321,7 @@ class SyncWorkerLifecycleTest {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     assertEquals("Bearer ${"a".repeat(64)}", request.getHeader("Authorization"))
                     if (request.requestUrl?.encodedPath?.endsWith("/devices/bind") == true) {
+                        binds.incrementAndGet()
                         val received = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
                         assertEquals("1", received.getValue("protocol_version").jsonPrimitive.content)
                         assertEquals(binding.userId.value, received.getValue("user_id").jsonPrimitive.content)
@@ -239,7 +331,13 @@ class SyncWorkerLifecycleTest {
                             binding.journalEpoch?.value,
                             received.getValue("journal_epoch").jsonPrimitive.content,
                         )
+                        if (epochMismatch) return json("""{"error":{"code":"DEVICE_RESET_REQUIRED"}}""").setResponseCode(409)
+                        if (bindUnavailable) return MockResponse().setResponseCode(503)
                         return json(received.toString())
+                    }
+                    if (request.requestUrl?.encodedPath?.endsWith("/sync/bootstrap") == true) {
+                        bootstraps.incrementAndGet()
+                        return json("""{"snapshot_id":"30000000-0000-4000-8000-000000000001","has_more":false,"snapshot_cursor":"fresh"}""")
                     }
                     if (request.requestUrl?.encodedPath?.endsWith("/sync/push") == true) {
                         val events = Json.parseToJsonElement(request.body.readUtf8()).jsonObject.getValue("events").jsonArray
@@ -309,7 +407,7 @@ class SyncWorkerLifecycleTest {
             if (::original.isInitialized) settings.update(original)
             credentials.clear(profile)
             database.useWriterConnection { connection ->
-                for (table in listOf("listening_event", "offline_journal_event", "sync_runtime_status", "sync_cursor", "user_track_ref")) {
+                for (table in listOf("listening_event", "offline_journal_event", "sync_runtime_status", "sync_bootstrap_state", "sync_cursor", "user_track_ref")) {
                     connection.usePrepared("DELETE FROM $table WHERE server_profile_id = ?") { it.bindText(1, ids[0]); it.step() }
                 }
                 connection.usePrepared("DELETE FROM journal_lineage WHERE lineage_id = ?") { it.bindText(1, ids[4]); it.step() }

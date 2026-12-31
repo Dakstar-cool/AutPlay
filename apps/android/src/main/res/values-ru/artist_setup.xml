@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="artist_setup_title">Кого ты любишь слушать?</string>
+    <string name="artist_setup_hint">Позже выбор можно изменить в настройках рекомендаций.</string>
+    <string name="artist_setup_search">Найти исполнителя</string>
+    <string name="artist_setup_clear">Очистить поиск</string>
+    <string name="artist_setup_photo">Источник фотографии</string>
+    <string name="artist_setup_progress">Выбрано %1$d из %2$d</string>
+    <string name="artist_setup_selected">Выбрано %1$d</string>
+    <string name="artist_setup_imported">Из любимых треков учтено %1$d</string>
+    <string name="artist_setup_limit">Выбрано 60 исполнителей. Сними отметку, чтобы добавить другого.</string>
+    <string name="artist_setup_empty">В каталоге пока нет исполнителей.</string>
+    <string name="artist_setup_no_results">Никого не нашли. Попробуй другое имя.</string>
+    <string name="artist_setup_loading">Загружаем исполнителей…</string>
+    <string name="artist_setup_saving">Сохраняем выбор…</string>
+    <string name="artist_setup_save_failed">Не удалось сохранить выбор. Попробуй ещё раз.</string>
+    <string name="artist_setup_load_failed">Не удалось загрузить исполнителей. Проверь подключение к Sona.</string>
+    <string name="artist_setup_retry_load">Ошибка загрузки · повторить</string>
+    <string name="artist_setup_retry">Повторить</string>
+    <string name="artist_setup_continue">Продолжить</string>
+    <string name="artist_setup_cancel">Отмена</string>
+    <string name="artist_setup_confirm">Сохранить выбор?</string>
+    <string name="artist_setup_warning">Новый выбор может заменить текущую подборку «Моей волны». История прослушиваний и отметки «Нравится» продолжат учитываться.</string>
+    <string name="artist_setup_save">Сохранить выбор</string>
+    <string name="artist_setup_offer">Перенести любимые треки?</string>
+    <string name="artist_setup_offer_body">Вставь ссылку на любимые треки или плейлист. Перед добавлением можно проверить список. Перенести треки позже можно в разделе «Моя музыка».</string>
+    <string name="artist_setup_link">Ссылка на любимые треки или плейлист</string>
+    <string name="artist_setup_wrong_import">Эту коллекцию можно сохранить отдельно через «Импорт по ссылке». Для переноса любимых укажи другую ссылку.</string>
+    <string name="artist_setup_later">Позже</string>
+</resources>

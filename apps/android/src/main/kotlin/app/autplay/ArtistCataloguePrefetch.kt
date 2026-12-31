@@ -6,6 +6,7 @@ import app.autplay.application.server.CATALOG_PAGE_FRESH_MS
 import app.autplay.application.server.InternetMetadataDiscoveryCard
 import app.autplay.application.server.InternetMetadataDiscoveryCodec
 import app.autplay.application.server.SavedCatalogDocument
+import app.autplay.application.server.ServerFeatureHttpException
 import app.autplay.application.server.albumTracklistKey
 import app.autplay.application.server.decodeAlbumTracklist
 import app.autplay.application.sync.ClientEventBinding
@@ -35,6 +36,18 @@ private fun catalogDocument(row: CatalogPage): JsonObject? =
 
 private fun CatalogPage.isFresh() = System.currentTimeMillis() - observedAtMs in 0 until CATALOG_PAGE_FRESH_MS
 
+internal suspend fun <T> artistPrefetchRequest(block: suspend () -> T): T? = try {
+    PlaybackNetworkPriority.current.afterAudio {
+        withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) { block() }
+    }
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (error: Exception) {
+    // Let the playback collector stop this track's entire batch on a service-wide failure.
+    if (error is ServerFeatureHttpException && (error.status == 429 || error.status == 503)) throw error
+    null
+}
+
 internal suspend fun warmArtistCatalogue(context: Context, owner: ClientEventBinding, summary: ArtistSummary) {
     val dao = AutPlayRuntime.database(context).catalogProjectionDao()
     val server = AutPlayRuntime.serverFeatures(context, owner)
@@ -46,22 +59,12 @@ internal suspend fun warmArtistCatalogue(context: Context, owner: ClientEventBin
             dao.trimCatalogPages(profile)
         }
     }
-    suspend fun <T> request(block: suspend () -> T): T? = try {
-        PlaybackNetworkPriority.current.afterAudio {
-            withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) { block() }
-        }
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        null
-    }
-
     val artist = summary.key.artistId.value
     val rankingKey = artistRankingCacheKey(ownerId, artist)
     val cached = tryCatalogCache { dao.catalogPage(profile, rankingKey) }
     val cachedRanking = cached?.let(::catalogDocument)
     val ranking = if (cached?.isFresh() == true) cachedRanking else {
-        val fresh = request { server.artistRanking(artist, summary.name, summary.countryCode, summary.disambiguation) }
+        val fresh = artistPrefetchRequest { server.artistRanking(artist, summary.name, summary.countryCode, summary.disambiguation) }
         if (fresh != null && fresh["ranking_available"]?.toString() != "false") save(rankingKey, fresh)
         fresh ?: cachedRanking
     }
@@ -71,7 +74,7 @@ internal suspend fun warmArtistCatalogue(context: Context, owner: ClientEventBin
     val previousOverview = saved?.let(::catalogDocument)
         ?.let { runCatching { decodeArtistOverview(mbid, it) }.getOrNull() }
     val overview = if (saved?.isFresh() == true && previousOverview?.refreshing == false) previousOverview else {
-        val response = request { server.artistOverview(mbid, previousOverview?.baselineId) }
+        val response = artistPrefetchRequest { server.artistOverview(mbid, previousOverview?.baselineId) }
         val fresh = response?.let { runCatching { decodeArtistOverview(mbid, it, previousOverview) }.getOrNull() }
         if (fresh != null) {
             save(overviewKey, JsonObject(response + mapOf(
@@ -103,7 +106,7 @@ internal suspend fun warmArtistCatalogue(context: Context, owner: ClientEventBin
                     overviewPage
                 }
                 else -> {
-                    val fresh = request {
+                    val fresh = artistPrefetchRequest {
                         if (editions) server.discoveryArtistReleases(mbid, offset = current)
                         else server.discoveryArtistTracks(mbid, offset = current)
                     }?.takeIf { it.offset == current && it.limit == 25 }
@@ -121,7 +124,7 @@ internal suspend fun warmArtistCatalogue(context: Context, owner: ClientEventBin
         val key = albumDocumentKey(owner, id, null, card.title, card.artist, null)
         val old = tryCatalogCache { dao.catalogPage(profile, key) }
         if (old?.isFresh() == true && savedAlbumDocument(old) != null) continue
-        val document = request { server.albumTracklistDocument(id, null, card.title, card.artist, null) } ?: continue
+        val document = artistPrefetchRequest { server.albumTracklistDocument(id, null, card.title, card.artist, null) } ?: continue
         if (runCatching { decodeAlbumTracklist(document) }.isFailure) continue
         save(key, buildJsonObject { put("page", document) })
     }

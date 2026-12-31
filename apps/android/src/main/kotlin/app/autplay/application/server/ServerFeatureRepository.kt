@@ -315,8 +315,9 @@ class ServerFeatureRepository(
         )
     }
 
-    internal suspend fun artistPortraitOverride(target: ArtistPortraitTarget): ByteArray? {
-        val result = artwork(Request.Builder().url(artistPortraitUrl(target, "/image")).build())
+    internal suspend fun artistPortraitOverride(target: ArtistPortraitTarget, includeCatalog: Boolean = false): ByteArray? {
+        val url = artistPortraitUrl(target, "/image") + if (includeCatalog) "&include_catalog=true" else ""
+        val result = artwork(Request.Builder().url(url).build())
         return result.bytes?.takeIf { result.status != 204 && it.isNotEmpty() }
     }
 
@@ -583,9 +584,10 @@ class ServerFeatureRepository(
         return ExternalCollection.decode(musicPost("/collection-imports/$operation/cancel", JsonObject(emptyMap())))
     }
 
-    suspend fun recentCollections(): List<Pair<String, String>> =
+    suspend fun recentCollections(favoritesOnly: Boolean = false): List<Pair<String, String>> =
         authorized(Request.Builder().url("$apiBaseUrl/collection-imports").get().build()).jsonObject
-            .getValue("imports").jsonArray.map { it.jsonObject.run {
+            .getValue("imports").jsonArray.mapNotNull { it.jsonObject.run {
+                if (favoritesOnly && get("action")?.jsonPrimitive?.contentOrNull != "FAVORITES") return@mapNotNull null
                 getValue("operation_id").jsonPrimitive.content to getValue("name").jsonPrimitive.content
             } }
 

@@ -5,6 +5,7 @@ name. A newer date does not automatically make a report authoritative for a diff
 
 ## Current entry points
 
+- [AutPlay 1.1.14](RELEASE_NOTES_1.1.14.md) covers artist selection, import, playback, account recovery and Music Preservation Watcher 2.2. Android build 63 keeps Room 37. See the [upgrade from 1.1.13](../operations/CI_RELEASE.md#upgrade-1114) for the move to `0107_preservation_copy`.
 - [AutPlay 1.1.13](RELEASE_NOTES_1.1.13.md) covers accounts, devices, storage, personal releases and Admin Web maintenance. Android build 62 keeps Room 37. Sona requires `0103_admin_access`. See the [branch review](CONSOLIDATION_1.1.13.md) and [direct upgrade from public build 60 or intermediate build 61](../operations/CI_RELEASE.md#upgrade-1113).
 - The [latest stable release](https://github.com/Dakstar-cool/AutPlay/releases/latest) lists the available Android APK and Sona server package.
 - [AutPlay 1.1.12](RELEASE_NOTES_1.1.12.md) was tagged without a public GitHub Release. Its changes to My Wave, offline packs, the Pulse wheel, new releases, artist pages, account setup and [fixes](RELEASE_NOTES_1.1.12.md#исправления) are included in 1.1.13. See [measurement limits](RELEASE_NOTES_1.1.12.md#скорость-и-ограничения) and the [intermediate build procedure](../operations/CI_RELEASE.md#upgrade-1112).

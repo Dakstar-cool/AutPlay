@@ -55,6 +55,34 @@ import org.junit.Test
 class CatalogArtistScreenTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun artistLoadingUsesOnlyTheUpperProgressBar() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val profile = ServerProfileId(UUID.randomUUID().toString())
+        val id = UUID.randomUUID().toString()
+        val summary = ArtistSummary(ArtistKey(profile, ArtistId(id)), "Artist", null, null, null, null, null)
+        var state by mutableStateOf(CoreProductDetailUiState(DetailTarget(DetailKind.Artist, id), loading = true))
+        compose.setContent { AutPlayTheme { CoreProductDetailScreen(state) } }
+        fun assertOnlyProgress() {
+            compose.onAllNodesWithTag("artist-metadata-progress").assertCountEquals(1)
+            compose.onNodeWithText(context.getString(R.string.artist_metadata_loading)).assertIsDisplayed()
+            compose.onNodeWithText(context.getString(R.string.detail_loading)).assertDoesNotExist()
+            compose.onNodeWithText(context.getString(R.string.state_loading_title)).assertDoesNotExist()
+        }
+        assertOnlyProgress()
+        for (kind in listOf(DetailKind.Artist, DetailKind.ArtistTracks, DetailKind.ArtistCollaborations, DetailKind.ArtistAlbums)) {
+            compose.runOnIdle {
+                state = CoreProductDetailUiState(DetailTarget(kind, id), artist = ArtistDetail(summary, emptyList()),
+                    recordingsLoading = true, albumsLoading = true)
+            }
+            assertOnlyProgress()
+        }
+        compose.runOnIdle { state = state.copy(recordingsLoading = false, albumsLoading = false) }
+        compose.onNodeWithTag("artist-metadata-progress").assertDoesNotExist()
+        compose.runOnIdle { state = CoreProductDetailUiState(DetailTarget(DetailKind.Release, id), loading = true) }
+        compose.onNodeWithTag("artist-metadata-progress").assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.detail_loading)).assertIsDisplayed()
+    }
+
     @Test fun explicitArtistSubscriptionSurvivesReopeningWithoutHistory() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         org.junit.Assume.assumeTrue(context.packageName == "app.autplay.qa.musicshare")

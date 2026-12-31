@@ -6,6 +6,7 @@ import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.SessionCredentialEnvelope
 import app.autplay.data.security.SessionCredentialEnvelopeCodec
 import app.autplay.data.settings.NonSecretSettingsStore
+import app.autplay.data.settings.CURRENT_ONBOARDING_REVISION
 import app.autplay.data.settings.VerifiedProfileLogin
 import app.autplay.data.settings.profileBindingKey
 import app.autplay.application.accountrecovery.hasAccountRecoveryPendingRecipient
@@ -27,15 +28,23 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
         return document(envelope)
     }
 
+    // A provisional profile UUID must not claim local history during startup or background sync.
+    // A rotation keeps the existing data owner, but its replacement key cannot be published yet.
+    private suspend fun identityProvisional(includingRotation: Boolean): Boolean {
+        val pending = credentials.read(CredentialJournalSlots.portableEnrollment) ?: return false
+        return try {
+            runCatching {
+                val request = decodePending(pending)
+                "registration_profile" in request || includingRotation && request.isRotation()
+            }.getOrDefault(true)
+        } finally { pending.fill(0) }
+    }
+
     suspend fun recoverIdentity(): PortableAccountDocument? = BindingAuthorityWriteGate.serialized {
         finishRemovalLocked()
         persistMissingOwnershipCutoff()
         val document = read() ?: return@serialized null
-        // A crash between a root write and detach must not publish the replacement as a login.
-        val pending = credentials.read(CredentialJournalSlots.portableEnrollment)
-        if (pending != null) try {
-            if (runCatching { decodePending(pending).isRotation() }.getOrDefault(true)) return@serialized document
-        } finally { pending.fill(0) }
+        if (identityProvisional(includingRotation = true)) return@serialized document
         val marker = settings.settings.first()
         if (marker.activeUserId != null && marker.activeUserId.value != document.accountId) return@serialized null
         if (marker.portableAccountId != null) {
@@ -184,6 +193,7 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
     /** Read identity and cutoff together from the encrypted authority, never from UI markers. */
     suspend fun ownership(): PortableAccountOwnership? = BindingAuthorityWriteGate.serialized {
         val envelope = persistMissingOwnershipCutoff() ?: return@serialized null
+        if (identityProvisional(includingRotation = false)) return@serialized null
         val document = document(envelope)
         PortableAccountOwnership(document.accountId, requireNotNull(envelope.portableAccountStandaloneSinceMs))
     }
@@ -299,7 +309,16 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
         }
     }
 
-    /** The encrypted enrollment journal owns this root until the server confirms the registration. */
+    internal suspend fun requireUnclaimedProfile(publicId: String) {
+        requireNoCompetingEnrollment()
+        val current = settings.settings.first()
+        require(current.onboardingRevision >= CURRENT_ONBOARDING_REVISION && !current.accountSignedOut &&
+            current.pendingPublicId == publicId && current.activeUserId == null && current.deviceId == null &&
+            current.activeServerProfileId == null && current.m5Binding == null && current.portableAccountId == null &&
+            current.portableAccountKeyThumbprint == null && read() == null) { "ACCOUNT_CONTEXT_CHANGED" }
+    }
+
+    /** Write the passport without publishing its ID. Fresh registrations await a verified binding. */
     internal suspend fun stageRegistrationLocked(document: PortableAccountDocument, recovery: String) {
         val current = settings.settings.first()
         require(current.m5Binding == null && current.activeUserId == null && current.activeServerProfileId == null &&
@@ -332,9 +351,14 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
         check(read()?.fields == document.fields) { "ACCOUNT_SAVE_FAILED" }
     }
 
-    /** Persist the original verified destination with its owner before releasing the exact replay journal. */
-    internal suspend fun retainRegistrationLocked(document: PortableAccountDocument, apiOrigin: String) {
+    /** Only an unfinished onboarding flow needs to remember the original verified destination. */
+    internal suspend fun retainRegistrationLocked(document: PortableAccountDocument, apiOrigin: String?) {
         require(read()?.fields == document.fields) { "ACCOUNT_CONTEXT_CHANGED" }
+        if (apiOrigin == null) {
+            val current = settings.settings.first()
+            require(!current.accountSignedOut && current.activeServerProfileId == null && current.m5Binding == null &&
+                current.pendingPublicId == document.publicId) { "ACCOUNT_CONTEXT_CHANGED" }
+        }
         publishIdentity(document, registrationOrigin = apiOrigin)
     }
 

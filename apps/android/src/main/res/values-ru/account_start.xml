@@ -3,7 +3,7 @@
     <string name="onboarding_sona_title">Аккаунт Sona</string>
     <string name="onboarding_register_mode">Регистрация</string>
     <string name="onboarding_login_submit">Войти</string>
-    <string name="account_start_server_detail">Войти или зарегистрироваться на сервере</string>
+    <string name="account_start_server_detail">Войти по логину и паролю</string>
     <string name="account_start_local_detail">Музыка с этого телефона</string>
     <string name="account_start_second_detail">По QR-коду с первого телефона</string>
     <string name="account_start_existing">Уже есть аккаунт?</string>

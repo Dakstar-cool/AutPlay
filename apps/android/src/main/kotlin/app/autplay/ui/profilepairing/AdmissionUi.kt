@@ -19,9 +19,14 @@ import kotlinx.coroutines.delay
 
 /** Presentation-only S1B copy. It never renders the poll bearer and does not make it saveable. */
 internal data class AdmissionUiState(val admission: AdmissionState = AdmissionState.RequestReady)
+internal fun AdmissionUiState?.blocksPasswordEntry() = when (this?.admission) {
+    null, AdmissionState.RequestReady, AdmissionState.Cancelled, AdmissionState.Connected -> false
+    else -> true
+}
 internal data class AdmissionActions(
     val request: () -> Unit = {}, val confirmComparison: () -> Unit = {}, val poll: () -> Unit = {},
     val confirmAccount: () -> Unit = {}, val cancel: () -> Unit = {}, val retry: () -> Unit = {},
+    val usePassword: () -> Unit = {},
 )
 
 @Composable
@@ -41,6 +46,7 @@ internal fun AdmissionPanel(state: AdmissionUiState, actions: AdmissionActions) 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         when (val value = state.admission) {
             AdmissionState.RequestReady -> { Text(stringResource(R.string.admission_request_intro)); Button(onClick = actions.request) { Text(stringResource(R.string.admission_request_approval)) } }
+            AdmissionState.Requesting -> Text(stringResource(R.string.profile_connection_checking))
             is AdmissionState.AwaitingComparison -> {
                 LaunchedEffect(value.checkpoint) { actions.confirmComparison() }
                 Text(stringResource(R.string.admission_waiting_for_admin))
@@ -49,18 +55,26 @@ internal fun AdmissionPanel(state: AdmissionUiState, actions: AdmissionActions) 
             is AdmissionState.Approved -> { Text(stringResource(R.string.admission_approved_account, value.account.label, value.account.userId.value)); Button(onClick = actions.confirmAccount) { Text(stringResource(R.string.admission_confirm_account)) }; OutlinedButton(onClick = actions.cancel) { Text(stringResource(R.string.admission_cancel)) } }
             is AdmissionState.Exchanging -> Text(stringResource(R.string.admission_connecting_device))
             AdmissionState.Connected -> Text(stringResource(R.string.admission_connected))
-            is AdmissionState.Rejected -> Terminal(stringResource(R.string.admission_rejected), actions)
-            is AdmissionState.Blocked -> Terminal(stringResource(R.string.admission_blocked), actions)
+            is AdmissionState.Rejected -> EndRequest(stringResource(R.string.admission_rejected), actions)
+            is AdmissionState.Blocked -> EndRequest(stringResource(R.string.admission_blocked), actions)
             is AdmissionState.AccountConflict -> {
                 Text(stringResource(R.string.admission_account_conflict))
                 OutlinedButton(onClick = actions.cancel) { Text(stringResource(R.string.admission_cancel)) }
             }
-            is AdmissionState.Expired -> Terminal(stringResource(R.string.admission_expired), actions)
-            AdmissionState.Cancelled -> Terminal(stringResource(R.string.admission_cancelled), actions)
-            AdmissionState.Unavailable -> Terminal(stringResource(R.string.admission_unavailable), actions)
-            AdmissionState.IdentityChanged -> Terminal(stringResource(R.string.admission_identity_changed), actions)
+            is AdmissionState.Expired -> EndRequest(stringResource(R.string.admission_expired), actions)
+            AdmissionState.Cancelled -> Text(stringResource(R.string.admission_cancelled))
+            AdmissionState.Unavailable -> {
+                Text(stringResource(R.string.admission_unavailable))
+                Button(onClick = actions.retry) { Text(stringResource(R.string.admission_retry)) }
+                OutlinedButton(onClick = actions.cancel) { Text(stringResource(R.string.admission_discard_request)) }
+            }
+            AdmissionState.CannotResume -> EndRequest(stringResource(R.string.admission_cannot_resume), actions)
+            AdmissionState.IdentityChanged -> EndRequest(stringResource(R.string.admission_identity_changed), actions)
         }
     }
 }
 
-@Composable private fun Terminal(copy: String, actions: AdmissionActions) { Text(copy); Button(onClick = actions.retry) { Text(stringResource(R.string.admission_retry)) } }
+@Composable private fun EndRequest(copy: String, actions: AdmissionActions) {
+    Text(copy)
+    OutlinedButton(onClick = actions.cancel) { Text(stringResource(R.string.admission_discard_request)) }
+}

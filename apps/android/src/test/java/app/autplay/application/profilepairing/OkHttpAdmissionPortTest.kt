@@ -11,6 +11,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OkHttpAdmissionPortTest {
+    @Test fun distinguishUnavailableRequestFromUnavailableGateway() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val port = OkHttpAdmissionPort({ server.url("/").toString().trimEnd('/') }, allowUnsafeDevelopmentHttp = true)
+            for (status in listOf(400, 503)) {
+                server.enqueue(noStore("""{"error":{"code":"admission_request_unavailable"}}""").setResponseCode(status))
+                val failure = port.recover(AdmissionRequest(checkpoint(), "{}")) as PairingNetworkResult.Failure
+                assertEquals(status, failure.connectionIssue?.status)
+            }
+        }
+    }
+
     @Test fun recoveryAndPollKeepBearerHeaderOnlyAndEnforceNoStore() = runBlocking {
         val server = MockWebServer()
         server.start()

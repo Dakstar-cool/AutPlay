@@ -79,7 +79,8 @@ class PortableAccountPort(
                 return@readCancellable response.code to JsonObject(emptyMap())
             }
             // A gateway can return HTML or an empty body when the old server is down.
-            if (path == "/portable-accounts/reauth-challenge" && response.code.isUnavailableStatus()) {
+            if (path in setOf("/portable-accounts/reauth-challenge", "/portable-accounts/register-challenge",
+                    "/portable-accounts/login-challenge", "/portable-accounts/complete") && response.code.isUnavailableStatus()) {
                 throw PortableAccountServerException(response.code, "server_unavailable")
             }
             val bytes = try {

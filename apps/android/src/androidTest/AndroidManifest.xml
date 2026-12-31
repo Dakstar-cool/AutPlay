@@ -5,6 +5,11 @@
         android:protectionLevel="signature" />
 
     <application>
+        <!-- ActivityScenario brings this window to the front between tests. Keep the
+             outgoing screen's orientation while it is being closed. -->
+        <activity
+            android:name="androidx.test.core.app.InstrumentationActivityInvoker$EmptyActivity"
+            android:screenOrientation="behind" />
         <provider
             android:name="app.autplay.testing.XingAudioProvider"
             android:authorities="${applicationId}.xing"

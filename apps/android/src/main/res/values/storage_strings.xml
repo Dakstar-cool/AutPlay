@@ -3,7 +3,7 @@
     <string name="storage_used">Used on this device</string>
     <string name="storage_cache_total">Cache · %1$s</string>
     <string name="storage_scope">Includes AutPlay files for all profiles on this device. Music in your phone’s folders is excluded.</string>
-    <string name="storage_measuring">Measuring file sizes…</string>
+    <string name="storage_measuring">Measuring…</string>
     <string name="storage_clearing">Clearing cache…</string>
     <string name="storage_error">Could not check storage. Refresh and try again.</string>
     <string name="storage_partial">Freed %1$s. Some files remain and may be in use by the player.</string>

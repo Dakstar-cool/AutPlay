@@ -2,6 +2,7 @@ package app.autplay.ui.profilepairing
 
 import android.view.WindowManager.LayoutParams.FLAG_SECURE
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
@@ -14,6 +15,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -26,6 +28,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
@@ -70,11 +73,28 @@ class ProfilePairingScreenTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private fun label(resource: Int) = compose.onNodeWithText(context.getString(resource))
+    private fun assertPasswordErrorOnlyInDialog() {
+        val message = context.getString(R.string.account_offline_password_invalid)
+        compose.onAllNodesWithText(message).assertCountEquals(1)
+        compose.onNode(hasText(message) and hasAnyAncestor(isDialog())).performScrollTo().assertIsDisplayed()
+    }
+
     private fun sessions(count: Int) = context.resources.getQuantityString(R.plurals.device_active_sessions, count, count)
+    private fun openDevices() {
+        label(R.string.profile_connected_devices).performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+        compose.onNodeWithTag("account-overview").assertDoesNotExist()
+    }
+
+    private fun backFromPage() {
+        compose.onNodeWithTag("account-page-back").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+    }
+
     private fun openServerChange() {
         compose.onNodeWithContentDescription(context.getString(R.string.account_server_actions))
             .performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
-        label(R.string.server_change).assertIsDisplayed().performClick()
+        label(R.string.server_connection_section).performScrollTo().assertIsDisplayed()
+        label(R.string.profile_connected_devices).assertDoesNotExist()
+        label(R.string.server_change).performScrollTo().assertIsDisplayed().performClick()
     }
 
     @Test
@@ -127,10 +147,34 @@ class ProfilePairingScreenTest {
         compose.onAllNodesWithText(context.resources.getQuantityString(R.plurals.profile_sync_pending_count, 3, 3))
             .assertCountEquals(1)
         compose.onNodeWithText(context.getString(R.string.sync_attention_count, 2)).performScrollTo().assertIsDisplayed()
-        label(R.string.profile_connected_devices).performScrollTo().performClick()
+        openDevices()
+        backFromPage()
         label(R.string.profile_open_sync).performScrollTo().performClick()
         label(R.string.account_sync_review).performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
         compose.runOnIdle { assertEquals(listOf("sync", "sync", "details"), commands) }
+    }
+
+    @Test
+    fun syncOutageAndRecoveryKeepOneRunningMessage() {
+        val connected = connectedState().copy(verifiedAtMs = 2_000L)
+        val outage = SyncStatus(0, 0, 0, 1_000L, "READY", "SYNC_HTTP_503", 3_000L, work = SyncWorkState.RETRY)
+        val state = mutableStateOf(ProfilePairingUiState(connected, syncStatus = outage))
+        render({ state.value }, ProfilePairingActions(), showHero = false)
+        label(R.string.account_overview_offline).assertIsDisplayed()
+        label(R.string.profile_connection_connected).assertDoesNotExist()
+        label(R.string.account_sync_server_retry).assertIsEnabled().assertIsDisplayed()
+        compose.runOnIdle {
+            state.value = state.value.copy(syncStatus = outage.copy(
+                work = SyncWorkState.RUNNING, accountWork = SyncWorkState.RUNNING,
+            ))
+        }
+        label(R.string.account_sync_both).assertIsDisplayed()
+        label(R.string.account_transfer_running).assertDoesNotExist()
+        compose.runOnIdle {
+            state.value = state.value.copy(syncStatus = SyncStatus(0, 0, 0, 5_000L, "READY", lastAttemptAtMs = 4_000L))
+        }
+        label(R.string.profile_connection_connected).assertIsDisplayed()
+        label(R.string.account_sync_current).assertIsDisplayed()
     }
 
     @Test
@@ -172,6 +216,115 @@ class ProfilePairingScreenTest {
         label(R.string.sync_failure_session).assertIsDisplayed().assertIsEnabled()
         lastSuccess.assertIsDisplayed()
         compose.runOnIdle { assertEquals(listOf("sync", "session"), commands) }
+    }
+
+    @Test
+    fun accountHeaderAndSystemBackShareTheDevicePathAndLeavingSettingsClearsIt() {
+        val host = AccountNavigationHost()
+        val visible = mutableStateOf(true)
+        val connected = connectedState()
+        val state = ProfilePairingUiState(connected,
+            devices = listOf(DeviceSummary(connected.capabilities.deviceId, "Galaxy", true, authorizationCount = 1)))
+        compose.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalAccountNavigationHost provides host) {
+                    if (visible.value) Column(Modifier.verticalScroll(rememberScrollState())) {
+                        ProfilePairingScreen(state, ProfilePairingActions(), showHero = false)
+                    }
+                }
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        openDevices()
+        compose.onNodeWithTag("account-page-back").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(context.getString(R.string.profile_connected_devices), host.title) }
+        compose.onNodeWithText(sessions(1)).performScrollTo().performClick()
+        label(R.string.profile_authorizations_explained).performScrollTo().assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(context.getString(R.string.device_this_phone, "Galaxy"), host.title)
+            compose.activity.onBackPressedDispatcher.onBackPressed()
+        }
+        label(R.string.profile_authorizations_explained).assertDoesNotExist()
+        compose.onNodeWithText(sessions(1)).performScrollTo().assertIsDisplayed()
+        compose.runOnIdle { requireNotNull(host.onBack).invoke() }
+        compose.onNodeWithTag("account-overview").assertExists()
+        openDevices()
+        compose.runOnIdle { visible.value = false }
+        compose.runOnIdle {
+            assertEquals(null, host.onBack)
+            assertEquals(null, host.title)
+            visible.value = true
+        }
+        compose.onNodeWithTag("account-overview").assertExists()
+    }
+
+    @Test
+    fun backRestoresDeviceListScrollAndAnotherDeviceStartsAtTop() {
+        val host = AccountNavigationHost()
+        val rows = (1..8).map { DeviceSummary(DeviceId("01000000-0000-4000-8000-00000000000$it"), "Phone $it", false) }
+        val state = ProfilePairingUiState(connectedState(), devices = rows)
+        compose.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalAccountNavigationHost provides host) {
+                    Column(Modifier.height(160.dp).verticalScroll(host.scroll)) {
+                        ProfilePairingScreen(state, ProfilePairingActions(), showHero = false)
+                    }
+                }
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        openDevices()
+        val last = compose.onNodeWithText("Phone 8").performScrollTo()
+        val offset = compose.runOnIdle { host.scroll.value.also { assertTrue(it > 0) } }
+        last.performClick()
+        val firstDetail = compose.runOnIdle { host.scroll.also { assertEquals(0, it.value) } }
+        compose.runOnIdle { requireNotNull(host.onBack).invoke() }
+        compose.runOnIdle { assertEquals(offset, host.scroll.value) }
+        compose.onNodeWithText("Phone 7").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertTrue(firstDetail !== host.scroll)
+            assertEquals(0, host.scroll.value)
+        }
+    }
+
+    @Test
+    fun invitationMethodsOpenOnTheirOwnPageAndDiscardTypedSecretsWhenGoingBack() {
+        val trusted = ProfilePairingUiState(PairingState.AwaitingTrust(connectedState().snapshot),
+            trustConfirmed = true, portableAccount = PortableAccountUiState(PortableAccountStatus(), false, true, null))
+        render(trusted, showHero = false)
+        label(R.string.portable_account_password).performScrollTo().performTextInput("fixture-password")
+        assertSecure(true)
+        label(R.string.account_show_alternatives).performScrollTo().performClick()
+        label(R.string.portable_account_password).assertDoesNotExist()
+        assertSecure(false)
+        label(R.string.profile_enrollment_invitation).performScrollTo().performTextInput("fixture-invitation")
+        assertSecure(true)
+        backFromPage()
+        assertSecure(false)
+        label(R.string.portable_account_sign_in).performScrollTo().assertIsNotEnabled()
+        label(R.string.account_show_alternatives).performScrollTo().performClick()
+        label(R.string.profile_connect_device).performScrollTo().assertIsNotEnabled()
+    }
+
+    @Test
+    fun recoveryCodeUsesASecurePageAndClearsUnsubmittedInputOnBack() {
+        val state = ProfilePairingUiState(PairingState.NotConnected,
+            accountRecovery = AccountRecoveryUiState(canRecover = true))
+        render(state, ProfilePairingActions(accountRecovery = AccountRecoveryActions(
+            manual = { _, _, _ -> error("Back must not submit recovery") },
+        )), showHero = false)
+        label(R.string.recovery_manual).performScrollTo().performClick()
+        compose.onNodeWithTag("account-overview").assertDoesNotExist()
+        assertSecure(true)
+        label(R.string.recovery_server).performScrollTo().performTextInput("https://server.example.test")
+        label(R.string.recovery_account_id).performScrollTo().performTextInput("00000000-0000-4000-8000-000000000001")
+        label(R.string.recovery_code).performScrollTo().performTextInput("test-only")
+        label(R.string.recovery_inspect_server).performScrollTo().assertIsEnabled()
+        backFromPage()
+        assertSecure(false)
+        label(R.string.recovery_code).assertDoesNotExist()
+        label(R.string.recovery_manual).performScrollTo().performClick()
+        label(R.string.recovery_inspect_server).performScrollTo().assertIsNotEnabled()
     }
 
     @Test
@@ -308,6 +461,7 @@ class ProfilePairingScreenTest {
         label(R.string.account_sign_out_local_warning).performScrollTo().assertIsDisplayed()
         label(R.string.account_sign_out_deferred_title).assertDoesNotExist()
         compose.onNode(hasText(context.getString(R.string.profile_cancel)) and hasAnyAncestor(isDialog())).performClick()
+        backFromPage()
         compose.runOnIdle { state.value = state.value.copy(pairing = PairingState.Blocked(PairingFailure.AUTH_ATTENTION_REQUIRED)) }
         label(R.string.account_overview_sign_in).performScrollTo().assertIsDisplayed()
         compose.runOnIdle { state.value = state.value.copy(pairing = PairingState.Blocked(PairingFailure.SERVER_IDENTITY_CHANGED)) }
@@ -349,13 +503,14 @@ class ProfilePairingScreenTest {
         label(R.string.self_pairing_add).performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
         label(R.string.profile_create_invitation).assertDoesNotExist()
         label(R.string.profile_invitation_management_title).assertDoesNotExist()
+        openDevices()
         for (enabled in listOf(false, true)) {
             compose.runOnIdle { appMotion.value = enabled }
             compose.onNodeWithTag("profile-manage-access").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
             label(R.string.profile_revoke_device).performScrollTo().assertIsDisplayed()
             label(R.string.profile_logout_all).performScrollTo().assertIsDisplayed()
-            compose.onNodeWithContentDescription(context.getString(R.string.music_close)).performScrollTo().performClick()
-            compose.onNodeWithTag("profile-access-sheet").assertDoesNotExist()
+            backFromPage()
+            compose.onNodeWithTag("profile-access-page").assertDoesNotExist()
         }
         compose.runOnIdle { assertEquals(listOf("sync", "phone"), calls) }
     }
@@ -371,6 +526,7 @@ class ProfilePairingScreenTest {
             ProfilePairingActions(confirmRemoteAction = { _, _, _ -> calls.incrementAndGet(); false }),
             showHero = false,
         )
+        openDevices()
         compose.onNodeWithText(context.getString(R.string.device_this_phone, phone.label)).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(context.getString(R.string.profile_device_named, phone.label)).assertDoesNotExist()
         compose.onNodeWithText(sessions(1)).performScrollTo().assertIsDisplayed()
@@ -380,9 +536,9 @@ class ProfilePairingScreenTest {
         label(R.string.account_sign_out).performScrollTo().assertIsEnabled()
         val actions = listOf(R.string.profile_logout_all, R.string.profile_revoke_device)
         actions.forEach { label(it).assertDoesNotExist() }
-        compose.onNodeWithTag("profile-access-sheet").assertDoesNotExist()
+        compose.onNodeWithTag("profile-access-page").assertDoesNotExist()
         manage.performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
-        compose.onNodeWithTag("profile-access-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("profile-access-page").performScrollTo().assertIsDisplayed()
         label(R.string.device_access_everywhere).performScrollTo().assertIsDisplayed()
         actions.forEach { label(it).performScrollTo().assertIsEnabled().assertHeightIsAtLeast(48.dp) }
         label(R.string.profile_logout_all).performScrollTo().performClick()
@@ -392,14 +548,14 @@ class ProfilePairingScreenTest {
         label(R.string.profile_cancel).performClick()
         label(R.string.profile_confirm_logout_all_title).assertDoesNotExist()
         assertSecure(false)
-        compose.onNodeWithContentDescription(context.getString(R.string.music_close)).performScrollTo().performClick()
-        compose.onNodeWithTag("profile-access-sheet").assertDoesNotExist()
+        backFromPage()
+        compose.onNodeWithTag("profile-access-page").assertDoesNotExist()
         actions.forEach { label(it).assertDoesNotExist() }
         compose.runOnIdle { assertEquals(0, calls.get()) }
     }
 
     @Test
-    fun accessSheetExplainsEachScopeAndSendsOnlyTheConfirmedAction() {
+    fun accessPageExplainsEachScopeAndSendsOnlyTheConfirmedAction() {
         val commands = mutableListOf<ProfileRemoteAction>()
         render(
             ProfilePairingUiState(connectedState(), deviceLabel = "Pixel", portableAccount = PortableAccountUiState(
@@ -413,6 +569,7 @@ class ProfilePairingScreenTest {
             }),
             showHero = false,
         )
+        openDevices()
         compose.onNodeWithTag("profile-manage-access").performScrollTo().performClick()
         label(R.string.account_sign_out).assertDoesNotExist()
         val options = listOf(
@@ -470,6 +627,8 @@ class ProfilePairingScreenTest {
         label(R.string.portable_account_password).assertDoesNotExist()
         label(R.string.profile_cancel).performClick()
         confirm.assertDoesNotExist()
+        backFromPage()
+        openDevices()
         compose.onNodeWithText(context.getString(R.string.device_this_phone, phone.label)).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(sessions(1)).assertIsDisplayed()
         compose.runOnIdle {
@@ -701,13 +860,14 @@ class ProfilePairingScreenTest {
         checkAddress()
         password.performScrollTo().performTextInput("wrong-password")
         confirm.performClick()
-        label(R.string.account_offline_password_invalid).performScrollTo().assertIsDisplayed()
+        assertPasswordErrorOnlyInDialog()
         fallback.assertDoesNotExist()
         openWarning()
         label(R.string.profile_cancel).performClick()
         assertSecure(false)
         confirm.assertDoesNotExist()
         assertEquals(0, offlineCalls.get())
+        backFromPage()
         checkAddress()
         openWarning()
         password.performScrollTo().performTextInput("local-password")
@@ -779,7 +939,7 @@ class ProfilePairingScreenTest {
         val password = label(R.string.portable_account_password)
         password.performScrollTo().assertIsDisplayed().performTextInput("wrong-password")
         confirm.performClick()
-        label(R.string.account_offline_password_invalid).performScrollTo().assertIsDisplayed()
+        assertPasswordErrorOnlyInDialog()
         confirm.assertIsNotEnabled()
         compose.runOnIdle { assertTrue(passwords.single().all { it == '\u0000' }) }
         password.performScrollTo().assertIsDisplayed().performTextInput("correct-password")
@@ -932,7 +1092,7 @@ class ProfilePairingScreenTest {
         open()
         password.performScrollTo().performTextInput("wrong-password")
         confirm.performClick()
-        label(R.string.account_offline_password_invalid).performScrollTo().assertIsDisplayed()
+        assertPasswordErrorOnlyInDialog()
         later.assertDoesNotExist()
         requestExit()
         label(R.string.profile_cancel).performClick()
@@ -1001,8 +1161,9 @@ class ProfilePairingScreenTest {
             confirm.assertIsEnabled().performClick()
         }
         submit("wrong-password")
-        label(R.string.account_offline_password_invalid).performScrollTo().assertIsDisplayed()
+        assertPasswordErrorOnlyInDialog()
         submit("correct-password")
+        label(R.string.account_offline_password_invalid).assertDoesNotExist()
         label(R.string.account_sign_out_defer_failed).performScrollTo().assertIsDisplayed()
         assertSecure(true)
         submit("correct-password")
@@ -1063,12 +1224,12 @@ class ProfilePairingScreenTest {
         label(R.string.portable_account_password).performScrollTo().assertIsDisplayed()
         label(R.string.portable_account_password).performTextInput("test-only-input")
         assertSecure(true)
-        label(R.string.portable_account_title).performScrollTo().performClick()
+        backFromPage()
         assertSecure(false)
         label(R.string.portable_account_login).assertDoesNotExist()
         label(R.string.portable_account_title).performScrollTo().performClick()
         assertSecure(false)
-        label(R.string.portable_account_title).performScrollTo().performClick()
+        backFromPage()
         label(R.string.profile_join_server).performScrollTo().performClick()
         val manual = label(R.string.profile_account_invite_document)
         manual.performScrollTo().assertIsDisplayed()
@@ -1082,7 +1243,7 @@ class ProfilePairingScreenTest {
         }
         manual.performScrollTo().performTextInput("fixture-invitation")
         assertSecure(true)
-        label(R.string.profile_join_server).performScrollTo().performClick()
+        backFromPage()
         assertSecure(false)
         label(R.string.profile_join_server).performScrollTo().performClick()
         label(R.string.profile_account_check_invite).assertIsNotEnabled()
@@ -1110,6 +1271,7 @@ class ProfilePairingScreenTest {
         compose.runOnIdle { assertTrue(calls.isEmpty()) }
         label(R.string.profile_create_invitation).performScrollTo().performClick()
         compose.runOnIdle { assertEquals(listOf("invite-1"), calls) }
+        backFromPage()
         label(R.string.self_pairing_add).performScrollTo().performClick()
         compose.runOnIdle { assertEquals(listOf("invite-1", "phone"), calls) }
     }
@@ -1140,7 +1302,7 @@ class ProfilePairingScreenTest {
     }
 
     @Test
-    fun settingsShowInvitationProgressAndFailureEvenWhenPreviouslyCollapsed() {
+    fun settingsShowInvitationProgressAndFailureEvenFromTheOverview() {
         val local = ProfilePairingUiState(
             PairingState.NotConnected, publicAccountRegistration = PublicAccountRegistrationState.Idle,
         )
@@ -1168,8 +1330,7 @@ class ProfilePairingScreenTest {
         render({ state.value }, ProfilePairingActions(), showHero = false)
         label(R.string.portable_account_recovery_unsaved).performScrollTo().assertIsDisplayed()
         label(R.string.portable_account_save_recovery).performScrollTo().assertIsEnabled()
-        label(R.string.portable_account_title).performScrollTo().performClick()
-        label(R.string.portable_account_save_recovery).assertDoesNotExist()
+        compose.onNodeWithTag("account-page-back").assertDoesNotExist()
         compose.runOnIdle {
             val pending = status.copy(recoveryUnsaved = false, pendingEnrollment = true)
             state.value = local.copy(portableAccount = account.copy(status = pending))
@@ -1251,6 +1412,83 @@ class ProfilePairingScreenTest {
         compose.onNodeWithText(retry).assertDoesNotExist()
         compose.onNodeWithText(scan).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(connect).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun unavailableApprovalHasAnExplicitWayBackToSavedProfilePassword() {
+        val saved = PortableAccountUiState(PortableAccountStatus(publicId = "listener"), false, true, "listener")
+        val admission = mutableStateOf<AdmissionState>(AdmissionState.Unavailable)
+        val submitted = AtomicReference<String?>()
+        render({
+            ProfilePairingUiState(PairingState.AwaitingTrust(connectedState().snapshot), trustConfirmed = true,
+                portableAccount = saved, admission = AdmissionUiState(admission.value))
+        }, ProfilePairingActions(
+            admission = AdmissionActions(usePassword = { admission.value = AdmissionState.RequestReady }),
+            portableAccount = PortableAccountActions(connect = { id, _, linkSaved ->
+                assertTrue(linkSaved)
+                submitted.set(id)
+                true
+            }),
+        ), showHero = false)
+        label(R.string.portable_account_password).assertDoesNotExist()
+        label(R.string.profile_scan_invitation_qr).assertDoesNotExist()
+        label(R.string.account_back_to_password).performScrollTo().performClick()
+        label(R.string.admission_unavailable).assertDoesNotExist()
+        label(R.string.portable_account_password_repeat).assertDoesNotExist()
+        label(R.string.portable_account_password).performScrollTo().performTextInput("test-only-password")
+        label(R.string.portable_account_connect).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("listener", submitted.get()) }
+    }
+
+    @Test
+    fun trustedServerSeparatesPasswordLoginFromNewServerRegistration() {
+        val registered = AtomicReference<String?>()
+        render(
+            ProfilePairingUiState(PairingState.AwaitingTrust(connectedState().snapshot), trustConfirmed = true,
+                portableAccount = PortableAccountUiState(PortableAccountStatus(), false, true, null),
+                admission = AdmissionUiState()),
+            ProfilePairingActions(portableAccount = PortableAccountActions(
+                create = { _, _ -> error("Local creation cannot enroll a device") },
+                connect = { _, _, _ -> error("Registration must not attempt sign-in") },
+                registerNew = { login, password ->
+                    assertEquals("secret-fixture", password.concatToString())
+                    registered.set(login)
+                    true
+                },
+            )),
+            showHero = false,
+        )
+        label(R.string.portable_account_password_repeat).assertDoesNotExist()
+        label(R.string.portable_account_password).performScrollTo().performTextInput("never-reuse")
+        label(R.string.onboarding_register_mode).performScrollTo().performClick()
+        label(R.string.portable_account_sign_in).assertDoesNotExist()
+        label(R.string.portable_account_login).performScrollTo().performTextInput("@Listener")
+        label(R.string.portable_account_password).performScrollTo().performTextInput("secret-fixture")
+        label(R.string.portable_account_password_repeat).performScrollTo().performTextInput("secret-fixture")
+        label(R.string.onboarding_create_on_server).performScrollTo().assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals("listener", registered.get()) }
+    }
+
+    @Test
+    fun trustedServerRegistersTheExistingOfflineProfileUnderItsOwnLogin() {
+        val registered = AtomicReference<String?>()
+        render(
+            ProfilePairingUiState(PairingState.AwaitingTrust(connectedState().snapshot), trustConfirmed = true,
+                portableAccount = PortableAccountUiState(PortableAccountStatus(), false, true, "listener"),
+                admission = AdmissionUiState()),
+            ProfilePairingActions(portableAccount = PortableAccountActions(
+                registerNew = { _, _ -> error("Fresh registration would reject this existing profile") },
+                registerProfile = { login, _ -> registered.set(login); true },
+            )),
+            showHero = false,
+        )
+        label(R.string.portable_account_login).performScrollTo().performTextInput("other")
+        label(R.string.onboarding_register_mode).performScrollTo().performClick()
+        label(R.string.portable_account_login).performScrollTo().assertIsNotEnabled()
+        label(R.string.portable_account_password).performScrollTo().performTextInput("secret-fixture")
+        label(R.string.portable_account_password_repeat).performScrollTo().performTextInput("secret-fixture")
+        label(R.string.onboarding_create_on_server).performScrollTo().assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals("listener", registered.get()) }
     }
 
     @Test
@@ -1348,6 +1586,7 @@ class ProfilePairingScreenTest {
         ))
         render({ state.value }, ProfilePairingActions(), showHero = false)
         val here = context.getString(R.string.device_this_phone, "Current")
+        openDevices()
         compose.onNodeWithText(here).performScrollTo().assertIsDisplayed()
         label(R.string.device_access_details_unavailable).performScrollTo().assertIsDisplayed()
         label(R.string.device_no_sessions).assertDoesNotExist()
@@ -1387,6 +1626,7 @@ class ProfilePairingScreenTest {
             state.value = state.value.copy(portableAccount = account.copy(status = account.status.copy(error = error)))
             false
         }), showHero = false)
+        openDevices()
         compose.onNodeWithTag("profile-manage-access").performScrollTo().performClick()
         label(R.string.profile_logout_all).performScrollTo().performClick()
         label(R.string.portable_account_login).performScrollTo().performTextInput("listener")
@@ -1417,6 +1657,7 @@ class ProfilePairingScreenTest {
             )
         }
         render(ProfilePairingUiState(pairing = connectedState(), devices = rows.reversed()), showHero = false)
+        openDevices()
         val phone = compose.onNodeWithText(context.getString(R.string.device_this_phone, "Galaxy"))
         for (i in 1..4) {
             compose.onNodeWithText(sessions(i)).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
@@ -1430,15 +1671,17 @@ class ProfilePairingScreenTest {
             java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT, context.resources.configuration.locales[0],
         ).format(java.util.Date(1000L))
         compose.onNodeWithText(context.getString(R.string.device_last_seen, date)).performScrollTo().assertIsDisplayed()
+        backFromPage()
         compose.onNodeWithText(sessions(2)).performScrollTo().performClick()
+        compose.onNodeWithText("000002", substring = true).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(context.getString(R.string.device_last_seen, date)).assertDoesNotExist()
         label(R.string.device_disconnect).assertDoesNotExist()
-        compose.onNodeWithText(sessions(2)).performScrollTo().performClick()
+        backFromPage()
         label(R.string.device_same_name_hint).assertDoesNotExist()
     }
 
     @Test
-    fun deviceDetailsDistinguishMissingSessionDataFromNoSessionsAndAllowQuickCollapse() {
+    fun devicePagesDistinguishMissingSessionDataFromNoSessionsAndReturnToTheFullList() {
         val rows = (1..5).map { i ->
             DeviceSummary(
                 DeviceId("01000000-0000-4000-8000-00000000000$i"), "Phone $i", i == 1,
@@ -1446,18 +1689,22 @@ class ProfilePairingScreenTest {
             )
         }
         render(ProfilePairingUiState(connectedState(), devices = rows), showHero = false)
+        openDevices()
         compose.onNodeWithText(sessions(1)).performScrollTo().performClick()
         label(R.string.profile_authorizations_explained).performScrollTo().assertIsDisplayed()
+        backFromPage()
         label(R.string.device_no_sessions).performScrollTo().performClick()
         label(R.string.profile_authorizations_explained).assertDoesNotExist()
         label(R.string.device_no_sessions_hint).performScrollTo().assertIsDisplayed()
+        backFromPage()
         label(R.string.device_sessions_unavailable).performScrollTo().assertIsDisplayed().performClick()
         label(R.string.device_no_sessions_hint).assertDoesNotExist()
         label(R.string.profile_authorizations_explained).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Phone 5").assertDoesNotExist()
-        compose.onNodeWithText(context.getString(R.string.device_show_all, rows.size)).performScrollTo().performClick()
+        backFromPage()
         compose.onNodeWithText("Phone 5").performScrollTo().assertIsDisplayed()
-        label(R.string.device_show_fewer).performScrollTo().performClick()
+        label(R.string.device_show_fewer).assertDoesNotExist()
+        backFromPage()
         compose.onNodeWithText("Phone 5").assertDoesNotExist()
     }
 
@@ -1478,6 +1725,7 @@ class ProfilePairingScreenTest {
         compose.onNodeWithText(context.getString(R.string.account_sign_out)).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(context.getString(R.string.device_this_phone, "My phone")).performScrollTo().performClick()
         label(R.string.device_disconnect).assertDoesNotExist()
+        backFromPage()
         compose.onNodeWithText("000002", substring = true).performScrollTo().performClick()
         label(R.string.device_disconnect).performScrollTo().performClick()
         label(R.string.device_disconnect_explanation).assertIsDisplayed()
@@ -1486,8 +1734,10 @@ class ProfilePairingScreenTest {
         label(R.string.profile_cancel).performClick()
         compose.runOnIdle { assertTrue(targets.isEmpty()) }
         label(R.string.device_disconnect).performScrollTo().performClick()
-        label(R.string.portable_account_login).performScrollTo().performTextInput("listener")
-        label(R.string.portable_account_password).performScrollTo().assertIsDisplayed().performTextInput("test-only-password")
+        val login = label(R.string.portable_account_login)
+        login.performScrollTo().performTextInput("listener")
+        login.performImeAction()
+        label(R.string.portable_account_password).assertIsFocused().performScrollTo().assertIsDisplayed().performTextInput("test-only-password")
         label(R.string.device_access_confirm_revoke).performClick()
         compose.runOnIdle { assertEquals(listOf(previous.deviceId), targets) }
     }
@@ -1652,7 +1902,7 @@ class ProfilePairingScreenTest {
     }
 
     @Test
-    fun invitationCardKeepsTheSectionSpacingWhenDevicesAreCollapsed() {
+    fun invitationCardKeepsTheSectionSpacingAndOpensItsOwnPage() {
         compose.setContent {
             MaterialTheme {
                 ProfilePairingScreen(
@@ -1666,12 +1916,12 @@ class ProfilePairingScreenTest {
             }
         }
         val serverHeader = compose.onNodeWithText(context.getString(R.string.profile_connected_devices))
-        serverHeader.performClick()
         val headerBounds = serverHeader.getUnclippedBoundsInRoot()
         val invitationBounds = compose.onNodeWithTag("profile-invitation-management").getUnclippedBoundsInRoot()
         assertTrue(invitationBounds.top - headerBounds.bottom >= 15.dp)
         label(R.string.profile_create_invitation).assertDoesNotExist()
         label(R.string.profile_invitation_management_title).performClick()
+        serverHeader.assertDoesNotExist()
         label(R.string.profile_create_invitation).assertIsEnabled()
     }
 
@@ -1714,8 +1964,10 @@ class ProfilePairingScreenTest {
         assertSecure(true)
         compose.onNodeWithContentDescription(context.getString(R.string.profile_invitation_secret_description)).assertDoesNotExist()
         compose.onNodeWithText(context.getString(R.string.profile_show_manual_invitation))
-            .assertIsDisplayed().performClick()
-        compose.onNodeWithContentDescription(context.getString(R.string.profile_invitation_secret_description)).assertIsDisplayed()
+            .performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithContentDescription(context.getString(R.string.profile_invitation_secret_description))
+            .performScrollTo().assertIsDisplayed()
+        assertSecure(true)
         compose.onNodeWithText(context.getString(R.string.profile_cancel_invitation))
             .assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(1, cancelled.get()) }

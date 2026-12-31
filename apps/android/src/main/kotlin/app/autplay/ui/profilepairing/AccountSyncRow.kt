@@ -45,15 +45,20 @@ internal fun SyncStatus.canStartSync(connection: AccountConnection): Boolean =
 @StringRes
 internal fun SyncStatus.syncMessage(connection: AccountConnection): Int? = when {
     enqueueFailed -> R.string.account_sync_enqueue_failed
+    work == SyncWorkState.RUNNING && accountWork == SyncWorkState.RUNNING -> R.string.account_sync_both
     work == SyncWorkState.RUNNING -> R.string.account_sync_running
     work == SyncWorkState.QUEUED -> if (networkAvailable) R.string.account_sync_queued else R.string.account_sync_waiting_network
     sessionRequired || connection == AccountConnection.SIGN_IN -> R.string.sync_failure_session
     accessDenied -> R.string.account_sync_permission
     trustError -> R.string.account_sync_untrusted
+    journalMismatch -> R.string.account_sync_journal_mismatch
     lastErrorCode == "UPGRADE_REQUIRED" -> R.string.sync_failure_upgrade
     lastErrorCode == "SNAPSHOT_RESTART_PENDING" -> R.string.account_overview_refresh_library
     work == SyncWorkState.RETRY && !networkAvailable -> R.string.account_sync_waiting_network
+    work == SyncWorkState.RETRY && serverUnavailable -> R.string.account_sync_server_retry
     work == SyncWorkState.RETRY -> R.string.account_sync_retry
+    serverUnavailable -> R.string.sync_failure_network
+    lastErrorCode == "SYNC_PAGE_STALLED" -> R.string.account_sync_stalled
     timedOut || lastErrorCode == "NETWORK_INTERRUPTED" -> R.string.account_sync_delay
     lastErrorCode == "PUSH_DRAIN_PENDING" -> if (pending == 0) R.string.sync_pending_changes else null
     work == SyncWorkState.FAILED || lastErrorCode != null -> R.string.sync_last_attempt_failed
@@ -111,7 +116,7 @@ internal fun AccountSyncRow(
                 Text(pluralStringResource(R.plurals.profile_sync_pending_count, pending, pending),
                     style = MaterialTheme.typography.bodySmall)
             }
-            sync?.accountWork?.accountTransferMessage()?.let {
+            sync?.accountWork?.accountTransferMessage()?.takeUnless { message == R.string.account_sync_both }?.let {
                 Text(stringResource(it), style = MaterialTheme.typography.bodySmall,
                     color = if (sync.accountWork == SyncWorkState.FAILED) colors.error else colors.onSurface)
             }

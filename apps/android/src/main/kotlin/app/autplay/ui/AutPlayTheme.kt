@@ -102,8 +102,14 @@ public fun AutPlayTheme(
             colorScheme = scheme,
             typography = AutPlayTypography,
             shapes = AutPlayShapes,
-            content = content,
-        )
+        ) {
+            val animate = rememberInterfaceAnimationsEnabled()
+            val feedback = remember(scheme, animate) { AutPlayRowIndication(scheme.primary, animate) }
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.foundation.LocalIndication provides feedback,
+                content = content,
+            )
+        }
     }
 }
 

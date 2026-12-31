@@ -27,6 +27,7 @@ import app.autplay.application.profilepairing.PairingFailure
 import app.autplay.application.profilepairing.PairingState
 import app.autplay.application.publicaccess.PublicAccountRegistrationState
 import app.autplay.ui.AutPlayIcon
+import app.autplay.ui.AutPlayIconButton
 import app.autplay.ui.AutPlayPlatformIcon
 import app.autplay.ui.AutPlayTokens
 import app.autplay.ui.PreferenceSurface
@@ -49,7 +50,8 @@ internal enum class AccountConnection(@StringRes val title: Int, val warning: Bo
 private fun ProfilePairingUiState.boundAccountConnection() = when (
     verifiedServerConnection(pairing, syncStatus, connectionIssue, portableAccount?.status?.profileFailure)
 ) {
-    VerifiedServerConnection.CONNECTED -> AccountConnection.CONNECTED
+    VerifiedServerConnection.CONNECTED ->
+        if (syncStatus?.journalMismatch == true) AccountConnection.ATTENTION else AccountConnection.CONNECTED
     VerifiedServerConnection.CHECKING -> AccountConnection.CHECKING
     VerifiedServerConnection.OFFLINE -> AccountConnection.OFFLINE
     VerifiedServerConnection.SIGN_IN -> AccountConnection.SIGN_IN
@@ -65,7 +67,7 @@ internal fun ProfilePairingUiState.accountConnection(firstBindReserved: Boolean)
         is PairingState.ExchangingInvitation ->
             if (pairing.recheckingBinding) boundAccountConnection() else AccountConnection.INCOMPLETE
         PairingState.NotConnected, PairingState.Cancelled -> when (admission?.admission) {
-            is AdmissionState.AwaitingComparison, is AdmissionState.Pending,
+            AdmissionState.Requesting, is AdmissionState.AwaitingComparison, is AdmissionState.Pending,
             is AdmissionState.Approved, is AdmissionState.Exchanging -> AccountConnection.INCOMPLETE
             null, AdmissionState.RequestReady, AdmissionState.Cancelled, AdmissionState.Connected -> when {
                 firstBindReserved -> AccountConnection.INCOMPLETE
@@ -103,6 +105,9 @@ internal fun AccountOverview(
     compact: Boolean,
     firstBindReserved: Boolean,
 ) {
+    val pages = LocalAccountNavigationHost.current
+    val serverPage = pages?.page == AccountPage.Server
+    val home = pages == null || pages.page == AccountPage.Home
     val account = state.portableAccount
     val status = account?.status
     val pending = status?.pendingEnrollment == true
@@ -112,7 +117,7 @@ internal fun AccountOverview(
     val colors = MaterialTheme.colorScheme
     PreferenceSurface(Modifier.testTag("account-overview")) {
         Column(Modifier.fillMaxWidth()) {
-            Row(
+            if (home || serverPage) Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -154,25 +159,39 @@ internal fun AccountOverview(
                 }
                 // A verified display name alone cannot authorize a server change.
                 val localLogin = account?.takeIf { it.bound }?.status?.publicId
-                if (!pending && !firstBindReserved && connected != null && localLogin != null) {
-                    val snapshot = connected.snapshot
-                    key(snapshot.serverProfileId, snapshot.bindingCommitId, localLogin) {
+                if (home && !pending && !firstBindReserved && connected != null && localLogin != null) {
+                    val title = stringResource(R.string.server_connection_section)
+                    AutPlayIconButton(AutPlayIcon.Settings, R.string.account_server_actions,
+                        onClick = { pages?.open(AccountPage.Server, title) },
+                        modifier = Modifier.testTag("account-server-menu"), enabled = !state.accessBusy)
+                }
+            }
+            if (serverPage && connected != null && account?.bound == true && !firstBindReserved) {
+                val snapshot = connected.snapshot
+                val login = account.status.publicId
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    state.serverLabel?.let { Text(stringResource(R.string.profile_server_named, it)) }
+                    if (snapshot.streamOrigin != snapshot.apiOrigin)
+                        Text(stringResource(R.string.server_change_stream, snapshot.streamOrigin))
+                    if (login != null) key(snapshot.serverProfileId, snapshot.bindingCommitId, login) {
                         ServerChangeControl(
-                            currentOrigin = snapshot.apiOrigin, login = localLogin,
+                            currentOrigin = snapshot.apiOrigin, login = login,
                             busy = state.accessBusy, error = status?.error, actions = actions.portableAccount,
                         )
                     }
                 }
             }
-            if (showSync) {
+            if (home && showSync) {
                 HorizontalDivider(color = colors.onSurface.copy(alpha = .10f))
                 AccountSyncRow(state, actions, connection)
             }
-            if (account != null) {
+            if (!serverPage && account != null) {
                 // Keep one account header and the existing sign-out, recovery and pending-request flows.
                 key(pending, connected?.snapshot?.bindingCommitId) {
                     PortableAccountCard(
                         account, actions.portableAccount, compact = compact,
+                        admissionInProgress = state.admission.blocksPasswordEntry(),
+                        serverOrigin = (state.pairing as? PairingState.AwaitingTrust)?.snapshot?.apiOrigin,
                         showLoginInSummary = false,
                         signOutOrigin = when (val pairing = state.pairing) {
                             is PairingState.Connected -> pairing.snapshot.apiOrigin

@@ -70,6 +70,11 @@ internal fun SettingsProductScreen(
         UiDestination.Settings -> SettingsHome(settings, profileName, accountSummary, editArtistChoices, onNavigate)
         UiDestination.SettingsAppearance -> AppearanceSettings(settings, onUpdate, onAppLanguageChange)
         UiDestination.SettingsPlayback -> PlaybackSettings(settings, onUpdate)
+        UiDestination.SettingsAvatar -> ProfileAvatarPage(settings)
+        UiDestination.SettingsRecommendations -> RecommendationSettings(settings, editArtistChoices, onNavigate)
+        UiDestination.SettingsExclusions -> if (!settings.accountSignedOut) {
+            app.autplay.voice.RecommendationExclusions(settings)
+        }
         UiDestination.SettingsMusic -> PhoneMusicTools(settings, onChooseAudio, onChooseLibraryRoot, onRescanLibraryRoot)
         UiDestination.SettingsStorage -> StorageSettings()
         UiDestination.SettingsDownloads -> SettingsPageSurface {

@@ -105,7 +105,7 @@ internal fun SelfPairingCard(state: SelfPairingUiState, actions: SelfPairingActi
                 }
                 SelfPairingSourceState.Working -> Text(stringResource(R.string.self_pairing_working))
                 SelfPairingSourceState.ExpiredStart -> {
-                    Text(stringResource(R.string.self_pairing_expired))
+                    Text(stringResource(R.string.account_source_qr_expired))
                     OutlinedButton(onClick = actions.dismissSource) { Text(stringResource(R.string.self_pairing_done)) }
                 }
                 is SelfPairingSourceState.Blocked -> {
