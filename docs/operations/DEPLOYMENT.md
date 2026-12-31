@@ -2,11 +2,13 @@
 
 ## Android and Sona 1.1.13
 
-Follow the [1.1.12 → 1.1.13 procedure](CI_RELEASE.md#upgrade-1113) and
-[release notes](../release/RELEASE_NOTES_1.1.13.md). Android build 62 keeps
-Room 37; Sona requires the single `0103_admin_access` head. Determine the live
-starting schema instead of assuming it from a 1.1.12 version label. The original
-tag and intermediate administrative builds use different heads.
+Follow the [upgrade procedure from 1.1.11 or 1.1.12](CI_RELEASE.md#upgrade-1113)
+and [release notes](../release/RELEASE_NOTES_1.1.13.md). Android build 62 keeps
+Room 37. Verify the direct upgrade from public build 60 and record upgrades
+from intermediate build 61 separately. Sona requires the single
+`0103_admin_access` head. Inspect the live schema before choosing the migration
+path. Both original tags use `0100_diagnostic_history`. Intermediate
+administrative builds may already have applied some or all of the migrations.
 
 Bind the exact source, signed APK, server archive, backup generation and operator
 components to the target acceptance. Domain, DNS and transport changes follow
