@@ -11,6 +11,7 @@ from autplay.domain.artist_credits import (
     RecordingCredit,
     declared_credit,
     display_credit,
+    display_provisional_credit,
     recording_credit,
     single_stage_credit,
     trim_repeated_credit,
@@ -404,6 +405,8 @@ def project_names(
         and artist
         and search_label(artist) not in _PLACEHOLDERS
     )
+    if artist and not canonical and not (catalog and hint and catalog.matches(hint)):
+        artist = display_provisional_credit(artist)
     title_proof = proofs.get("title") or {}
     stored_title = fields.get("title")
     if isinstance(stored_title, str) and title_proof.get("source") in {"EMBEDDED", "SOURCE_NATIVE"}:
@@ -476,7 +479,12 @@ def project_names(
                 elif proof.get("source") in _PROVISIONAL:
                     value = _source_artist(value)
                 if proof.get("source") in _PROVISIONAL:
-                    value = artist if restore_credit else strip_source_site(value) or None
+                    if restore_credit:
+                        value = artist
+                    else:
+                        value = strip_source_site(value) or None
+                        if value and not (catalog and catalog.matches(value)):
+                            value = display_provisional_credit(value)
             if key == "title" and proof.get("source") in {"EMBEDDED", "SOURCE_NATIVE"}:
                 value = fallback
             if not proof or (key not in moved and value == old):

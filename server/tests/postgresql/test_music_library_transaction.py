@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 from autplay.adapters.postgresql.models import (
+    ArtistCreditNameRow,
     ArtistRow,
     LibraryEntryRow,
     MatchDecisionRow,
@@ -82,5 +83,55 @@ def test_preparing_identity_joins_single_connection_and_rolls_back_with_caller(
                 == "Evening song"
             )
             assert session.scalar(select(func.count()).select_from(TrackMetadataRevisionRow)) == 1
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("artist", ["Apashe x Tha Trickaz", "Apashe, Tha Trickaz"])
+def test_preparing_a_collaboration_creates_two_artist_members(
+    database_url: str, artist: str
+) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, class_=Session)
+    owner, ref_id = uuid4(), uuid4()
+    try:
+        with sessions.begin() as session:
+            session.add(UserAccountRow(user_id=owner, display_name="Collaboration", role="USER"))
+            session.flush()
+            session.add(
+                UserTrackRefRow(
+                    user_track_ref_id=ref_id,
+                    user_id=owner,
+                    raw_title="Trap Requiem (Original Mix)",
+                    raw_artist=artist,
+                )
+            )
+            session.flush()
+            session.add(
+                LibraryEntryRow(
+                    user_id=owner,
+                    user_track_ref_id=ref_id,
+                    source="SEARCH",
+                    availability_status="PENDING",
+                )
+            )
+        with sessions.begin() as session:
+            recording_id = MusicLibraryService.prepare_in_transaction(session, owner, ref_id)
+            recording = present(session.get(RecordingRow, recording_id))
+            assert recording.title == "Trap Requiem (Original Mix)"
+            members = list(
+                session.scalars(
+                    select(ArtistCreditNameRow)
+                    .where(ArtistCreditNameRow.artist_credit_id == recording.artist_credit_id)
+                    .order_by(ArtistCreditNameRow.position)
+                )
+            )
+            assert [m.credited_name for m in members] == ["Apashe", "Tha Trickaz"]
+            assert len({m.artist_id for m in members}) == 2
+            if " x " in artist:
+                assert (
+                    present(session.get(TrackMetadataRow, ref_id)).document["fields"]["artist"]
+                    == "Apashe, Tha Trickaz"
+                )
     finally:
         engine.dispose()

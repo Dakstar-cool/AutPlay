@@ -1,5 +1,13 @@
+from autplay.domain.artist_credits import provisional_collaboration
 from autplay.domain.track_metadata import lookup_title
 from autplay.domain.track_names import project_names, search_label, strip_title_notices, track_names
+
+
+def test_explicit_collaboration_separator_preserves_individual_stage_names() -> None:
+    assert provisional_collaboration("Apashe X Tha Trickaz") == ("Apashe", "Tha Trickaz")
+    assert provisional_collaboration("Joji \u00d7 Ryanjacob") == ("Joji", "Ryanjacob")
+    for solo in ("Allie X", "Asper X", "Zeus X Crona", "Earth, Wind & Fire"):
+        assert provisional_collaboration(solo) == ()
 
 
 def test_filename_suffix_needs_independent_evidence() -> None:

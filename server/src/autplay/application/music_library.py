@@ -25,9 +25,6 @@ from autplay.adapters.postgresql.identity_decisions import (
 )
 from autplay.adapters.postgresql.import_runtime import PostgresImportRepository
 from autplay.adapters.postgresql.models import (
-    ArtistCreditNameRow,
-    ArtistCreditRow,
-    ArtistRow,
     DeviceRow,
     LibraryEntryRow,
     MatchCandidateEvidenceRow,
@@ -41,6 +38,7 @@ from autplay.adapters.postgresql.models import (
     UserTrackRefRow,
 )
 from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
+from autplay.adapters.postgresql.provisional_credit import create_provisional_credit
 from autplay.application.identity_evidence import (
     candidate_aggregate_sha256,
     canonical_query_snapshot,
@@ -48,6 +46,7 @@ from autplay.application.identity_evidence import (
 from autplay.application.sync import CatalogArtistSyncPublisher, _acquire_sync_owner_publish_lock
 from autplay.application.vault_names import project_owner_names
 from autplay.application.vault_uploads import VaultNotFoundError
+from autplay.domain.artist_credits import provisional_collaboration
 from autplay.domain.auth import Principal
 from autplay.domain.import_identity import (
     CANDIDATE_GENERATION_VERSION,
@@ -119,28 +118,9 @@ class MusicLibraryService:
             credit_id = confirmed_credit(session, snapshot)
         else:
             artist_name = file_artist or "Unknown artist"
-            artist = ArtistRow(
-                name=artist_name,
-                sort_name=artist_name,
-                normalized_name=normalize_text(artist_name),
-                identity_status="PROVISIONAL",
+            credit_id = create_provisional_credit(
+                session, *(provisional_collaboration(artist_name) or (artist_name,))
             )
-            credit = ArtistCreditRow(
-                display_name=artist_name, normalized_name=normalize_text(artist_name)
-            )
-            session.add_all([artist, credit])
-            session.flush()
-            session.add(
-                ArtistCreditNameRow(
-                    artist_credit_id=credit.artist_credit_id,
-                    position=0,
-                    artist_id=artist.artist_id,
-                    credited_name=artist_name,
-                    join_phrase="",
-                    role="PRIMARY",
-                )
-            )
-            credit_id = credit.artist_credit_id
         title = (snapshot["fields"].get("title") if snapshot else None) or file_title or "Audio"
         recording = RecordingRow(
             artist_credit_id=credit_id,

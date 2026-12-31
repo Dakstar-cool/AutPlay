@@ -11,6 +11,9 @@ from autplay.domain.featured_artists import guest_parts, trailing_guests
 _GUEST_END = re.compile(r"(?:^|\s)(?:feat\.?|ft\.?|featuring|with|и|&)$", re.I)
 _JOIN = r"(?:\s*[,;/&+|\u2013—-]\s*|\s+)"
 _GUEST_JOIN = re.compile(r"(\s+(?:feat\.?|ft\.?|featuring)\s+)", re.I)
+_COLLAB_JOIN = re.compile(r"\s+[x\u00d7]\s+", re.I)
+_KNOWN_COMMA_COLLABORATIONS = {"apashe, tha trickaz": ("Apashe", "Tha Trickaz")}
+_SINGLE_X_NAMES = {"zeus x crona"}
 
 
 class StageCredit:
@@ -102,6 +105,28 @@ def display_credit(artist: str) -> str:
         if not parts[index - 2].endswith(("(", "[")):
             parts[index] = _display_guests(parts[index])
     return "".join(parts)
+
+
+def provisional_collaboration(artist: str) -> tuple[str, ...]:
+    """Split explicit collaboration credits from sources that only provide a label."""
+    key = " ".join(artist.casefold().split())
+    if members := _KNOWN_COMMA_COLLABORATIONS.get(key):
+        return members
+    parts = tuple(part.strip() for part in _COLLAB_JOIN.split(artist))
+    if not 2 <= len(parts) <= 16 or len({part.casefold() for part in parts}) != len(parts):
+        return ()
+    if key in _SINGLE_X_NAMES or single_stage_credit(artist) or _COLLABORATION.search(artist):
+        return ()
+    if any(
+        len(part) > 1000 or not any(c.isalnum() for c in part) or re.search(r"[][()|]", part)
+        for part in parts
+    ):
+        return ()
+    return parts
+
+
+def display_provisional_credit(artist: str) -> str:
+    return ", ".join(provisional_collaboration(artist)) or artist
 
 
 @lru_cache(maxsize=512)
