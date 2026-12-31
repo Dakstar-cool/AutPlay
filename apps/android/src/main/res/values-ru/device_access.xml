@@ -10,7 +10,6 @@
     <string name="device_no_sessions_hint">Устройство остаётся в списке и после выхода из аккаунта.</string>
     <string name="device_same_name_hint">После переустановки AutPlay одно устройство может появиться в списке дважды.</string>
     <string name="device_registered">Подключено · %1$s</string>
-    <string name="device_show_all">Показать все устройства (%1$d)</string>
     <string name="device_show_fewer">Свернуть список</string>
     <string name="device_access_manage">Управление доступом</string>
     <string name="device_access_manage_hint">Отвязать этот телефон или завершить все сеансы</string>

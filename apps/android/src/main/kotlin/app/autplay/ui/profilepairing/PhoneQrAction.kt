@@ -17,7 +17,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
@@ -25,8 +24,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import app.autplay.R
-import app.autplay.ui.AutPlayIcon
-import app.autplay.ui.AutPlayPlatformIcon
 import app.autplay.ui.AutPlayTokens
 import app.autplay.ui.PreferenceSurface
 
@@ -54,7 +51,6 @@ internal fun PhoneQrAction(scan: Boolean, onClick: () -> Unit) {
                 Text(stringResource(if (scan) R.string.self_pairing_scan_summary else R.string.self_pairing_add_summary),
                     style = MaterialTheme.typography.bodySmall, color = AutPlayTokens.colors.mutedText)
             }
-            AutPlayPlatformIcon(AutPlayIcon.ChevronDown, null, Modifier.size(20.dp).rotate(-90f), colors.primary)
         }
     }
 }

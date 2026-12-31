@@ -48,10 +48,6 @@ internal fun accountRecoveryBlocksFirstBind(state: AccountRecoveryUiState?): Boo
 
 @Composable
 internal fun AccountRecoveryCard(state: AccountRecoveryUiState, actions: AccountRecoveryActions) {
-    // Secrets and private origins are intentionally absent from saved-instance state.
-    var origin by remember { mutableStateOf("") }
-    var account by remember { mutableStateOf("") }
-    var code by remember { mutableStateOf("") }
     var manualOpen by remember { mutableStateOf(false) }
     var confirmRotation by remember { mutableStateOf(false) }
     val localExport = (state.source as? AccountRecoverySourceState.Ready)?.canExport == true
@@ -85,20 +81,13 @@ internal fun AccountRecoveryCard(state: AccountRecoveryUiState, actions: Account
                 AccountRecoveryRecipientState.Idle -> if (state.canRecover) {
                     Text(stringResource(if (deletion) R.string.deletion_cancel_description else R.string.recovery_description))
                     Button(onClick = actions.pickFile) { Text(stringResource(R.string.recovery_import)) }
+                    val pages = LocalAccountNavigationHost.current
+                    val title = stringResource(R.string.recovery_manual)
                     OutlinedButton(onClick = {
-                        manualOpen = !manualOpen
-                        if (!manualOpen) code = ""
-                    }) { Text(stringResource(R.string.recovery_manual)) }
-                    if (manualOpen) {
-                        app.autplay.ui.SecureAccountWindow(true)
-                        OutlinedTextField(origin, { if (it.length <= 2048) origin = it }, label = { Text(stringResource(R.string.recovery_server)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(account, { if (it.length <= 36) account = it }, label = { Text(stringResource(R.string.recovery_account_id)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(code, { if (it.length <= 96) code = it }, label = { Text(stringResource(R.string.recovery_code)) }, singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-                        Button(onClick = { actions.manual(origin, account, code); code = ""; manualOpen = false }, enabled = origin.isNotBlank() && account.length == 36 && code.isNotBlank()) {
-                            Text(stringResource(R.string.recovery_inspect_server))
-                        }
-                    }
+                        if (pages == null) manualOpen = !manualOpen
+                        else pages.open(if (deletion) AccountPage.CancellationCode else AccountPage.RecoveryCode, title)
+                    }) { Text(title) }
+                    if (pages == null && manualOpen) ManualRecoveryEntry(actions) { manualOpen = false }
                 }
                 AccountRecoveryRecipientState.Working -> Text(stringResource(R.string.recovery_working))
                 is AccountRecoveryRecipientState.ConfirmServer -> {
@@ -133,4 +122,23 @@ internal fun AccountRecoveryCard(state: AccountRecoveryUiState, actions: Account
         title = { Text(stringResource(R.string.recovery_rotate)) }, text = { Text(stringResource(R.string.recovery_rotation_warning)) },
         confirmButton = { Button(onClick = { confirmRotation = false; actions.configure(true) }) { Text(stringResource(R.string.recovery_rotate)) } },
         dismissButton = { TextButton(onClick = { confirmRotation = false }) { Text(stringResource(R.string.recovery_cancel)) } })
+}
+
+@Composable
+internal fun ManualRecoveryEntry(actions: AccountRecoveryActions, close: () -> Unit) {
+    // Keep secrets and private origins out of saved-instance state and the navigation stack.
+    var origin by remember { mutableStateOf("") }
+    var account by remember { mutableStateOf("") }
+    var code by remember { mutableStateOf("") }
+    app.autplay.ui.SecureAccountWindow(true)
+    OutlinedTextField(origin, { if (it.length <= 2048) origin = it }, label = { Text(stringResource(R.string.recovery_server)) },
+        singleLine = true, modifier = Modifier.fillMaxWidth())
+    OutlinedTextField(account, { if (it.length <= 36) account = it }, label = { Text(stringResource(R.string.recovery_account_id)) },
+        singleLine = true, modifier = Modifier.fillMaxWidth())
+    OutlinedTextField(code, { if (it.length <= 96) code = it }, label = { Text(stringResource(R.string.recovery_code)) },
+        singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+    Button(onClick = { actions.manual(origin, account, code); code = ""; close() },
+        enabled = origin.isNotBlank() && account.length == 36 && code.isNotBlank()) {
+        Text(stringResource(R.string.recovery_inspect_server))
+    }
 }

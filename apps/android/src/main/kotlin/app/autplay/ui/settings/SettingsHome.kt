@@ -12,13 +12,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
@@ -26,7 +21,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.autplay.R
@@ -36,7 +30,6 @@ import app.autplay.ui.AutPlayPlatformIcon
 import app.autplay.ui.AutPlayTokens
 import app.autplay.ui.PreferenceSurface
 import app.autplay.ui.UiDestination
-import app.autplay.voice.RecommendationExclusions
 
 @Composable
 internal fun SettingsHome(
@@ -55,7 +48,7 @@ internal fun SettingsHome(
                     )).padding(start = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SettingsProfileAvatar(settings)
+                    SettingsProfileAvatar(settings, onEdit = { onNavigate(UiDestination.SettingsAvatar) })
                     Row(
                         Modifier.weight(1f).heightIn(min = 88.dp).testTag("settings-row-profile")
                             .clickable(role = Role.Button) { onNavigate(UiDestination.Profile) }
@@ -73,7 +66,6 @@ internal fun SettingsHome(
                             )
                             SettingsCaption(stringResource(R.string.settings_profile_summary))
                         }
-                        SettingsChevron()
                     }
                 }
                 SettingsNavigationRow(UiDestination.SettingsAccount, onNavigate, summary = accountSummary)
@@ -83,7 +75,7 @@ internal fun SettingsHome(
             Column {
                 SettingsNavigationRow(UiDestination.SettingsPlayback, onNavigate)
                 if (editArtistChoices != null || !settings.accountSignedOut) {
-                    RecommendationRows(settings, editArtistChoices)
+                    SettingsNavigationRow(UiDestination.SettingsRecommendations, onNavigate)
                 }
                 SettingsNavigationRow(UiDestination.SettingsMusic, onNavigate)
                 SettingsNavigationRow(
@@ -107,27 +99,23 @@ internal fun SettingsHome(
 }
 
 @Composable
-private fun RecommendationRows(settings: NonSecretSettings, editArtistChoices: (() -> Unit)?) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    val state = stringResource(if (expanded) R.string.section_expanded else R.string.section_collapsed)
-    SettingsRow(
-        title = stringResource(R.string.settings_recommendations),
-        icon = AutPlayIcon.CollectionWave,
-        modifier = Modifier.testTag("settings-recommendations").semantics { stateDescription = state },
-        expanded = expanded,
-        onClick = { expanded = !expanded },
-    )
-    if (expanded) {
-        if (editArtistChoices != null) {
-            SettingsRow(
-                title = stringResource(R.string.settings_edit_artist_choices),
-                modifier = Modifier.testTag("settings-edit-artists"),
-                onClick = editArtistChoices,
-            )
-        }
-        if (!settings.accountSignedOut) {
-            RecommendationExclusions(settings) { title, open ->
-                SettingsRow(title, modifier = Modifier.testTag("recommendation-exclusions"), onClick = open)
+internal fun RecommendationSettings(
+    settings: NonSecretSettings,
+    editArtistChoices: (() -> Unit)?,
+    onNavigate: (UiDestination) -> Unit,
+) {
+    PreferenceSurface {
+        Column {
+            if (editArtistChoices != null) {
+                SettingsRow(
+                    title = stringResource(R.string.settings_edit_artist_choices),
+                    modifier = Modifier.testTag("settings-edit-artists"),
+                    icon = AutPlayIcon.Profile,
+                    onClick = editArtistChoices,
+                )
+            }
+            if (!settings.accountSignedOut) {
+                SettingsNavigationRow(UiDestination.SettingsExclusions, onNavigate)
             }
         }
     }
@@ -154,36 +142,25 @@ private fun SettingsRow(
     title: String,
     modifier: Modifier = Modifier,
     summary: String? = null,
-    icon: AutPlayIcon? = null,
-    expanded: Boolean? = null,
+    icon: AutPlayIcon,
     onClick: () -> Unit,
 ) {
     Row(
-        modifier.fillMaxWidth().heightIn(min = if (icon == null) 48.dp else 60.dp)
-            .then(if (icon == null) Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = .055f)) else Modifier)
+        modifier.fillMaxWidth().heightIn(min = 60.dp)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(start = if (icon == null) 52.dp else 16.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (icon != null) {
-            AutPlayPlatformIcon(icon, null, Modifier.size(24.dp), MaterialTheme.colorScheme.primary)
-        }
+        AutPlayPlatformIcon(icon, null, Modifier.size(24.dp), MaterialTheme.colorScheme.primary)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, style = if (icon == null) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleMedium)
+            Text(title, style = MaterialTheme.typography.titleMedium)
             if (summary != null) SettingsCaption(summary)
         }
-        SettingsChevron(expanded)
     }
 }
 
 @Composable
 private fun SettingsCaption(text: String) {
     Text(text, style = MaterialTheme.typography.bodyMedium, color = AutPlayTokens.colors.mutedText)
-}
-
-@Composable
-private fun SettingsChevron(expanded: Boolean? = null) {
-    val rotation = when (expanded) { null -> -90f; true -> 180f; false -> 0f }
-    AutPlayPlatformIcon(AutPlayIcon.ChevronDown, null, Modifier.size(18.dp).rotate(rotation), AutPlayTokens.colors.mutedText)
 }

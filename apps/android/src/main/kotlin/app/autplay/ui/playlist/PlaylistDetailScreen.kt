@@ -24,7 +24,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Icon
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.Text
@@ -63,6 +62,7 @@ import app.autplay.application.library.CorePlaylistDetail
 import app.autplay.application.library.CorePlaylistDetailEntry
 import app.autplay.application.library.CorePlaylistOrderEntry
 import app.autplay.ui.AutPlayArtwork
+import app.autplay.ui.AutPlayDropdownMenuItem
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayIconButton
 import app.autplay.ui.AutPlayTokens
@@ -272,12 +272,12 @@ private fun PlaylistHeader(
                     AutPlayIconButton(AutPlayIcon.Check, R.string.detail_finish_edit, onEdit,
                         modifier = Modifier.testTag("playlist-toggle-edit"))
                 } else TrackActionsMenu(Modifier.testTag("playlist-actions"), R.string.playlist_actions) { dismiss ->
-                    DropdownMenuItem(text = { Text(stringResource(R.string.playlist_share)) },
+                    AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.playlist_share)) },
                         onClick = { dismiss(); onShare() })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.action_edit)) },
+                    AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.action_edit)) },
                         onClick = { dismiss(); onEdit() },
                         modifier = Modifier.testTag("playlist-toggle-edit"))
-                    DropdownMenuItem(text = { Text(stringResource(R.string.playlist_delete)) },
+                    AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.playlist_delete)) },
                         onClick = { dismiss(); onDelete() },
                         modifier = Modifier.testTag("playlist-delete"))
                 }

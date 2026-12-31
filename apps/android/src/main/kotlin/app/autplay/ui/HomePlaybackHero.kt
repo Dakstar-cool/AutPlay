@@ -6,7 +6,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,33 +20,24 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.State
-import app.autplay.ui.player.ArtworkPalette
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.setProgress
 import app.autplay.playback.presentation.canSeek
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -201,32 +191,20 @@ public fun HomePlaybackHero(
         val position = (preview.value ?: playerState.seekPreviewPositionMs ?: playerState.positionMs)
             .coerceIn(0L, duration ?: 0L)
         val fraction = duration?.let { position.toFloat() / it } ?: 0f
-        val controls = Modifier.fillMaxWidth()
-        val groupedControls = if (state.isPlaying) controls else controls.clip(CircleShape)
-            .background(colors.surfaceContainerHigh.copy(alpha = .66f))
-            .border(1.dp, colors.outline.copy(alpha = .32f), CircleShape)
-            .trackProgressFill(fraction, progressFillColor(), transportColors)
-            .testTag("home-paused-transport")
-        Row(
-            groupedControls, horizontalArrangement = Arrangement.spacedBy(if (state.isPlaying) 8.dp else 0.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        HomeTransport(state.isPlaying, fraction, transportColors) {
             HeroIconButton(
                 icon = if (state.isPlaying) AutPlayIcon.Pause else AutPlayIcon.Play,
                 label = playLabel, enabled = canTogglePlayback,
-                framed = state.isPlaying,
                 onClick = { if (state.hasActivePlayback) onTogglePlayPause() else state.trackId?.let(onPlayTrack) },
             )
             HomeTrackTitle(
                 title, duration, position, canSeek, preview, playerState.mediaId, onSeek,
                 Modifier.weight(1f), openTarget.takeIf { hasPlaybackTarget },
-                fraction = if (state.isPlaying) fraction else 0f, showBackground = state.isPlaying, palette = transportColors,
             )
             HeroIconButton(
                 icon = if (state.liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
                 label = stringResource(if (state.liked) R.string.action_liked else R.string.action_like),
                 enabled = state.trackId != null && !motion.busy, selected = state.liked,
-                framed = state.isPlaying,
                 onClick = { state.trackId?.let(onLike) },
             )
         }
@@ -285,14 +263,13 @@ internal fun HomeWaveStartHero(
                 .background(colors.surfaceContainer.copy(alpha = .64f)).padding(horizontal = 10.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                    TrackProgressTitle(
-                        trackTitle, 0f,
+                    TrackTitle(
+                        trackTitle,
                         Modifier.testTag("home-track-title").clickable(
                             enabled = state.hasActivePlayback || waveAllowed,
                             onClickLabel = if (state.hasActivePlayback) null else stringResource(R.string.action_continue),
                             onClick = onOpenTrack,
                         ),
-                        showBackground = false,
                     )
                     val artist = state.artist
                     if (!artist.isNullOrBlank() && onOpenArtist != null) {
@@ -311,7 +288,7 @@ internal fun HomeWaveStartHero(
                 if (state.trackId != null) HeroIconButton(
                     icon = if (state.liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
                     label = stringResource(if (state.liked) R.string.action_liked else R.string.action_like),
-                    enabled = true, selected = state.liked, framed = false, onClick = { onLike(state.trackId) },
+                    enabled = true, selected = state.liked, onClick = { onLike(state.trackId) },
                 )
             }
         }
@@ -360,9 +337,6 @@ private fun HomeTrackTitle(
     onSeek: (Long) -> Unit,
     modifier: Modifier,
     onClick: (() -> Unit)?,
-    fraction: Float,
-    showBackground: Boolean,
-    palette: State<ArtworkPalette>,
 ) {
     val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
     val seek by rememberUpdatedState(onSeek)
@@ -396,45 +370,19 @@ private fun HomeTrackTitle(
     }
     // Android routes delayed accessibility actions by virtual node ID.
     key(mediaId, duration, canSeek) {
-        TrackProgressTitle(title, fraction,
+        TrackTitle(title,
             modifier.testTag("home-track-title").then(progress)
                 .then(if (canSeek || onClick == null) Modifier else Modifier.clickable(onClick = onClick)),
-            showBackground = showBackground, palette = palette)
+        )
     }
 }
 
 @Composable
-internal fun TrackProgressTitle(
-    title: String, fraction: Float, modifier: Modifier = Modifier, showBackground: Boolean = true,
-    palette: State<ArtworkPalette>? = null,
-) {
-    val base = MaterialTheme.colorScheme.surfaceContainerHigh
-    val track = if (showBackground) modifier.clip(CircleShape).background(base.copy(alpha = .74f)) else modifier
-    Box(track.heightIn(min = 52.dp)
-        .trackProgressFill(fraction, progressFillColor(), palette)
+private fun TrackTitle(title: String, modifier: Modifier) {
+    Box(modifier.heightIn(min = 52.dp)
         .padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
         Text(title, textAlign = TextAlign.Center, style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-    }
-}
-
-@Composable
-private fun progressFillColor(): Color {
-    val colors = MaterialTheme.colorScheme
-    return colors.primary.copy(alpha = if (colors.surfaceContainerHigh.luminance() > .5f) .21f else .23f)
-}
-
-private fun Modifier.trackProgressFill(
-    fraction: Float, fill: Color, palette: State<ArtworkPalette>?,
-): Modifier = drawBehind {
-    val width = size.width * fraction.coerceIn(0f, 1f)
-    if (width > 0f) {
-        val left = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) size.width - width else 0f
-        val tones = palette?.value
-        val from = androidx.compose.ui.graphics.lerp(fill.copy(alpha = 1f), tones?.dominant ?: fill, .60f)
-        val to = tones?.accent ?: fill
-        drawRect(Brush.linearGradient(listOf(from.copy(alpha = .46f), to.copy(alpha = .32f)),
-            end = Offset(size.width, size.height)), Offset(left, 0f), Size(width, size.height))
     }
 }
 
@@ -454,45 +402,25 @@ private fun HeroIconButton(
     enabled: Boolean,
     onClick: () -> Unit,
     selected: Boolean? = null,
-    framed: Boolean = true,
 ) {
-    val lightSurface = MaterialTheme.colorScheme.background.luminance() > 0.5f
     val press = remember { MutableInteractionSource() }
-    Surface(
-        shape = CircleShape,
-        color = when {
-            !framed -> Color.Transparent
-            lightSurface -> MaterialTheme.colorScheme.surface.copy(alpha = 0.78f)
-            else -> Color.Black.copy(alpha = 0.34f)
-        },
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = if (!framed) null else BorderStroke(
-            1.dp,
-            if (lightSurface) {
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.24f)
-            } else {
-                Color.White.copy(alpha = 0.16f)
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+        interactionSource = press,
+        modifier = Modifier
+            .size(AutPlayTokens.dimensions.minimumTouchTarget)
+            .semantics {
+                contentDescription = label
+                if (selected != null) this.selected = selected
             },
-        ),
     ) {
-        IconButton(
-            onClick = onClick,
-            enabled = enabled,
-            interactionSource = press,
-            modifier = Modifier
-                .size(AutPlayTokens.dimensions.minimumTouchTarget)
-                .semantics {
-                    contentDescription = label
-                    if (selected != null) this.selected = selected
-                },
-        ) {
-            AutPlayPlatformIcon(
-                icon = icon,
-                contentDescription = null,
-                modifier = Modifier.size(24.dp).playbackPress(press),
-                tint = if (selected == true) trackPreferenceTint(MaterialTheme.colorScheme.background)
-                    else MaterialTheme.colorScheme.onSurface,
-            )
-        }
+        AutPlayPlatformIcon(
+            icon = icon,
+            contentDescription = null,
+            modifier = Modifier.size(24.dp).playbackPress(press),
+            tint = if (selected == true) trackPreferenceTint(MaterialTheme.colorScheme.background)
+                else MaterialTheme.colorScheme.onSurface,
+        )
     }
 }

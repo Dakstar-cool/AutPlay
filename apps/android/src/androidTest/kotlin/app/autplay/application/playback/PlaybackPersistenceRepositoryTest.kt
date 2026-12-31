@@ -3,6 +3,10 @@ package app.autplay.application.playback
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.application.library.CoreProductRepository
+import app.autplay.application.library.LibraryVerticalSliceRepository
+import app.autplay.application.library.LocalSliceErrorCode
+import app.autplay.application.library.LocalSliceException
+import app.autplay.application.library.SliceFailureInjector
 import app.autplay.application.recommendation.PersonalWaveQueue
 import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.application.recommendation.WAVE_DAY_MS
@@ -429,6 +433,85 @@ class PlaybackPersistenceRepositoryTest {
         val active = requireNotNull(repository.startSessionIfActive(snapshot, entry, 300, 4, owner))
         assertEquals(owner, active.ownerBinding)
         assertEquals(active.listeningEventId.value, database.queueDao().activeSnapshotOnce()?.activeListeningEventId)
+    }
+
+    @Test fun ordinaryListenRequiresTrackOwnershipAtStartAndAtFinalization() = runBlocking {
+        val repo = PlaybackPersistenceRepository(database)
+        val owner = PlaybackSessionOwnerBinding(uuid(710), uuid(711), uuid(712))
+        val ref = track(id(713), uuid(714))
+        val snapshot = id(715)
+        val entry = id(716)
+        database.libraryDao().upsertTrackRef(ref)
+        repo.activateQueue(snapshot, listOf(NewPlaybackQueueEntry(entry, id(713), "ORGANIC", "LOCAL_THEN_VAULT")),
+            "USER", null, owner.serverProfileId, "GENERAL", 1)
+        val previous = database.queueDao().activeSnapshotOnce()
+        assertNull(repo.startSessionIfActive(snapshot, entry, 100, 2, owner))
+        assertEquals(previous, database.queueDao().activeSnapshotOnce())
+
+        database.libraryDao().upsertTrackRef(ref.copy(serverProfileId = owner.serverProfileId))
+        val live = requireNotNull(repo.startSessionIfActive(snapshot, entry, 100, 3, owner))
+        database.libraryDao().upsertTrackRef(ref.copy(serverProfileId = uuid(717)))
+        assertNull(repo.finalizeSession(live, 200, 1_000, 100, 103))
+        val saved = requireNotNull(database.queueDao().activeSnapshotOnce())
+        assertNull(saved.activeListeningEventId)
+        assertEquals(entry.value, saved.currentEntryId)
+        assertEquals(200L, saved.currentPositionMs)
+        assertEquals(uuid(717), database.libraryDao().trackRef(uuid(713))?.serverProfileId)
+        assertNull(database.historyDao().event(live.listeningEventId.value))
+        assertNull(database.journalDao().outbox(live.listeningEventId.value))
+        assertEquals(0, database.journalDao().eventCount())
+    }
+
+    @Test fun staleOwnerAfterReopenDoesNotBlockAnotherLocalListen() = runBlocking {
+        val repo = PlaybackPersistenceRepository(database)
+        val ref = track(id(710), uuid(711))
+        database.libraryDao().upsertTrackRef(ref)
+        database.libraryDao().upsertTrackRef(track(id(712), uuid(713)).copy(serverUserTrackRefId = null))
+        suspend fun activate(n: Int, trackId: Int, at: Long) = repo.activateQueue(
+            id(n), listOf(NewPlaybackQueueEntry(id(n + 100), id(trackId), "ORGANIC", "LOCAL_THEN_VAULT")),
+            "USER", null, null, "GENERAL", at,
+        )
+        activate(10, 710, 1)
+        val stale = repo.startSession(id(110), 0, 2, null)
+        repo.checkpoint(stale, 100, 100, "OFF", "OFF", null, 102)
+        database.libraryDao().upsertTrackRef(ref.copy(serverProfileId = uuid(714)))
+        activate(11, 712, 103)
+        val local = repo.startSession(id(111), 0, 104, null)
+        repo.checkpoint(local, 200, 200, "OFF", "OFF", null, 304)
+        activate(12, 712, 305)
+
+        database.close()
+        database = AutPlayDatabase.open(context, databaseName)
+        val recovered = PlaybackPersistenceRepository(database)
+        assertEquals(uuid(12), recovered.restoreActive(306)?.snapshot?.queueSnapshotId)
+        val old = requireNotNull(database.queueDao().snapshot(uuid(10)))
+        assertNull(old.activeListeningEventId)
+        assertEquals(100L, old.currentPositionMs)
+        assertNull(database.historyDao().event(stale.listeningEventId.value))
+        assertNull(database.journalDao().outbox(stale.listeningEventId.value))
+        val event = requireNotNull(database.historyDao().event(local.listeningEventId.value))
+        assertEquals("legacy-unscoped", event.serverProfileId)
+        assertEquals(200L, event.playedMs)
+        assertNotNull(database.journalDao().outbox(local.listeningEventId.value))
+        assertEquals(0, database.journalDao().eventCount())
+        assertTrue(recovered.recoverStaleInactiveSessions(307).isEmpty())
+    }
+
+    @Test fun validLocalListenRetainsCheckpointAfterStorageFailure() = runBlocking {
+        val failure = LocalSliceException(LocalSliceErrorCode.NOT_FOUND)
+        val history = LibraryVerticalSliceRepository(database, SliceFailureInjector { throw failure })
+        val repo = PlaybackPersistenceRepository(database, history)
+        database.libraryDao().upsertTrackRef(track(id(710), uuid(711)))
+        repo.activateQueue(id(712), listOf(NewPlaybackQueueEntry(id(713), id(710), "ORGANIC", "LOCAL_THEN_VAULT")),
+            "USER", null, null, "GENERAL", 1)
+        val current = repo.startSession(id(713), 0, 2, null)
+        val error = runCatching { repo.finalizeSession(current, 100, 1_000, 100, 102) }.exceptionOrNull()
+        assertEquals(LocalSliceErrorCode.NOT_FOUND, (error as? LocalSliceException)?.code)
+        assertNull(database.historyDao().event(current.listeningEventId.value))
+        val working = PlaybackPersistenceRepository(database)
+        assertEquals(current, working.recoverSession())
+        working.finalizeSession(current, 100, 1_000, 100, 103)
+        assertNotNull(database.journalDao().outbox(current.listeningEventId.value))
     }
 
     @Test fun favoritesSelectionMarksOneListenAcrossRestoration() = runBlocking {

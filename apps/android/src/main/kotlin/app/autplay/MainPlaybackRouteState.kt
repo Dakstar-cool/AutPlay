@@ -8,7 +8,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import app.autplay.application.artist.ArtistSummary
 import app.autplay.application.artist.RoomArtistCatalogPort
@@ -18,22 +17,22 @@ import app.autplay.application.library.CoreProductRepository
 import app.autplay.application.playback.ActiveQueueContext
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.ui.AutPlayNavigationState
-import app.autplay.ui.UiDestination
 import app.autplay.ui.core.DetailKind
 import app.autplay.ui.core.DetailTarget
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-internal class AlbumRouteFocus {
-    private var target by mutableStateOf<Pair<String, CoreAlbumTrackIdentity>?>(null)
+internal data class PlayingAlbum(val releaseId: String, val track: CoreAlbumTrackIdentity)
 
-    fun trackFor(releaseId: String?): CoreAlbumTrackIdentity? = target?.takeIf { it.first == releaseId }?.second
+internal class AlbumRouteFocus {
+    private var target by mutableStateOf<PlayingAlbum?>(null)
+
+    fun trackFor(releaseId: String?): CoreAlbumTrackIdentity? = target?.takeIf { it.releaseId == releaseId }?.track
 
     fun clear() { target = null }
 
-    fun set(releaseId: String, track: CoreAlbumTrackIdentity) {
-        target = releaseId to track
-    }
+    fun set(album: PlayingAlbum) { target = album }
 }
 
 @Composable
@@ -74,37 +73,45 @@ internal fun rememberPlayingArtists(
     }
 }
 
-@Composable
-internal fun rememberOpenPlayingAlbum(
-    repository: CoreProductRepository,
-    navigation: AutPlayNavigationState,
+internal suspend fun CoreProductRepository.findPlayingAlbum(
     player: PlaybackPresentationState,
     profileId: String?,
+): PlayingAlbum? {
+    val track = player.localTrackRefId?.let { albumTrackIdentity(it, profileId) } ?: return null
+    val preferred = (player.context as? ActiveQueueContext.Loaded)
+        ?.takeIf { it.queueType == "LIBRARY" && it.currentEntryId == player.mediaId }?.sourceContextId
+    val album = releaseForPlaybackTrack(track, profileId, preferred) ?: return null
+    return PlayingAlbum(album.localReleaseId, track.withOccurrence(player))
+}
+
+@Composable
+internal fun rememberOpenPlayingAlbum(
+    navigation: AutPlayNavigationState,
+    player: PlaybackPresentationState,
     ownerKey: String,
     focus: AlbumRouteFocus,
+    selectedDetail: () -> DetailTarget?,
+    findAlbum: suspend (PlaybackPresentationState) -> PlayingAlbum?,
     openDetail: (DetailTarget) -> Unit,
     reportUnavailable: () -> Unit,
 ): (() -> Unit)? {
-    val scope = rememberCoroutineScope()
-    val activeRequest by rememberUpdatedState(ownerKey to player.mediaId)
-    var opening by remember(ownerKey) { mutableStateOf(false) }
     val entryId = player.mediaId ?: return null
+    val origin = navigation.current
+    val originDetail = selectedDetail()
+    // Leaving a card also frees the next card to open an album immediately, even on the same tab.
+    val scope = key(ownerKey, entryId, player.localTrackRefId, origin, originDetail) { rememberCoroutineScope() }
+    var opening by remember(scope) { mutableStateOf(false) }
     return openAlbum@{
         if (opening) return@openAlbum
-        val request = ownerKey to entryId
-        val preferred = (player.context as? ActiveQueueContext.Loaded)
-            ?.takeIf { it.queueType == "LIBRARY" && it.currentEntryId == entryId }?.sourceContextId
         opening = true
         scope.launch {
-            fun isCurrent() = activeRequest == request && navigation.current == UiDestination.NowPlaying
+            fun isCurrent() = isActive && navigation.current == origin && selectedDetail() == originDetail
             try {
-                val track = player.localTrackRefId?.let { repository.albumTrackIdentity(it, profileId) }
-                val album = track?.let { repository.releaseForPlaybackTrack(it, profileId, preferred) }
-                if (isCurrent()) {
-                    if (track != null && album != null) {
-                        openDetail(DetailTarget(DetailKind.Release, album.localReleaseId))
-                        focus.set(album.localReleaseId, track.withOccurrence(player))
-                    } else reportUnavailable()
+                val album = findAlbum(player)
+                if (!isCurrent()) return@launch
+                if (album == null) reportUnavailable() else {
+                    openDetail(DetailTarget(DetailKind.Release, album.releaseId))
+                    focus.set(album)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled

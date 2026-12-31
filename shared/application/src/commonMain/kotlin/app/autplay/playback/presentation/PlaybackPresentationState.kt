@@ -39,13 +39,19 @@ data class PlaybackPresentationState(
     val vaultNetworkUnavailable: Boolean = false,
     val audioMissing: Boolean = false,
     val canContinueWave: Boolean = false,
+    /** Play may retry the current Vault lookup while general controls remain locked. */
+    val vaultRetryEnabled: Boolean = false,
 )
 
 val PlaybackPresentationState.hasPlayIntent: Boolean
     get() = playbackStatus != PlaybackStatus.Ended && (playWhenReady || isPlaying)
 
 val PlaybackPresentationState.canTogglePlayPause: Boolean
-    get() = controls is PlaybackControlGate.Allowed || (hasPlayIntent && dismissEnabled)
+    get() = when {
+        controls is PlaybackControlGate.Allowed -> true
+        hasPlayIntent -> dismissEnabled
+        else -> vaultRetryEnabled && controls == PlaybackControlGate.Locked(PlaybackControlLockReason.SOURCE_UNAVAILABLE)
+    }
 
 val PlaybackPresentationState.canNavigateQueue: Boolean
     get() = controls is PlaybackControlGate.Allowed ||

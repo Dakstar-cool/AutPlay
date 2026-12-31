@@ -5,7 +5,17 @@ import app.autplay.application.profilebinding.M5BindingMaterializationCoordinato
 import app.autplay.application.profilebinding.M5LocalIntentMaterializer
 import app.autplay.application.profilebinding.PendingLocalIntentSummary
 import app.autplay.application.profilepairing.*
+import app.autplay.application.publicaccess.ActiveProfileGate
+import app.autplay.application.selfpairing.OkHttpSelfPairingTransport
+import app.autplay.application.selfpairing.ProfilePairingSelfBindingCommitter
+import app.autplay.application.selfpairing.SelfPairingIdentity
+import app.autplay.application.selfpairing.SelfPairingProof
+import app.autplay.application.selfpairing.SelfPairingQr
+import app.autplay.application.selfpairing.SelfPairingRecipientRuntime
+import app.autplay.application.selfpairing.SelfPairingRecipientState
+import app.autplay.application.selfpairing.hasSelfDevicePairingPendingRecipient
 import app.autplay.application.sync.ClientEventBinding
+import app.autplay.completePhoneOnboarding
 import app.autplay.data.security.CredentialJournalSlots
 import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.isReservedCredentialProfile
@@ -20,8 +30,15 @@ import app.autplay.data.settings.currentProfileLogin
 import app.autplay.data.settings.profileBindingKey
 import app.autplay.hasCompletedOnboarding
 import app.autplay.ONBOARDING_REVISION
+import app.autplay.domain.DeviceId
 import app.autplay.domain.LocalId
 import app.autplay.domain.ServerProfileId
+import app.autplay.ui.profilepairing.InvitationQrEncoder
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
+import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import java.io.IOException
 import java.security.KeyPairGenerator
 import java.security.KeyFactory
@@ -59,6 +76,37 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PortableAccountRuntimeTest {
+    @Test fun savedProfileCanSignInAfterLeavingApprovalAndRetryingGatewayFailure() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "test-fixture!".toCharArray()
+            try {
+                assertTrue(h.runtime.create("listener", password))
+                val account = requireNotNull(h.store.read())
+                h.trust()
+                h.settings.mutate { it.copy(m5AdmissionCheckpoint = "pending") }
+                assertFalse(h.runtime.connect(account.publicId, password, register = true))
+                assertEquals("FIRST_BIND_CEREMONY_BUSY", h.runtime.state.value.error)
+                assertEquals(0, server.requestCount)
+
+                h.settings.mutate { it.copy(m5AdmissionCheckpoint = null) }
+                server.enqueue(MockResponse().setResponseCode(503).setBody("<html>Unavailable</html>"))
+                assertFalse(h.runtime.connect(account.publicId, password, register = true))
+                assertEquals("SERVER_UNAVAILABLE", h.runtime.state.value.error)
+                assertEquals(1, server.requestCount)
+                assertEquals(account.fields, h.store.read()?.fields)
+                assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+                assertNull(h.settings.settings.value.m5Binding)
+
+                h.acceptEnrollment(server, account, loginDeviceId = UUID.randomUUID().toString())
+                assertTrue(h.runtime.connect(account.publicId, password, register = true))
+                assertEquals(0, h.registrationChallenges)
+                assertEquals(account.accountId, h.settings.settings.value.activeUserId?.value)
+            } finally { password.fill('\u0000') }
+        }
+    }
+
     @Test fun coldStartKeepsOnlyTheVerifiedQrLoginAndRecoversAfterAnInterruptedRead() = runBlocking {
         MockWebServer().use { server ->
             server.start()
@@ -256,6 +304,331 @@ class PortableAccountRuntimeTest {
                     }
                     assertTrue(runCatching { checkExpiry("2026-12-30T12:00:00") }.isFailure)
                 }
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun settingsRegistrationBindsOnlyTheExistingOfflineLogin() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            h.settings.update(NonSecretSettings(onboardingRevision = ONBOARDING_REVISION, pendingPublicId = "fixture_user"))
+            val password = "fixture7!".toCharArray()
+            try {
+                h.acceptEnrollment(server)
+                h.trust()
+                assertFalse(h.runtime.registerNew("fixture_user", password))
+                assertFalse(h.runtime.registerProfile("another_user", password))
+                assertEquals(0, server.requestCount)
+                assertNull(h.store.read())
+                assertTrue(h.runtime.registerProfile("@Fixture_User", password))
+                val account = requireNotNull(h.store.read())
+                assertEquals("fixture_user", account.publicId)
+                assertEquals(account.accountId, h.settings.settings.value.activeUserId?.value)
+                assertEquals(account.accountId, h.store.ownership()?.accountId)
+                assertTrue(hasCompletedOnboarding(h.settings.settings.value))
+                assertTrue(h.runtime.state.value.recoveryUnsaved)
+                assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+                assertEquals(1, h.completions)
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun settingsRegistrationLateLoginConflictFreesTheOriginalProfileForPairing() = runBlocking {
+        for (interrupted in listOf(false, true)) MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            h.settings.update(NonSecretSettings(onboardingRevision = ONBOARDING_REVISION, pendingPublicId = "fixture_user",
+                libraryRootTreeUri = "content://fixture/music"))
+            val password = "fixture7!".toCharArray()
+            try {
+                h.trust()
+                // A legacy login has no passport. Sona reports the conflict only at /complete.
+                h.acceptEnrollment(server, loseFirstResponse = interrupted, registrationFailure = "public_id_unavailable")
+                assertFalse(h.runtime.registerProfile("fixture_user", password))
+                if (interrupted) {
+                    assertTrue(h.credentials.hasPortableAccountPendingEnrollment())
+                    val recovery = requireNotNull(h.store.recoveryExport())
+                    try {
+                        h.restart()
+                        h.runtime.refresh()
+                        assertNull(h.settings.settings.value.portableAccountId)
+                        assertNull(h.store.ownership())
+                        assertArrayEquals(recovery, h.store.recoveryExport())
+                    } finally { recovery.fill(0) }
+                    assertFalse(h.runtime.resume())
+                }
+                assertEquals("PUBLIC_ID_UNAVAILABLE", h.runtime.state.value.error)
+                assertEquals(if (interrupted) 2 else 1, h.completions)
+                assertNull(h.store.read())
+                assertNull(h.store.ownership())
+                assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+                assertFalse(h.gate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT))
+                val current = h.settings.settings.value
+                assertNull(current.portableAccountId)
+                assertNull(current.portableAccountKeyThumbprint)
+                assertEquals("fixture_user", current.pendingPublicId)
+                assertEquals("content://fixture/music", current.libraryRootTreeUri)
+                assertTrue(hasCompletedOnboarding(current))
+                assertEquals("PUBLIC_ID_UNAVAILABLE", h.runtime.state.value.forSettings(current).error)
+                pairLegacyProfileByQr(h)
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun lateLoginConflictClearsAfterSecondPhoneQrAndAccountRefresh() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val local = NonSecretSettings(onboardingRevision = ONBOARDING_REVISION, pendingPublicId = "fixture_user",
+                libraryRootTreeUri = "content://fixture/music")
+            h.settings.update(local)
+            h.trust()
+            h.acceptEnrollment(server, registrationFailure = "public_id_unavailable")
+            val password = "fixture7!".toCharArray()
+            try {
+                assertFalse(h.runtime.registerProfile("fixture_user", password))
+            } finally { password.fill('\u0000') }
+            assertEquals(1, h.completions)
+            assertEquals("PUBLIC_ID_UNAVAILABLE", h.runtime.state.value.error)
+            assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+            assertNull(h.store.ownership())
+
+            val phone = SecondPhoneServer(h)
+            server.dispatcher = phone
+            val recipient = h.phoneRecipient()
+            recipient.inspectQr(scanQr(phone.qr()).toByteArray())
+            assertTrue(recipient.state.value is SelfPairingRecipientState.AwaitingTrust)
+            recipient.confirmTrust()
+            assertTrue(recipient.state.value is SelfPairingRecipientState.WaitingForApproval)
+            recipient.poll()
+            val approval = recipient.state.value as SelfPairingRecipientState.AwaitingAccountConfirmation
+            assertEquals(phone.user, approval.status.accountId)
+            assertNull(h.settings.settings.value.m5Binding)
+            recipient.confirmAccount(phone.user)
+            assertEquals(SelfPairingRecipientState.Connected, recipient.state.value)
+            val binding = requireNotNull(h.settings.settings.value.m5Binding)
+            assertEquals(phone.session, binding.sessionId)
+
+            // This must clear the actual error on the same runtime, even without the UI projection.
+            h.runtime.refresh()
+            assertNull(h.runtime.state.value.error)
+            assertNull(h.runtime.state.value.profileFailure)
+            assertEquals("fixture_user", h.runtime.state.value.serverPublicId)
+            val saved = h.settings.settings.value
+            assertEquals(binding, saved.m5Binding)
+            assertEquals(phone.user, saved.activeUserId?.value)
+            assertEquals(phone.device, saved.deviceId?.value)
+            assertEquals(h.serverId, saved.activeServerProfileId?.value)
+            assertEquals(local.pendingPublicId, saved.currentProfileLogin()?.publicId)
+            assertEquals(local.pendingPublicId, saved.pendingPublicId)
+            assertEquals(local.libraryRootTreeUri, saved.libraryRootTreeUri)
+            assertEquals("KEEP_LOCAL", saved.m5LocalDataDecision)
+            assertTrue(hasCompletedOnboarding(saved))
+            assertNull(saved.portableAccountId)
+            assertNull(h.store.read())
+            assertFalse(h.credentials.hasSelfDevicePairingPendingRecipient())
+            assertFalse(h.gate.isReservedBy(FirstBindCeremonyOwner.SELF_DEVICE_PAIRING))
+            val material = requireNotNull(h.credentials.read(ServerProfileId(h.serverId)))
+            try {
+                val session = SessionCredentialEnvelopeCodec.decode(material)
+                assertEquals(binding.bindingCommitId, session.bindingCommitId)
+                assertEquals(phone.session, session.sessionId)
+            } finally { material.fill(0) }
+        }
+    }
+
+    private class SecondPhoneServer(h: Harness) : Dispatcher() {
+        private val identity = SelfPairingIdentity(h.serverId, 1, hash(h.keys.spki), h.origin, h.origin)
+        private val ceremony = UUID.randomUUID().toString()
+        private val expiry = Instant.now().plusSeconds(900)
+        private val prefix = "/api/v1/pairing/self-service/$ceremony"
+        private lateinit var claim: JsonObject
+        val user = UUID.randomUUID().toString()
+        val device = UUID.randomUUID().toString()
+        val session = UUID.randomUUID().toString()
+
+        fun qr() = SelfPairingQr(ceremony, identity, expiry, SelfPairingProof.secret()).use {
+            it.encode().toString(Charsets.UTF_8)
+        }
+
+        override fun dispatch(request: RecordedRequest): MockResponse {
+            if (request.path == "/portable-accounts/current" && request.method == "GET" &&
+                request.getHeader("Authorization") == "Bearer fixture-phone") {
+                return json(buildJsonObject { put("public_id", "fixture_user"); put("account", JsonNull) })
+            }
+            if (request.method != "POST") return errorResponse("unexpected_request")
+            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+            val response = buildJsonObject {
+                put("contract_version", "v1"); put("schema_version", 1)
+                when (request.path) {
+                    "$prefix/claim", "$prefix/poll" -> {
+                        val approved = request.path == "$prefix/poll"
+                        if (!approved) claim = body
+                        put("ceremony_id", ceremony); put("expires_at", expiry.toString())
+                        put("state", if (approved) "APPROVED" else "CLAIMED")
+                        put("revision", if (approved) 3 else 2); put("retry_after_seconds", 2)
+                        put("claim_id", claim.string("claim_id")); put("device_name", claim.string("device_name"))
+                        put("claim_request_sha256", claim.string("request_sha256"))
+                        put("device_key_thumbprint_sha256", claim.string("device_key_thumbprint_sha256"))
+                        put("comparison_code", SelfPairingProof.comparisonCode(identity, ceremony,
+                            claim.string("request_sha256"), claim.string("device_key_thumbprint_sha256")))
+                        if (approved) {
+                            put("account_id", user); put("account_label", "Original profile")
+                            put("approval_operation_id", UUID.randomUUID().toString())
+                        }
+                    }
+                    "$prefix/exchange" -> {
+                        val now = Instant.now()
+                        put("exchange_id", body.string("exchange_id")); put("binding_commit_id", body.string("binding_commit_id"))
+                        put("server_instance_id", identity.serverInstanceId); put("user_id", user)
+                        put("device_id", device); put("session_id", session); put("refresh_generation", 0)
+                        put("refresh_absolute_expires_at", now.plusSeconds(86400).toString())
+                        put("receipt_expires_at", now.plusSeconds(86700).toString())
+                        put("access_token", "fixture-phone"); put("access_expires_at", now.plusSeconds(300).toString())
+                        put("replayed", false)
+                    }
+                }
+            }
+            return json(response).setHeader("Cache-Control", "no-store")
+        }
+    }
+
+    private fun scanQr(payload: String): String {
+        val matrix = InvitationQrEncoder.encode(payload)
+        val scale = 8
+        val side = matrix.side * scale
+        val luma = ByteArray(side * side) { index ->
+            if (matrix.isDark((index % side) / scale, (index / side) / scale)) 0 else 0xff.toByte()
+        }
+        // The generated image is square and aligned. ZXing's camera detector can mistake
+        // random invitation data for a finder pattern. EnrollmentQrScannerTest covers camera detection.
+        val source = PlanarYUVLuminanceSource(luma, side, side, 0, 0, side, side, false)
+        val bitmap = BinaryBitmap(HybridBinarizer(source))
+        val decoded = QRCodeReader().decode(bitmap, mapOf(DecodeHintType.PURE_BARCODE to true)).text
+        assertTrue("QR payload changed during decoding", decoded == payload)
+        return decoded
+    }
+
+    private fun deviceInvitation(h: Harness, userId: String): String = scanQr(buildJsonObject {
+        put("contract_version", "v1"); put("schema_version", "1")
+        put("invitation_id", UUID.randomUUID().toString())
+        put("invitation_secret", Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { 7 }))
+        put("server_instance_id", h.serverId); put("identity_epoch", "1")
+        put("identity_thumbprint_sha256", hash(h.keys.spki))
+        put("api_origin", h.origin); put("stream_origin", h.origin)
+        put("user_id", userId); put("account_display_name", "Original profile")
+        put("expires_at", Instant.now().plusSeconds(120).toString())
+        put("secret_handling", "DISPLAY_ONCE_NO_CLIPBOARD_NO_LOG_NO_EXPORT")
+    }.toString())
+
+    private suspend fun pairLegacyProfileByQr(h: Harness) {
+        val userId = UUID.randomUUID().toString()
+        val deviceId = DeviceId(UUID.randomUUID().toString())
+        val sessionId = UUID.randomUUID().toString()
+        var exchanges = 0
+        h.invitationExchange = { request ->
+            exchanges++
+            assertEquals(userId, request.snapshot.expectedUserId?.value)
+            assertArrayEquals(ByteArray(32) { 7 }, request.invitationSecret)
+            PairingNetworkResult.Success(EnrollmentSession(deviceId, sessionId, sessionId, 0,
+                "fixture-access".toByteArray(), request.nextRefreshToken.copyOf()))
+        }
+        val invitation = deviceInvitation(h, userId)
+        h.pairing.startDiscovery(scanQr(h.origin)).join()
+        h.pairing.exchangeInvitation(invitation).join()
+        assertTrue(h.pairing.state.value.pairing is PairingState.AwaitingTrust)
+        assertFalse(h.pairing.state.value.trustConfirmed)
+        assertEquals(0, exchanges)
+        h.pairing.confirmTrust()
+        h.pairing.exchangeInvitation(invitation).join()
+        val confirmation = h.pairing.state.value.pairing as PairingState.AwaitingConfirmation
+        assertEquals(userId, confirmation.snapshot.expectedUserId?.value)
+        assertEquals("Original profile", h.pairing.state.value.accountLabel)
+        assertTrue(h.pairing.state.value.localDataChoiceRequired)
+        assertNull(h.settings.settings.value.m5Binding)
+        assertEquals(0, exchanges)
+        h.pairing.chooseLocalData(review = false).join()
+        assertEquals(1, exchanges)
+        assertTrue(h.pairing.state.value.pairing is PairingState.Connected)
+        val bound = h.settings.settings.value
+        val binding = requireNotNull(bound.m5Binding)
+        assertEquals(confirmation.snapshot.bindingCommitId, binding.bindingCommitId)
+        assertEquals(userId, bound.activeUserId?.value)
+        assertEquals(deviceId, bound.deviceId)
+        assertEquals("KEEP_LOCAL", bound.m5LocalDataDecision)
+        assertEquals("content://fixture/music", bound.libraryRootTreeUri)
+        assertEquals("fixture_user", bound.pendingPublicId)
+        assertNull(bound.portableAccountId)
+        assertNull(bound.m5PendingExchangeCheckpoint)
+        assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+        assertFalse(h.gate.isReservedBy(FirstBindCeremonyOwner.M5))
+        assertFalse(h.gate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT))
+        val material = requireNotNull(h.credentials.read(requireNotNull(bound.activeServerProfileId)))
+        try {
+            val saved = SessionCredentialEnvelopeCodec.decode(material)
+            assertEquals(binding.bindingCommitId, saved.bindingCommitId)
+            assertEquals(sessionId, saved.sessionId)
+            assertNull(saved.m5PendingExchangeRequest)
+        } finally { material.fill(0) }
+        assertNull(h.runtime.state.value.forSettings(bound).error)
+    }
+
+    @Test fun lateLoginConflictNeverReleasesAnExistingPassportForAnUnrelatedQr() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            val password = "fixture7!".toCharArray()
+            try {
+                assertTrue(h.runtime.create("fixture_user", password))
+                val local = requireNotNull(h.store.read())
+                h.trust()
+                h.acceptEnrollment(server, local, registrationFailure = "public_id_unavailable")
+                assertFalse(h.runtime.connect("fixture_user", password, register = true))
+                assertEquals("PUBLIC_ID_UNAVAILABLE", h.runtime.state.value.error)
+                assertEquals(1, h.completions)
+                assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+                h.trust()
+                h.invitationExchange = { error("Unrelated account must never reach exchange") }
+                h.pairing.exchangeInvitation(deviceInvitation(h, UUID.randomUUID().toString())).join()
+                assertTrue(h.pairing.state.value.pairing is PairingState.Blocked)
+                assertNull(h.settings.settings.value.m5Binding)
+                assertEquals(local.accountId, h.settings.settings.value.portableAccountId)
+                assertEquals(local.fields, h.store.read()?.fields)
+                assertEquals(local.accountId, h.store.ownership()?.accountId)
+                assertTrue(h.store.hasUnsavedRecovery())
+            } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun settingsRegistrationRetainsTheProfileAndRecoveryAfterLateRejection() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            h.settings.update(NonSecretSettings(onboardingRevision = ONBOARDING_REVISION, pendingPublicId = "fixture_user"))
+            val password = "fixture7!".toCharArray()
+            try {
+                h.trust()
+                PortableAccountCrypto.create("fixture_user", password).use { other ->
+                    server.enqueue(json(h.challenge(other.document, "LOGIN")))
+                    assertFalse(h.runtime.registerProfile("fixture_user", password))
+                    assertEquals("PUBLIC_ID_UNAVAILABLE", h.runtime.state.value.error)
+                    assertNull(h.store.read())
+                }
+                h.acceptEnrollment(server, registrationFailure = "account_limit_reached")
+                assertFalse(h.runtime.registerProfile("fixture_user", password))
+                assertEquals("ACCOUNT_LIMIT_REACHED", h.runtime.state.value.error)
+                val account = requireNotNull(h.store.read())
+                assertEquals(account.accountId, h.settings.settings.value.portableAccountId)
+                assertEquals("fixture_user", h.settings.settings.value.pendingPublicId)
+                assertTrue(hasCompletedOnboarding(h.settings.settings.value))
+                assertTrue(h.runtime.state.value.recoveryUnsaved)
+                assertFalse(h.credentials.hasPortableAccountPendingEnrollment())
+                h.trust()
+                assertFalse(h.runtime.registerProfile("fixture_user", password))
+                h.acceptEnrollment(server, account)
+                assertTrue(h.runtime.connect("fixture_user", password, register = true))
+                assertEquals(account.accountId, h.settings.settings.value.activeUserId?.value)
             } finally { password.fill('\u0000') }
         }
     }
@@ -2275,7 +2648,9 @@ class PortableAccountRuntimeTest {
         var gate = FirstBindCeremonyGate()
         lateinit var pairing: ProfilePairingRuntime
         lateinit var runtime: PortableAccountRuntime
-        private val serverId = java.util.UUID.randomUUID().toString()
+        val serverId = java.util.UUID.randomUUID().toString()
+        var invitationExchange: (EnrollmentExchangeCommand) -> PairingNetworkResult<EnrollmentSession> =
+            { PairingNetworkResult.Failure("unused") }
         var completions = 0
         @Volatile var registrationChallenges = 0
         fun acceptEnrollment(server: MockWebServer, initialAccount: PortableAccountDocument? = null, loseFirstResponse: Boolean = false,
@@ -2408,6 +2783,15 @@ class PortableAccountRuntimeTest {
                 override suspend fun materialize(binding: ClientEventBinding, localChangeId: LocalId, eventId: LocalId, materializedAtMs: Long): LocalId = error("unexpected materialization")
             }), "Fixture phone", {}, allowUnsafeDevelopmentHttp = true, firstBindGate = gate,
         )
+        fun phoneRecipient() = SelfPairingRecipientRuntime(
+            credentials, keys, OkHttpSelfPairingTransport({ _, _ -> error("unexpected source") }, allowDevelopmentHttp = true),
+            discovery, ProfilePairingSelfBindingCommitter(pairing, discovery, settings, credentials, keys),
+            ActiveProfileGate { settings.settings.value.activeServerProfileId != null },
+            gate, "Fixture phone", "fixture-1", allowDevelopmentHttp = true,
+            onDurableBinding = { intent ->
+                completePhoneOnboarding(settings, intent) { error("onboarding already completed") }
+            },
+        )
         fun alternateServer() = DiscoveryDocument(
             TrustedServerIdentity(java.util.UUID.randomUUID().toString(), 1, hash(keys.spki)), "New server",
             "https://api.new.example", "https://music.new.example", setOf(1), Instant.now().plusSeconds(300), keys.spki.copyOf(),
@@ -2425,7 +2809,7 @@ class PortableAccountRuntimeTest {
                         requireNotNull(it.expectedDeviceId), 1, 1, System.currentTimeMillis() + 300_000, emptySet()),
                         "fixture".toByteArray(), "1".repeat(64)))
                 }
-            override suspend fun exchange(request: EnrollmentExchangeCommand) = PairingNetworkResult.Failure("unused")
+            override suspend fun exchange(request: EnrollmentExchangeCommand) = invitationExchange(request)
             override suspend fun createInvitation(profileId: ServerProfileId, operationId: String, expiresInSeconds: Int) = PairingNetworkResult.Failure("unused")
             override suspend fun cancelInvitation(profileId: ServerProfileId, invitationId: String, operationId: String) = PairingNetworkResult.Failure("unused")
             override suspend fun rotate(request: SessionRotationCommand) = PairingNetworkResult.Failure("unused")

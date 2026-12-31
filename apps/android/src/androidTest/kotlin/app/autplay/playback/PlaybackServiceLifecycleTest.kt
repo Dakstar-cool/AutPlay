@@ -18,6 +18,8 @@ import androidx.room3.useWriterConnection
 import androidx.room3.withWriteTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.work.WorkManager
+import androidx.work.await
 import app.autplay.AutPlayRuntime
 import app.autplay.OfflineCoreDetailState
 import app.autplay.application.artist.RoomArtistCatalogPort
@@ -37,6 +39,10 @@ import app.autplay.playback.presentation.PlaybackControlGate
 import app.autplay.playback.presentation.PlaybackPresentationAdapter
 import app.autplay.ui.core.DetailKind
 import app.autplay.ui.core.DetailTarget
+import app.autplay.work.DeferredWorkKind
+import app.autplay.work.DeferredWorkRequest
+import app.autplay.work.DeferredWorkSubject
+import app.autplay.work.uniqueName
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -1239,8 +1245,25 @@ class PlaybackServiceLifecycleTest {
             stop()
             PlaybackShutdownPersistence.awaitPending()
             original?.let { settings.update(it) }
-            if (server != null) AndroidKeystoreCredentialStore(context).clear(profile)
+            if (server != null) {
+                AndroidKeystoreCredentialStore(context).clear(profile)
+                val work = DeferredWorkRequest(DeferredWorkKind.SYNC, DeferredWorkSubject.Device(binding().deviceId), profile)
+                WorkManager.getInstance(context).cancelUniqueWork(work.uniqueName()).await()
+            }
             database.useWriterConnection { connection ->
+                if (server != null) {
+                    for (table in listOf("offline_journal_event", "sync_runtime_status", "sync_bootstrap_state", "sync_cursor")) {
+                        connection.usePrepared("DELETE FROM $table WHERE server_profile_id = ?") {
+                            it.bindText(1, profile.value)
+                            it.step()
+                        }
+                    }
+                    connection.usePrepared("DELETE FROM journal_lineage WHERE device_id = ? AND user_id = ?") {
+                        it.bindText(1, binding().deviceId.value)
+                        it.bindText(2, binding().userId.value)
+                        it.step()
+                    }
+                }
                 for (snapshot in snapshots) connection.usePrepared("DELETE FROM queue_snapshot WHERE queue_snapshot_id = ?") { it.bindText(1, snapshot); it.step() }
                 for (track in tracks) {
                     connection.usePrepared("DELETE FROM local_mutation_outbox WHERE aggregate_local_id = ?") { it.bindText(1, track); it.step() }

@@ -93,8 +93,19 @@ class SelfPairingSourceRuntime(
         val pending = store.read(ROLE) ?: return@operation
         if (pending.text("stage") != "READY") return@operation
         val binding = authority(pending)
-        val response = transport.source(binding.identity, binding.profile, "status", pending.text("ceremony_id"))
+        val response = readStatus(pending, binding) ?: return@operation
         publish(pending, binding, response)
+    }
+
+    private suspend fun readStatus(pending: JsonObject, binding: SelfPairingSourceBinding): JsonObject? = try {
+        transport.source(binding.identity, binding.profile, "status", pending.text("ceremony_id"))
+    } catch (failure: SelfPairingRemoteFailure) {
+        // Sona stops serving unexchanged ceremonies a day after the signed-in source
+        // received the QR expiry. Never discard an unresolved decision or a gateway failure.
+        if (!failure.statusDenied || pending.text("stage") != "READY" ||
+            pending.instant("expires_at").plusSeconds(86_400).isAfter(now())) throw failure
+        mutable.value = SelfPairingSourceState.ExpiredStart
+        null
     }
 
     suspend fun decide(action: String, comparisonCode: String? = null) = operation {
@@ -151,7 +162,10 @@ class SelfPairingSourceRuntime(
         val kind = when (stage) { "START_PENDING" -> if (staleStart) "status" else "start"; "DECISION_PENDING" -> if (staleDecision) "status" else "decision"; "READY" -> "status"; else -> error("SELF_PAIRING_PENDING_INVALID") }
         val body = if (kind == "status") null else Base64.getDecoder().decode(pending.text(if (kind == "start") "start_request_b64" else "decision_request_b64"))
         mutable.value = SelfPairingSourceState.Working
-        val response = try { transport.source(binding.identity, binding.profile, kind, pending.text("ceremony_id"), body) }
+        val response = try {
+            if (kind == "status") readStatus(pending, binding) ?: return
+            else transport.source(binding.identity, binding.profile, kind, pending.text("ceremony_id"), body)
+        }
         catch (failure: SelfPairingRemoteFailure) {
             if (staleStart && failure.code == "self_pairing_unavailable" && !requestedAt.plusSeconds(1020).isAfter(now())) {
                 // No QR was shown before READY. Even an accepted start has reached its fixed TTL.

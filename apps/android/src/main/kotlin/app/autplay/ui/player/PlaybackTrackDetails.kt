@@ -5,6 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.Interaction
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -27,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,16 +37,20 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -58,6 +65,7 @@ import app.autplay.ui.AutPlayTokens
 import app.autplay.ui.formatDuration
 import app.autplay.ui.rememberPlaybackArtistPortrait
 import app.autplay.ui.rememberInterfaceAnimationsEnabled
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
@@ -171,6 +179,7 @@ internal fun PlaybackTimeline(
     onSeekUpdate: (Long) -> Unit = {},
     accent: Color = MaterialTheme.colorScheme.primary,
     onSeekCancel: () -> Unit = {},
+    buffering: Boolean = false,
     onSeekCommit: (Long) -> Unit,
 ) {
     if (state.audioMissing) return
@@ -188,7 +197,8 @@ internal fun PlaybackTimeline(
         return
     }
     val canSeek = state.canSeek
-    val input = remember(state.mediaId, duration, canSeek, onSeekCancel) { TimelineSlider(onCancel = onSeekCancel) }
+    val cancelSeek by rememberUpdatedState(onSeekCancel)
+    val input = remember(state.mediaId, duration, canSeek) { TimelineSlider { cancelSeek() } }
     LifecycleStartEffect(input) {
         onStopOrDispose { input.cancel() }
     }
@@ -204,8 +214,7 @@ internal fun PlaybackTimeline(
     val remaining = colors.outline.copy(alpha = .55f)
     val thumbDiameter = 12.dp
     Column(Modifier.fillMaxWidth()) {
-        // Remove the old pointer target even when the next track has the same duration.
-        key(input) {
+        Box {
             Slider(
                 value = displayed.toFloat(),
                 interactionSource = input,
@@ -246,12 +255,77 @@ internal fun PlaybackTimeline(
                     stateDescription = accessibilityState
                 },
             )
+            // Material keeps keyboard focus, range semantics and accessibility adjustment.
+            // A single touch owner maps absolute positions on the rail, including fast swipes.
+            if (canSeek) {
+                Spacer(Modifier.matchParentSize().timelineTouches(
+                    input, duration, thumbDiameter, onSeekBegin, onSeekUpdate, onSeekCommit,
+                ))
+            }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(formatDuration(displayed), style = MaterialTheme.typography.labelMedium, color = colors.onSurface)
+            if (buffering) {
+                Text(stringResource(R.string.player_buffering),
+                    modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.labelMedium, color = AutPlayTokens.colors.mutedText,
+                    textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             Text(formatDuration(duration), style = MaterialTheme.typography.labelMedium, color = AutPlayTokens.colors.mutedText)
         }
     }
+}
+
+@Composable
+private fun Modifier.timelineTouches(
+    input: TimelineSlider,
+    duration: Long,
+    thumbDiameter: androidx.compose.ui.unit.Dp,
+    onBegin: (Long) -> Unit,
+    onUpdate: (Long) -> Unit,
+    onCommit: (Long) -> Unit,
+): Modifier {
+    val begin by rememberUpdatedState(onBegin)
+    val update by rememberUpdatedState(onUpdate)
+    val commit by rememberUpdatedState(onCommit)
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    // Playback ticks replace the callbacks, but only a new timeline invalidates the pointer.
+    return pointerInput(input, rtl) {
+        val inset = thumbDiameter.roundToPx() / 2f
+        fun target(x: Float) = timelinePosition(x, size.width, inset, duration, rtl)
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            var dragging = false
+            try {
+                input.move(target(down.position.x), begin, update)
+                while (input.preview != null) {
+                    val change = awaitPointerEvent().changes.singleOrNull() ?: break
+                    if (change.id != down.id || change.isConsumed) break
+                    val delta = change.position - down.position
+                    if (!dragging) {
+                        if (abs(delta.y) > viewConfiguration.touchSlop && abs(delta.y) > abs(delta.x)) break
+                        dragging = abs(delta.x) > viewConfiguration.touchSlop
+                    }
+                    if (dragging || !change.pressed) {
+                        change.consume()
+                        val position = target(change.position.x)
+                        if (position != input.preview) input.move(position, begin, update)
+                    }
+                    if (!change.pressed) {
+                        input.finish(commit)
+                        break
+                    }
+                }
+            } finally {
+                input.cancel()
+            }
+        }
+    }
+}
+
+internal fun timelinePosition(x: Float, width: Int, inset: Float, duration: Long, rtl: Boolean): Long {
+    val fraction = ((x - inset) / (width - 2 * inset).coerceAtLeast(1f)).coerceIn(0f, 1f)
+    return ((if (rtl) 1f - fraction else fraction) * duration).toLong().coerceIn(0, duration)
 }
 
 internal class TimelineSlider(

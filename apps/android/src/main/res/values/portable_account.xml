@@ -1,5 +1,5 @@
 <resources>
-    <string name="account_statistics_description">Account listening history from all connected devices. Refreshes when you open your profile or tap Refresh.</string>
+    <string name="account_statistics_description">All devices</string>
     <string name="portable_account_title">Account</string>
     <string name="portable_account_summary">Create or recover an account</string>
     <string name="portable_account_login">Username</string>
@@ -26,5 +26,16 @@
     <string name="portable_account_transition_unavailable">This server uses a key missing from this recovery history. Use the recovery file that includes that key; an already revoked key cannot regain server access.</string>
     <string name="portable_account_expired">The previous connection expired and was released. Select and trust the server, then sign in again.</string>
     <string name="portable_account_pending">The connection is still unconfirmed. Retry when the server is available. You don’t need to enter the address again.</string>
-    <string name="portable_account_operation_failed">Account operation could not be completed. Check your username, password and server connection. An account with a different identity cannot be linked.</string>
+    <string name="portable_account_operation_failed">Could not complete the operation. Try again. If the problem persists, check your account settings.</string>
+    <string name="account_link_saved">Enter the password for @%1$s on this phone. Sona will register this profile if it is new to this server.</string>
+    <string name="account_register_profile">Create a password for @%1$s on this phone. If the connection is interrupted, the profile stays on this phone.</string>
+    <string name="account_link_conflict">Another account uses this username on this Sona server. Your data is still on this phone. Cancel the connection and choose your own server or keep listening offline.</string>
+    <string name="account_show_alternatives">Invitation or administrator approval</string>
+    <string name="account_back_to_password">Cancel the request and use a password</string>
+    <string name="account_server_address_help">Enter the Sona address or tap the QR icon to scan the server code. Ask the server owner for the address or code.</string>
+    <string name="account_register_help">Choose a username and a password of at least 8 characters. Use them to sign in on another phone.</string>
+    <string name="account_login_help">Enter the username and password for your account on this server.</string>
+    <string name="account_register_direct">Register on Sona</string>
+    <string name="account_registration_detail">Create an account using the server address or QR code</string>
+    <string name="account_source_qr_expired">The QR code has expired. If you approved the connection, check My devices.</string>
 </resources>

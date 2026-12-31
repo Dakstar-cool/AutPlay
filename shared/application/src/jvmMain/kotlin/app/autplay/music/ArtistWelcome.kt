@@ -20,7 +20,12 @@ data class ArtistWelcomeStatus(
     }
 }
 
-data class WelcomeArtist(val id: String, val name: String, val track: String) {
+data class WelcomeArtist(
+    val id: String,
+    val name: String,
+    val track: String,
+    val artistMbid: String? = null,
+) {
     companion object {
         fun browse(parent: String?, query: String, seen: List<String>) = buildJsonObject {
             parent?.let { put("parent", it) }
@@ -36,7 +41,7 @@ data class WelcomeArtist(val id: String, val name: String, val track: String) {
         fun decode(page: JsonObject): List<WelcomeArtist> = page.getValue("artists").jsonArray.map {
             val row = it.jsonObject
             WelcomeArtist(row.getValue("id").jsonPrimitive.content, row.getValue("name").jsonPrimitive.content,
-                row.getValue("track").jsonPrimitive.content)
+                row.getValue("track").jsonPrimitive.content, row["artist_mbid"]?.jsonPrimitive?.contentOrNull)
         }
     }
 }

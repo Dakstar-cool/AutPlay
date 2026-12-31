@@ -29,6 +29,8 @@
     <string name="admission_connecting_device">Подключаем одобренное устройство…</string>
     <string name="admission_connected">Подключено</string>
     <string name="admission_retry">Повторить</string>
+    <string name="admission_discard_request">Забыть запрос на этом телефоне</string>
+    <string name="admission_cannot_resume">Продолжить подключение не удалось. Чтобы начать заново, забудьте запрос на этом телефоне.</string>
     <string name="admission_rejected">Запрос на подключение отклонён.</string>
     <string name="admission_blocked">Ключ этого устройства заблокирован.</string>
     <string name="admission_expired">Срок действия запроса на подключение истёк.</string>

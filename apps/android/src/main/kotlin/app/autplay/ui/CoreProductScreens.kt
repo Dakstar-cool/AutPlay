@@ -34,7 +34,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -1306,26 +1305,26 @@ private fun LibraryTrackCard(
         if (downloadsAvailable) app.autplay.ui.downloads.InlineTrackDownload(track.id, track.downloaded) { onDownload(track.id) }
         LibraryTrackLike(track, onLike)
         TrackActionsMenu(Modifier.testTag("library-actions-${track.id}")) { dismiss ->
-            DropdownMenuItem(
+            AutPlayDropdownMenuItem(
                 text = { Text(stringResource(R.string.queue_play_next)) },
                 onClick = { dismiss(); onPlayNext(track.id) },
             )
-            DropdownMenuItem(
+            AutPlayDropdownMenuItem(
                 text = { Text(stringResource(R.string.queue_add_to_end)) },
                 onClick = { dismiss(); onAddToQueue(track.id) },
             )
-            DropdownMenuItem(
+            AutPlayDropdownMenuItem(
                 text = { Text(stringResource(R.string.playlist_add_selected)) },
                 onClick = { dismiss(); onAddToPlaylist(track.id) },
             )
             if (track.permissionRevoked) {
-                DropdownMenuItem(
+                AutPlayDropdownMenuItem(
                     text = { Text(stringResource(R.string.action_choose_folder_again)) },
                     onClick = { dismiss(); onRepairAccess() },
                 )
             }
             if (track.canRemove) {
-                DropdownMenuItem(
+                AutPlayDropdownMenuItem(
                     text = { Text(stringResource(R.string.action_remove)) },
                     onClick = { dismiss(); onRemoveOrRestore(track.id) },
                 )

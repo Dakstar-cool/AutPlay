@@ -7,6 +7,10 @@
     <string name="account_sync_trust_error">Подлинность сервера не подтверждена</string>
     <string name="account_sync_enqueue_failed">Не удалось запустить синхронизацию. Нажмите, чтобы повторить.</string>
     <string name="account_sync_running">Синхронизируем…</string>
+    <string name="account_sync_both">Обновляем медиатеку и данные аккаунта…</string>
+    <string name="account_sync_server_retry">Сервер не отвечает. Повторим автоматически. Музыка на устройстве доступна.</string>
+    <string name="account_sync_stalled">Сервер не передал следующую часть медиатеки. Повторите синхронизацию позже.</string>
+    <string name="account_sync_journal_mismatch">Синхронизация приостановлена. Изменения сохранены на телефоне. Попросите владельца Sona проверить привязку этого устройства, затем нажмите «Синхронизация» для повтора.</string>
     <string name="account_sync_queued">В очереди</string>
     <string name="account_sync_waiting_network">Ждём сеть. Продолжим автоматически.</string>
     <string name="account_sync_permission">Недостаточно прав для синхронизации.</string>

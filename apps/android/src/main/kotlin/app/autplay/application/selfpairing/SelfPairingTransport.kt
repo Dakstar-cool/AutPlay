@@ -15,7 +15,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
 /** Never includes response bodies, origins, headers or bearer material in exception text. */
-class SelfPairingRemoteFailure(val code: String, val retryAfterSeconds: Int? = null) :
+class SelfPairingRemoteFailure(val code: String, val retryAfterSeconds: Int? = null,
+    val statusDenied: Boolean = false) :
     IllegalStateException(code)
 
 interface SelfPairingTransport {
@@ -72,7 +73,7 @@ class OkHttpSelfPairingTransport(
                     409 -> "self_pairing_conflict"
                     else -> "self_pairing_unavailable"
                 }
-                if (response.code == 409 || response.code == 503) {
+                if (response.code == 403 || response.code == 409 || response.code == 503) {
                     val source = response.body.source()
                     if (!source.request(4097)) {
                         val raw = source.readByteArray()
@@ -85,6 +86,10 @@ class OkHttpSelfPairingTransport(
                                 ?: document?.let {
                                     runCatching { it.text("error_code") }.getOrNull()
                                 }
+                            if (response.code == 403 && candidate == "self_pairing_unavailable" &&
+                                access != null && body == null && response.cacheControl.noStore) {
+                                throw SelfPairingRemoteFailure(candidate, statusDenied = true)
+                            }
                             if (response.code == 503 && candidate == "capability_missing") code = candidate
                             if (response.code == 409 && candidate in setOf("self_pairing_revision_conflict",
                                     "operation_conflict", "account_device_limit_reached", "self_pairing_key_already_bound")) {

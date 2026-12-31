@@ -40,6 +40,7 @@ import app.autplay.ui.ServerFeaturesUiState
 import app.autplay.ui.UiDestination
 import app.autplay.ui.profilepairing.ProfilePairingActions
 import app.autplay.ui.profilepairing.ProfilePairingUiState
+import app.autplay.ui.settings.settingsPageMotion
 import app.autplay.application.social.SocialRuntimeState
 import app.autplay.application.statistics.OwnerProfileStatisticsState
 import app.autplay.ui.social.SocialActions
@@ -129,8 +130,11 @@ private fun SyncAttemptStatus(
         status.sessionRequired -> R.string.sync_failure_session
         status.accessDenied -> R.string.account_sync_permission
         status.trustError -> R.string.account_sync_untrusted
+        status.journalMismatch -> R.string.account_sync_journal_mismatch
         status.work == SyncWorkState.RETRY && !status.networkAvailable -> R.string.account_sync_waiting_network
+        status.work == SyncWorkState.RETRY && status.serverUnavailable -> R.string.account_sync_server_retry
         status.work == SyncWorkState.RETRY -> R.string.account_sync_retry
+        status.lastErrorCode == "SYNC_PAGE_STALLED" -> R.string.account_sync_stalled
         status.timedOut || status.lastErrorCode == "NETWORK_INTERRUPTED" -> R.string.account_sync_delay
         status.serverUnavailable -> R.string.sync_failure_network
         status.lastErrorCode == "UPGRADE_REQUIRED" -> R.string.sync_failure_upgrade
@@ -144,7 +148,7 @@ private fun SyncAttemptStatus(
     result?.let { Text(stringResource(it)) }
     status.accountWork.accountTransferMessage()?.let { Text(stringResource(it)) }
     Button(onClick = retry, enabled = enabled) { Text(stringResource(R.string.sync_retry)) }
-    Button(onClick = repair, enabled = enabled && status.networkAvailable) {
+    Button(onClick = repair, enabled = enabled && status.networkAvailable && !status.journalMismatch) {
         Text(stringResource(R.string.sync_repair_queue))
     }
 }
@@ -155,12 +159,17 @@ internal fun LegacySecondaryRouteRenderer(
     actions: LegacySecondaryRouteActions,
     contentPadding: PaddingValues,
 ) {
-    val scroll = androidx.compose.runtime.key(state.destination.route) { rememberScrollState() }
+    val accountPages = app.autplay.ui.profilepairing.LocalAccountNavigationHost.current
+        .takeIf { state.destination == UiDestination.SettingsAccount }
+    val scroll = accountPages?.scroll ?: androidx.compose.runtime.key(state.destination.route) { rememberScrollState() }
+    val settingsPage = state.destination.isSettingsDestination || state.destination == UiDestination.Profile
+    val motion = if (settingsPage) Modifier.settingsPageMotion(state.destination) else Modifier
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(contentPadding)
-            .verticalScroll(scroll)
+            .then(motion)
+            .then(if (state.destination == UiDestination.SettingsExclusions) Modifier else Modifier.verticalScroll(scroll))
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {

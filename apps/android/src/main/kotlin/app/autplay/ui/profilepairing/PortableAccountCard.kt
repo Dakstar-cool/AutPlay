@@ -30,8 +30,8 @@ import app.autplay.application.portableaccount.ProfileLoadFailure
 import app.autplay.validRestorePassword
 import app.autplay.application.social.normalizeSocialPublicId
 import app.autplay.ui.AccountPasswordField
+import app.autplay.ui.AccountEntryModes
 import app.autplay.ui.AutPlayIcon
-import app.autplay.ui.PreferenceSection
 import app.autplay.ui.SecureAccountWindow
 import kotlinx.coroutines.launch
 
@@ -56,7 +56,26 @@ internal data class PortableAccountActions(
     val openRestore: (() -> Unit)? = null,
     val openRecoveryCode: (() -> Unit)? = null,
     val refreshProfile: () -> Unit = {},
+    val registerNew: suspend (String, CharArray) -> Boolean = { _, password -> password.fill('\u0000'); false },
+    val registerProfile: suspend (String, CharArray) -> Boolean = { _, password -> password.fill('\u0000'); false },
 )
+
+internal fun accountCardError(code: String?, localAccount: Boolean, pending: Boolean): Int? = when (code) {
+    "ACCOUNT_CHALLENGE_EXPIRED", "ACCOUNT_RECEIPT_EXPIRED" -> R.string.portable_account_expired
+    "ACCOUNT_DEVICE_LIMIT_REACHED" -> R.string.self_pairing_limit
+    "ACCOUNT_RECOVERY_HISTORY_FULL" -> R.string.portable_account_history_full
+    "ACCOUNT_ROOT_TRANSITION_UNAVAILABLE" -> R.string.portable_account_transition_unavailable
+    "ACCOUNT_IDENTITY_CONFLICT", "ACCOUNT_ALREADY_EXISTS", "PUBLIC_ID_UNAVAILABLE" ->
+        if (localAccount) R.string.account_link_conflict else R.string.onboarding_id_taken
+    "ACCOUNT_SAVED_PASSWORD_INVALID", "ACCOUNT_AUTHENTICATION_FAILED" ->
+        if (localAccount) R.string.account_offline_password_invalid else R.string.account_sign_in_check_credentials
+    "ACCOUNT_LIMIT_REACHED" -> R.string.onboarding_account_limit
+    "REGISTRATION_CLOSED" -> R.string.onboarding_registration_closed
+    "FIRST_BIND_CEREMONY_BUSY" -> R.string.self_pairing_busy
+    "ACCOUNT_SERVER_IDENTITY_CHANGED" -> R.string.admission_identity_changed
+    "ACCOUNT_SERVER_UNAVAILABLE", "SERVER_UNAVAILABLE" -> if (pending) null else R.string.settings_account_check_network
+    else -> if (pending) null else R.string.portable_account_operation_failed
+}
 
 @Composable
 internal fun PortableAccountCard(
@@ -68,28 +87,37 @@ internal fun PortableAccountCard(
     signOutPending: Boolean = false,
     endSession: (suspend (String, CharArray) -> Boolean)? = null,
     showLoginInSummary: Boolean = true,
+    admissionInProgress: Boolean = false,
+    serverOrigin: String? = null,
 ) {
     val status = state.status
+    var failed by remember(serverOrigin, admissionInProgress) { mutableStateOf(false) }
     // The sign-out and server change dialogs own these failures and retries.
     val cardError = status.error?.takeUnless {
         it == "ACCOUNT_SERVER_LOGOUT_UNCONFIRMED" || it == "ACCOUNT_SERVER_PREVIEW_EXPIRED" ||
             it == "ACCOUNT_PREVIOUS_SERVER_UNAVAILABLE" || it == "ACCOUNT_DEFERRED_LOGOUT_UNAVAILABLE" ||
-            it == "ACCOUNT_SIGN_OUT_SERVER_UNAVAILABLE"
+            it == "ACCOUNT_SIGN_OUT_SERVER_UNAVAILABLE" ||
+            (it == "ACCOUNT_AUTHENTICATION_FAILED" && state.bound && !failed && !status.pendingEnrollment)
     }
     val scope = rememberCoroutineScope()
     val knownLogin = status.publicId ?: status.serverPublicId
     var login by remember(knownLogin, state.suggestedId) { mutableStateOf(knownLogin ?: state.suggestedId.orEmpty()) }
-    var password by remember { mutableStateOf("") }
-    var repeated by remember { mutableStateOf("") }
+    var password by remember(serverOrigin, knownLogin, admissionInProgress) { mutableStateOf("") }
+    var repeated by remember(serverOrigin, knownLogin, admissionInProgress) { mutableStateOf("") }
     var working by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
+    var dismissedError by remember(cardError, serverOrigin) { mutableStateOf(false) }
     var exportedCode by remember(status.recoveryUnsaved) { mutableStateOf("") }
     var showSignOut by remember(state.bound, status.publicId, serverAccountLabel, endSession != null, signOutOrigin) {
         mutableStateOf(false)
     }
     val hasAccount = status.publicId != null
     val setupServerPassword = state.bound && status.serverPublicId != null && !status.serverCopyReady
-    val needsPassword = setupServerPassword || !state.bound && (!hasAccount || state.trustedServer)
+    val needsPassword = !admissionInProgress &&
+        (setupServerPassword || !state.bound && (!hasAccount || state.trustedServer))
+    val serverForm = !state.bound && state.trustedServer
+    var signingIn by remember(serverOrigin, knownLogin, state.suggestedId) { mutableStateOf(true) }
+    val confirmPassword = !hasAccount && (!serverForm || !signingIn)
+    val profileLogin = state.suggestedId?.takeIf { serverForm && confirmPassword }
     if (showSignOut) AccountSignOutDialog(
         bound = state.bound,
         publicId = status.publicId,
@@ -106,7 +134,8 @@ internal fun PortableAccountCard(
     if (state.bound && !status.pendingEnrollment && status.profileFailure != null) {
         ProfileLoadWarning(status.profileFailure, status.refreshing, status.busy, actions.refreshProfile)
     }
-    PreferenceSection(
+    AccountSection(
+        page = AccountPage.Account,
         title = stringResource(R.string.portable_account_title),
         icon = AutPlayIcon.Profile,
         summary = when {
@@ -115,18 +144,12 @@ internal fun PortableAccountCard(
             setupServerPassword -> stringResource(R.string.account_setup_sign_in)
             !showLoginInSummary -> null
             knownLogin != null -> "@$knownLogin"
-            state.bound -> serverAccountLabel ?: stringResource(R.string.profile_connection_connected)
+            state.bound -> serverAccountLabel ?: stringResource(R.string.settings_account_linked)
             !state.trustedServer -> stringResource(R.string.portable_account_summary)
             else -> null
         },
-        initiallyExpanded = status.recoveryUnsaved || !compact && (!hasAccount || state.trustedServer),
-        forceExpanded = status.pendingEnrollment || working || status.busy ||
+        inline = status.recoveryUnsaved || !compact || status.pendingEnrollment || working ||
             needsPassword && (setupServerPassword || state.trustedServer) || failed || cardError != null,
-        onCollapse = {
-            password = ""
-            repeated = ""
-            exportedCode = ""
-        },
     ) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (status.recoveryUnsaved && !status.pendingEnrollment) {
@@ -167,37 +190,78 @@ internal fun PortableAccountCard(
                     modifier = buttonSize) { Text(stringResource(R.string.profile_retry)) }
             } else if (needsPassword) {
                 if (setupServerPassword) Text(stringResource(R.string.account_setup_sign_in_hint))
+                if (serverForm && serverOrigin != null) {
+                    Text(stringResource(R.string.account_start_account_server, serverOrigin))
+                }
+                if (serverForm && hasAccount) {
+                    Text(stringResource(R.string.account_link_saved, login))
+                } else if (serverForm) {
+                    AccountEntryModes(signingIn, enabled = !working && !status.busy) { next ->
+                        if (next != signingIn) {
+                            password = ""; repeated = ""; failed = false; dismissedError = true
+                            signingIn = next
+                        }
+                    }
+                    if (profileLogin != null) Text(stringResource(R.string.account_register_profile, profileLogin))
+                }
                 if (showLoginInSummary || !setupServerPassword) OutlinedTextField(
-                    value = login, onValueChange = { login = it.take(24) }, enabled = !working && knownLogin == null,
+                    value = profileLogin ?: login, onValueChange = { login = it.take(64); failed = false; dismissedError = true },
+                    enabled = !working && knownLogin == null && profileLogin == null,
                     label = { Text(stringResource(R.string.portable_account_login)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                AccountPasswordField(value = password, onValueChange = { password = it },
+                val validLogin = normalizeSocialPublicId(profileLogin ?: login) != null
+                if (login.isNotEmpty() && !validLogin) Text(stringResource(R.string.account_start_id_rules),
+                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                AccountPasswordField(value = password, onValueChange = { password = it; failed = false; dismissedError = true },
                     label = R.string.portable_account_password, enabled = !working, modifier = Modifier.fillMaxWidth())
-                if (!hasAccount) {
+                if (confirmPassword) {
                     if (password.isNotEmpty() && !validRestorePassword(password)) {
                         Text(stringResource(R.string.portable_account_password_rules), style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error)
                     }
                     AccountPasswordField(value = repeated, onValueChange = { repeated = it },
                         label = R.string.portable_account_password_repeat, enabled = !working, modifier = Modifier.fillMaxWidth())
+                    if (repeated.isNotEmpty() && password != repeated) Text(stringResource(R.string.onboarding_password_mismatch),
+                        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
-                fun submit(connect: Boolean, register: Boolean) {
+                fun submit() {
+                    if (working || status.busy || status.refreshing) return
+                    val id = normalizeSocialPublicId(profileLogin ?: login) ?: return
                     val material = password.toCharArray()
-                    password = ""; repeated = ""; working = true; failed = false
+                    password = ""; repeated = ""; working = true; failed = false; dismissedError = false
                     scope.launch {
-                        try { failed = !(if (connect) actions.connect(login, material, register) else actions.create(login, material)) }
+                        try {
+                            val done = when {
+                                !serverForm -> actions.create(id, material)
+                                profileLogin != null -> actions.registerProfile(id, material)
+                                confirmPassword -> actions.registerNew(id, material)
+                                else -> actions.connect(id, material, hasAccount)
+                            }
+                            failed = !done
+                        }
                         finally { material.fill('\u0000'); working = false }
                     }
                 }
-                if (!hasAccount || state.bound) Button(modifier = buttonSize, enabled = !working && !status.busy && normalizeSocialPublicId(login) != null &&
-                    (hasAccount || password == repeated && validRestorePassword(password)), onClick = { submit(false, false) }) {
-                    Text(stringResource(if (setupServerPassword) R.string.account_setup_sign_in else R.string.portable_account_create))
+                Button(modifier = buttonSize, enabled = !working && !status.busy && !status.refreshing && validLogin &&
+                    password.isNotEmpty() && (!confirmPassword || password == repeated && validRestorePassword(password)),
+                    onClick = ::submit) {
+                    Text(stringResource(when {
+                        working || status.busy -> R.string.onboarding_saving
+                        setupServerPassword -> R.string.account_setup_sign_in
+                        !serverForm -> R.string.portable_account_create
+                        hasAccount -> R.string.portable_account_connect
+                        confirmPassword -> R.string.onboarding_create_on_server
+                        else -> R.string.portable_account_sign_in
+                    }))
                 }
-                if (!state.bound && state.trustedServer) Button(modifier = buttonSize, enabled = !working && !status.busy && normalizeSocialPublicId(login) != null && password.isNotEmpty(), onClick = { submit(true, hasAccount) }) {
-                    Text(stringResource(if (hasAccount) R.string.portable_account_connect else R.string.portable_account_sign_in))
-                }
+            }
+            if (!admissionInProgress && (failed || cardError != null && !dismissedError)) {
+                val message = accountCardError(cardError, hasAccount, status.pendingEnrollment)
+                if (message != null) Text(stringResource(message), color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
             if ((hasAccount || state.bound) && !status.pendingEnrollment) {
                 AccountSignOutButton(enabled = !working && !status.busy && !status.refreshing && !signOutPending) {
+                    failed = false
                     showSignOut = true
                 }
                 actions.musicReset?.let { MusicResetControl(it, enabled = !working && !status.busy) }
@@ -209,16 +273,6 @@ internal fun PortableAccountCard(
                 }, enabled = !working && !status.busy && !status.refreshing && !signOutPending) {
                     Text(stringResource(R.string.portable_account_recover))
                 }
-            }
-            if (failed || cardError != null) {
-                val message = when (cardError) {
-                    "ACCOUNT_CHALLENGE_EXPIRED", "ACCOUNT_RECEIPT_EXPIRED" -> R.string.portable_account_expired
-                    "ACCOUNT_DEVICE_LIMIT_REACHED" -> R.string.self_pairing_limit
-                    "ACCOUNT_RECOVERY_HISTORY_FULL" -> R.string.portable_account_history_full
-                    "ACCOUNT_ROOT_TRANSITION_UNAVAILABLE" -> R.string.portable_account_transition_unavailable
-                    else -> if (status.pendingEnrollment) null else R.string.portable_account_operation_failed
-                }
-                if (message != null) Text(stringResource(message), color = MaterialTheme.colorScheme.error)
             }
         }
     }

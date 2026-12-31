@@ -3,6 +3,8 @@ package app.autplay.application.playback
 import androidx.room3.withWriteTransaction
 import app.autplay.application.library.CoreProductRepository
 import app.autplay.application.library.LibraryVerticalSliceRepository
+import app.autplay.application.library.LocalSliceErrorCode
+import app.autplay.application.library.LocalSliceException
 import app.autplay.application.library.SliceMutationResult
 import app.autplay.application.recommendation.AlbumWave
 import app.autplay.application.recommendation.OfflineRecommendationRepository
@@ -22,6 +24,7 @@ import app.autplay.data.local.dao.WaveRecordingRow
 import app.autplay.data.local.entity.QueueEntryEntity
 import app.autplay.data.local.entity.QueueSnapshotEntity
 import app.autplay.domain.LocalId
+import app.autplay.playback.FinalizedListeningEvent
 import app.autplay.playback.LogicalListeningCheckpoint
 import app.autplay.playback.LogicalListeningSession
 import app.autplay.playback.PlaybackQueueEntry
@@ -476,6 +479,10 @@ class PlaybackPersistenceRepository(
             if (expectedSnapshotId != null && candidate?.queueSnapshotId != snapshot.queueSnapshotId) return@withWriteTransaction null
             val entry = requireNotNull(candidate) { "QUEUE_ENTRY_NOT_FOUND" }
             require(entry.queueSnapshotId == snapshot.queueSnapshotId)
+            // A re-pair or local import can leave a playable item in a different namespace.
+            // Never open a listening event for a track the session owner cannot journal.
+            val track = ownedTrack(entry.localUserTrackRefId, ownerBinding?.serverProfileId)
+                ?: return@withWriteTransaction null
             val attribution = entry.recommendationAttributionJson?.let { Json.parseToJsonElement(it).jsonObject }
             if (attribution?.get("surface")?.jsonPrimitive?.content == "personal_wave") {
                 if (ownerBinding == null || ownerBinding.serverProfileId != snapshot.serverProfileId) {
@@ -487,8 +494,7 @@ class PlaybackPersistenceRepository(
                     ServerProfileId(ownerBinding.serverProfileId), LocalId(cursor.journalEpoch))
                 val wave = PersonalWaveSession.forListening(snapshot.sourceContextId, binding) ?: return@withWriteTransaction null
                 check(attribution.getValue("presentation_id").jsonPrimitive.content == wave.id.value)
-                val track = database.libraryDao().trackRef(entry.localUserTrackRefId)
-                if (track == null || track.deletedAtMs != null || track.serverProfileId != ownerBinding.serverProfileId ||
+                if (track.deletedAtMs != null ||
                     track.serverRecordingId != attribution.getValue("recording_id").jsonPrimitive.content) {
                     return@withWriteTransaction null
                 }
@@ -547,6 +553,12 @@ class PlaybackPersistenceRepository(
             snapshot.activeSessionServerProfileId,
         )
         require(ownerValues.all { it == null } || ownerValues.all { it != null }) { "PLAYBACK_SESSION_OWNER_INCOMPLETE" }
+        if (ownedTrack(entry.localUserTrackRefId, snapshot.activeSessionServerProfileId) == null) {
+            // Retire only this stale marker. Keep the selection, position and any committed history.
+            database.queueDao().clearFinalizedSession(snapshot.queueSnapshotId, eventId, entryId,
+                snapshot.currentPositionMs, snapshot.updatedAtMs)
+            return null
+        }
         return LogicalListeningCheckpoint(
             listeningEventId = LocalId(eventId),
             queueEntryId = LocalId(entryId),
@@ -691,6 +703,10 @@ class PlaybackPersistenceRepository(
         snapshotId.value, entryId.value, positionMs.coerceAtLeast(0), shuffleMode, repeatMode, seed, nowMs,
     )
 
+    private suspend fun ownedTrack(trackId: String, profileId: String?) =
+        database.libraryDao().trackRef(trackId)?.takeIf { it.serverProfileId == (profileId ?: "legacy-unscoped") }
+
+    /** A null result means the track moved out of the captured owner's scope. */
     suspend fun finalizeSession(
         current: LogicalListeningCheckpoint,
         endPositionMs: Long,
@@ -698,7 +714,7 @@ class PlaybackPersistenceRepository(
         observedPlaybackDeltaMs: Long,
         nowMs: Long,
         transitionReason: String = "EXIT",
-    ): SliceMutationResult {
+    ): SliceMutationResult? {
         val (_, event) = LogicalListeningSession.finalizeOnce(
             current,
             endPositionMs,
@@ -707,19 +723,46 @@ class PlaybackPersistenceRepository(
         )
         val finalized = requireNotNull(event)
         val queueEntry = requireNotNull(database.queueDao().entry(finalized.queueEntryId.value))
+        val snapshot = requireNotNull(database.queueDao().snapshot(queueEntry.queueSnapshotId))
+        val result = try {
+            recordFinalizedListen(current, finalized, queueEntry, snapshot, nowMs, transitionReason)
+        } catch (error: LocalSliceException) {
+            // The track may have moved during playback. Do not retry under a different
+            // account or suppress a failure for an event that still belongs to this one.
+            if (error.code != LocalSliceErrorCode.NOT_FOUND ||
+                ownedTrack(finalized.trackRefId.value, current.ownerBinding?.serverProfileId) != null) throw error
+            null
+        }
+        database.queueDao().clearFinalizedSession(
+            snapshot.queueSnapshotId,
+            finalized.listeningEventId.value,
+            finalized.queueEntryId.value,
+            endPositionMs,
+            nowMs,
+        )
+        return result
+    }
+
+    private suspend fun recordFinalizedListen(
+        current: LogicalListeningCheckpoint,
+        finalized: FinalizedListeningEvent,
+        queueEntry: QueueEntryEntity,
+        snapshot: QueueSnapshotEntity,
+        nowMs: Long,
+        transitionReason: String,
+    ): SliceMutationResult {
         // UI queue sources are not wire origins. Normalize known presentation aliases
         // before creating the immutable listening event; preserve future unknown values.
         val origin = when (queueEntry.sourceOrigin) {
             "HOME", "LIBRARY" -> "ORGANIC"
             else -> queueEntry.sourceOrigin
         }
-        val snapshot = requireNotNull(database.queueDao().snapshot(queueEntry.queueSnapshotId))
         val activity = WaveActivities.localCategoryOf(WavePath.contextFor(snapshot.sourceContextId, queueEntry.wavePath))
             ?.takeIf { origin == "WAVE" || origin == "RECOMMENDED" }
         // The observed clock already stops when isPlaying becomes false. Keep one event and
         // never send the segment length as a song duration or a partial song as a skip.
         val moment = app.autplay.playback.MomentClip.decode(queueEntry.moment)
-        val result = history.recordListening(
+        return history.recordListening(
             momentRange = moment?.encode(),
             momentEnd = transitionReason.takeIf { moment != null },
             allowMomentReleaseActivity = moment != null && !snapshot.sessionExcludedFromTaste &&
@@ -748,14 +791,6 @@ class PlaybackPersistenceRepository(
                 queueEntry.sourceOrigin == "LIBRARY" && finalized.listeningEventId == favoriteListeningId(queueEntry.queueEntryId)
             },
         )
-        database.queueDao().clearFinalizedSession(
-            snapshot.queueSnapshotId,
-            finalized.listeningEventId.value,
-            finalized.queueEntryId.value,
-            endPositionMs,
-            nowMs,
-        )
-        return result
     }
 
     private suspend fun persistCheckpoint(

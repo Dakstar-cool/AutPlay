@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -138,7 +137,7 @@ fun DiscoveryAutomationPanel(
         }
         DropdownMenu(expanded = artistMenuOpen, onDismissRequest = { artistMenuOpen = false }) {
             localArtists.take(100).forEach { artist ->
-                DropdownMenuItem(
+                AutPlayDropdownMenuItem(
                     modifier = Modifier.testTag("discovery_artist_${artist.key.artistId.value}"),
                     text = { Text(artist.name) },
                     onClick = {

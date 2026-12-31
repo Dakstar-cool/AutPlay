@@ -4,19 +4,13 @@ import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -34,7 +28,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -60,29 +53,11 @@ internal fun ServerChangeControl(
     unreachable: Boolean = false,
 ) {
     var changing by remember(currentOrigin, login, unreachable) { mutableStateOf(false) }
-    if (unreachable) {
-        OutlinedButton(
-            onClick = { changing = true },
-            enabled = !busy,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        ) { Text(stringResource(R.string.server_change)) }
-    } else Box {
-        var expanded by remember(currentOrigin, login) { mutableStateOf(false) }
-        IconButton(
-            onClick = { expanded = true },
-            enabled = !busy,
-            modifier = Modifier.size(48.dp).testTag("account-server-menu"),
-        ) {
-            Icon(painterResource(R.drawable.ic_autplay_more_vertical), stringResource(R.string.account_server_actions))
-        }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.server_change)) },
-                enabled = !busy,
-                onClick = { expanded = false; changing = true },
-            )
-        }
-    }
+    OutlinedButton(
+        onClick = { changing = true },
+        enabled = !busy,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+    ) { Text(stringResource(R.string.server_change)) }
     if (changing) ServerChangeDialog(currentOrigin, login, error, actions, unreachable, busy) { changing = false }
 }
 

@@ -19,6 +19,7 @@ import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assert
@@ -101,7 +102,9 @@ class AdaptiveShellTest {
 
         composeRule.onNodeWithContentDescription(context.getString(R.string.nav_wave_rooms)).performClick()
         val navigationBounds = composeRule.onNodeWithTag("compact-navigation").getUnclippedBoundsInRoot()
-        assertEquals(61f, (navigationBounds.bottom - navigationBounds.top).value, 0.5f)
+        assertEquals(55f, (navigationBounds.bottom - navigationBounds.top).value, 0.5f)
+        composeRule.onNodeWithContentDescription(context.getString(R.string.nav_library))
+            .assertHeightIsAtLeast(48.dp)
         composeRule.onNodeWithText("route:wave-rooms").assertIsDisplayed()
         composeRule.onNodeWithContentDescription(context.getString(R.string.nav_library)).performClick()
         composeRule.onNodeWithText("route:library").assertIsDisplayed()

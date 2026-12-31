@@ -32,6 +32,9 @@ public sealed class UiDestination(
     public data object PrivacyAndData : UiDestination("privacy-data", R.string.nav_privacy_data, AutPlayIcon.Privacy)
     public data object SettingsAccount : UiDestination("settings-account", R.string.settings_account_devices, AutPlayIcon.Devices)
     public data object SettingsPlayback : UiDestination("settings-playback", R.string.settings_sound_playback, AutPlayIcon.Settings)
+    public data object SettingsRecommendations : UiDestination("settings-recommendations", R.string.settings_recommendations, AutPlayIcon.CollectionWave)
+    public data object SettingsExclusions : UiDestination("settings-exclusions", R.string.voice_manage, AutPlayIcon.HeartOff)
+    public data object SettingsAvatar : UiDestination("settings-avatar", R.string.settings_avatar_actions, AutPlayIcon.Edit)
     public data object SettingsMusic : UiDestination("settings-music", R.string.settings_phone_music, AutPlayIcon.Library)
     public data object SettingsDownloads : UiDestination("settings-downloads", R.string.settings_downloads_network, AutPlayIcon.Download)
     public data object SettingsStorage : UiDestination("settings-storage", R.string.settings_storage, AutPlayIcon.Storage)
@@ -40,11 +43,12 @@ public sealed class UiDestination(
     public data object SettingsDiagnostics : UiDestination("settings-diagnostics", R.string.settings_diagnostics, AutPlayIcon.Server)
 
     public val isSettingsDestination: Boolean
-        get() = this == Settings || this in settingsNavigation || this == SettingsDiagnostics || this == SettingsDownloads
+        get() = this == Settings || this in settingsNavigation || this == SettingsDiagnostics ||
+            this == SettingsDownloads || this == SettingsAvatar || this == SettingsExclusions
 
     public companion object {
         public val settingsNavigation: List<UiDestination>
-            get() = listOf(SettingsAccount, SettingsPlayback, SettingsMusic, SettingsStorage,
+            get() = listOf(SettingsAccount, SettingsPlayback, SettingsRecommendations, SettingsMusic, SettingsStorage,
                 SettingsAppearance, PrivacyAndData, SettingsAbout)
         /** Primary destinations in bottom navigation order. */
         public val compactNavigation: List<UiDestination>
@@ -80,7 +84,8 @@ public sealed class UiDestination(
                 Home, Search, Library, Playlists, History, Downloads, ImportReview,
                 NowPlaying, WaveRooms, SyncStatus, ServerFeatures, Profile, Statistics, Settings,
                 PrivacyAndData,
-                SettingsAccount, SettingsPlayback, SettingsMusic, SettingsDownloads, SettingsStorage,
+                SettingsAccount, SettingsPlayback, SettingsRecommendations, SettingsExclusions, SettingsAvatar,
+                SettingsMusic, SettingsDownloads, SettingsStorage,
                 SettingsAppearance, SettingsAbout, SettingsDiagnostics,
             )
 

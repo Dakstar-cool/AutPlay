@@ -2,7 +2,6 @@ package app.autplay.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -22,7 +21,7 @@ internal fun LibrarySearchKindPicker(kind: LibrarySearchKind, onChange: (Library
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             LibrarySearchKind.entries.forEach { option ->
-                DropdownMenuItem(text = { Text(kindLabel(option)) },
+                AutPlayDropdownMenuItem(text = { Text(kindLabel(option)) },
                     leadingIcon = { RadioButton(selected = option == kind, onClick = null) },
                     modifier = Modifier.testTag("search-kind-${option.wireValue}"),
                     onClick = { open = false; onChange(option) })

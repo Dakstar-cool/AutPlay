@@ -1,9 +1,20 @@
 package app.autplay.ui
 
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.FocusInteraction
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.semantics.SemanticsActions
@@ -15,6 +26,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsDisplayed
@@ -55,6 +69,70 @@ import org.junit.Test
 class LibrarySearchRefreshTest {
     @get:Rule val compose = createComposeRule()
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test fun shortcutsHaveOneCenteredIconAndKeepPressedCornersClear() {
+        var opens = 0
+        compose.setContent { AutPlayTheme {
+            Box(Modifier.width(320.dp)) {
+                LibraryOverview(LibraryOverviewUiState(), PaddingValues(), {}, { opens++ }, {}, {}, {}, {}, false)
+            }
+        } }
+        val middle = with(compose.density) { 24.dp.roundToPx() }
+        val edge = with(compose.density) { 2.dp.roundToPx() }
+        for (tag in listOf("library-overview-Albums", "library-overview-Playlists", "library-device", "library-overview-Moments")) {
+            val tile = compose.onNodeWithTag(tag).performScrollTo().assertHeightIsAtLeast(48.dp)
+            val image = tile.captureToImage().asAndroidBitmap()
+            // Both margins around the centered icon reveal the same background.
+            assertEquals(image.getPixel(middle, image.height - 1 - edge), image.getPixel(middle, edge))
+        }
+        val device = compose.onNodeWithTag("library-device").performScrollTo()
+        val before = device.captureToImage().asAndroidBitmap()
+        device.performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(300)
+        val pressed = device.captureToImage().asAndroidBitmap()
+        device.performTouchInput { up() }
+        assertFalse("The row must show the press", before.sameAs(pressed))
+        assertEquals(before.getPixel(1, 1), pressed.getPixel(1, 1))
+        assertEquals(before.getPixel(before.width - 2, 1), pressed.getPixel(pressed.width - 2, 1))
+        compose.runOnIdle { assertEquals(1, opens) }
+    }
+
+    @Test fun staticRowRestoresFocusImmediatelyAfterAShortPress() {
+        val source = MutableInteractionSource()
+        val focus = FocusInteraction.Focus()
+        var clicks = 0
+        compose.setContent {
+            AutPlayTheme(interfaceAnimationsEnabled = false) {
+                Box(Modifier.size(96.dp, 48.dp).background(Color.White).testTag("row")
+                    .clickable(interactionSource = source, indication = LocalIndication.current) { clicks++ })
+            }
+        }
+        val row = compose.onNodeWithTag("row")
+        fun centerColor(): Int {
+            compose.mainClock.advanceTimeByFrame()
+            val image = row.captureToImage().asAndroidBitmap()
+            return image.getPixel(image.width / 2, image.height / 2)
+        }
+        compose.waitForIdle()
+        compose.mainClock.autoAdvance = false
+        val idle = centerColor()
+        compose.runOnIdle { assertTrue(source.tryEmit(focus)) }
+        val focused = centerColor()
+        assertTrue(focused != idle)
+        val press = PressInteraction.Press(Offset.Zero)
+        compose.runOnIdle { assertTrue(source.tryEmit(press)) }
+        val pressed = centerColor()
+        compose.runOnIdle { assertTrue(source.tryEmit(PressInteraction.Release(press))) }
+        assertTrue(pressed != idle && pressed != focused)
+        assertEquals(focused, centerColor())
+        row.performTouchInput { click() }
+        assertEquals(focused, centerColor())
+        compose.runOnIdle {
+            assertEquals(1, clicks)
+            assertTrue(source.tryEmit(FocusInteraction.Unfocus(focus)))
+        }
+        assertEquals(idle, centerColor())
+    }
 
     @Test fun personalSearchKeepsEachTabScopedAndOpensMatchingPlaylist() {
         val state = mutableStateOf(LibraryScreenUiState(false, listOf(CoreTrackUiItem("s", "Solo", "25/17")),

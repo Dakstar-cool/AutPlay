@@ -17,6 +17,25 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class OkHttpSyncTransportRefreshTest {
+    @Test fun deviceEpochMismatchIsNotAnExpiredPullCursor() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(409).setBody(
+                """{"error":{"code":"DEVICE_RESET_REQUIRED","details":{"bootstrap_required":true}}}""",
+            ))
+            server.enqueue(MockResponse().setResponseCode(410).setBody("""{"error":{"code":"CURSOR_INVALID"}}"""))
+            server.start()
+            val store = MutableCredentialStore(SessionCredentialEnvelopeCodec.encode(
+                SessionCredentialEnvelope("valid-access", "valid-refresh", 0),
+            ))
+            val transport = OkHttpSyncTransport(server.url("/api/v1").toString(), store)
+            assertEquals("DEVICE_RESET_REQUIRED", runCatching { transport.bind(BINDING) }.exceptionOrNull()?.message)
+            assertEquals("/api/v1/devices/bind", server.takeRequest().path)
+            val expired = runCatching { transport.pull(BINDING, "old") }.exceptionOrNull()
+            assertEquals(InvalidCursorException::class.java, expired?.javaClass)
+            assertEquals(2, server.requestCount)
+        }
+    }
+
     @Test fun bindingValidatesExactIdentityBeforeSync() = runBlocking {
         MockWebServer().use { server ->
             val document = "{\"protocol_version\":1,\"user_id\":\"${BINDING.userId.value}\",\"device_id\":\"${BINDING.deviceId.value}\",\"server_profile_id\":\"${BINDING.serverProfileId.value}\",\"journal_epoch\":\"${BINDING.journalEpoch!!.value}\"}"

@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -86,6 +88,26 @@ public fun AutPlayIconButton(
         AutPlayPlatformIcon(icon, null, if (press == null) glyph else glyph.playbackPress(press),
             tint ?: androidx.compose.material3.LocalContentColor.current)
     }
+}
+
+@Composable
+internal fun AutPlayDropdownMenuItem(
+    text: @Composable () -> Unit,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    leadingIcon: @Composable (() -> Unit)? = null,
+    trailingIcon: @Composable (() -> Unit)? = null,
+    enabled: Boolean = true,
+) {
+    // Material menu items use their own ripple instead of LocalIndication.
+    DropdownMenuItem(
+        text = text,
+        onClick = onClick,
+        modifier = modifier.clip(RoundedCornerShape(AutPlayTokens.dimensions.compactRadius)),
+        leadingIcon = leadingIcon,
+        trailingIcon = trailingIcon,
+        enabled = enabled,
+    )
 }
 
 @Composable

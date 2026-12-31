@@ -739,7 +739,7 @@ internal fun AutPlayBootstrap(
             val resumeHome = journalChecked && onboardingComplete && !rotationPending
             var onboardingChecked by remember(portableAccountRuntime, onboardingComplete) { mutableStateOf(false) }
             var startupIssue by remember(portableAccountRuntime, onboardingComplete) { mutableStateOf<Int?>(null) }
-            var startupAttempt by remember { mutableStateOf(0) }
+            var startupAttempt by remember { mutableIntStateOf(0) }
             val selfPairingUi = rememberSelfPairingUi(
                 selfPairingSource, selfPairingRecipient, pairingRuntimeState.pairing,
                 publicRegistrationState, binding != null, resumeHome,
@@ -871,6 +871,7 @@ internal fun AutPlayBootstrap(
                 }.getOrNull()
             }
             var onboardingCompletionRoute by rememberSaveable { mutableStateOf<String?>(null) }
+            var preparingArtistSetup by rememberSaveable { mutableStateOf(false) }
             AutPlayTheme(appearanceFrom(settings), artworkSettings = settings) {
                 val checkForUpdate = rememberAndroidUpdatePrompt()
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -952,7 +953,9 @@ internal fun AutPlayBootstrap(
                                 serverReview = snapshot to reply
                                 try { reply.await() } finally { serverReview = null }
                             }
-                            return authenticated && finishConnection(publicId)
+                            if (!authenticated) return false
+                            preparingArtistSetup = mode == Enrollment.REGISTER_NEW || mode == Enrollment.CONNECT_LOCAL
+                            return finishConnection(publicId).also { if (!it) preparingArtistSetup = false }
                         }
                         // Local creation can be interrupted before the onboarding revision is written.
                         // Only the registration checkpoint permits connecting this profile during setup.
@@ -1050,11 +1053,12 @@ internal fun AutPlayBootstrap(
                             val welcome = if (binding != null && settings.m5Binding != null && settings.serverBaseUrl != null) {
                                 val online by remember(context) {
                                     networkAvailability(context.getSystemService(android.net.ConnectivityManager::class.java))
-                                }.collectAsState(initial = false)
-                                app.autplay.ui.welcome.showArtistWelcomeDialog(
+                                }.collectAsState(initial = preparingArtistSetup)
+                                app.autplay.ui.showArtistSetup(
                                     online = online,
                                     suspended = sharedMusic != null,
-                                    ru = settings.appLanguage == "RU",
+                                    justRegistered = preparingArtistSetup,
+                                    onChecked = { preparingArtistSetup = false },
                                     status = { AutPlayRuntime.serverFeatures(context, binding).artistWelcomeStatus() },
                                     browse = { parent, query, seen ->
                                         AutPlayRuntime.serverFeatures(context, binding).welcomeArtists(parent, query, seen)
@@ -2220,8 +2224,11 @@ private fun OfflineLibraryScreen(
         chooseArtists = { artistPickerOpen = true },
         openFallbackArtist = openQueueArtist,
         openArtist = { artistId -> openCoreDetail(DetailTarget(DetailKind.Artist, artistId)) },
-        openAlbum = rememberOpenPlayingAlbum(coreProductRepository, navigation, playerState, activeProfileId,
-            detailOwnerKey, albumFocus, ::openCoreDetail) { stableError = "PLAYER_ALBUM_UNAVAILABLE" },
+        openAlbum = rememberOpenPlayingAlbum(navigation, playerState, detailOwnerKey, albumFocus,
+            selectedDetail = { coreProductState.selectedDetail },
+            findAlbum = { coreProductRepository.findPlayingAlbum(it, activeProfileId) },
+            openDetail = ::openCoreDetail,
+        ) { stableError = "PLAYER_ALBUM_UNAVAILABLE" },
     )
     val historyActions = HistoryUiActions(
         retry = {
@@ -3075,6 +3082,7 @@ private fun legacyView(destination: UiDestination): String = when (destination) 
     UiDestination.Statistics -> "Statistics"
     UiDestination.SettingsAccount -> "SettingsAccount"
     UiDestination.Settings, UiDestination.PrivacyAndData, UiDestination.SettingsPlayback,
+    UiDestination.SettingsRecommendations, UiDestination.SettingsExclusions, UiDestination.SettingsAvatar,
     UiDestination.SettingsMusic, UiDestination.SettingsDownloads, UiDestination.SettingsStorage, UiDestination.SettingsAppearance,
     UiDestination.SettingsAbout, UiDestination.SettingsDiagnostics -> "Settings"
 }

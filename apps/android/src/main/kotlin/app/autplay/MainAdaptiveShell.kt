@@ -142,7 +142,11 @@ internal fun MainAdaptiveShell(
                 state.activeArtistDownloads, searches.map { it.work.state })
         }
     } else null
+    val accountPages = remember(state.destination) {
+        if (state.destination == UiDestination.SettingsAccount) app.autplay.ui.profilepairing.AccountNavigationHost() else null
+    }
     androidx.compose.runtime.CompositionLocalProvider(app.autplay.ui.LocalDeveloperMode provides state.legacyState.settings.developerMode,
+        app.autplay.ui.profilepairing.LocalAccountNavigationHost provides accountPages,
         LocalLibraryDownloadStatus provides downloadStatus,
         app.autplay.ui.downloads.LocalPreparingDownloads provides state.preparingDownloads,
         app.autplay.ui.downloads.LocalTrackDownloads provides trackDownloads) {
@@ -152,6 +156,7 @@ internal fun MainAdaptiveShell(
         modifier = if (useMist) androidx.compose.ui.Modifier.mistBackground(rememberArtworkPalette(artwork)) else androidx.compose.ui.Modifier,
         transparentBackdrop = useMist,
         artistDetailTitle = artistTitle,
+        accountSectionTitle = accountPages?.title,
         artistDetailCollapsed = artistCollapsed,
         librarySectionTitle = if (detail == null && state.destination == UiDestination.Library) {
             when {
@@ -167,9 +172,14 @@ internal fun MainAdaptiveShell(
         playerReturnDestination = state.previousDestination ?: UiDestination.Home,
         onDestinationSelected = actions.navigate,
         unreadSyncConflicts = state.unreadSyncConflicts,
-        canNavigateBack = state.hasVisibleCoreDetail || state.navigationCanGoBack,
+        canNavigateBack = accountPages?.onBack != null || state.hasVisibleCoreDetail || state.navigationCanGoBack,
         onNavigateBack = {
-            if (state.hasVisibleCoreDetail) actions.closeCoreDetail() else actions.navigateBack()
+            val nested = accountPages?.onBack
+            when {
+                nested != null -> nested()
+                state.hasVisibleCoreDetail -> actions.closeCoreDetail()
+                else -> actions.navigateBack()
+            }
         },
         onNowPlayingClick = { actions.navigate(UiDestination.NowPlaying) },
         snackbarHost = {
@@ -190,10 +200,7 @@ internal fun MainAdaptiveShell(
                     likeEnabled = state.currentTrackRefId != null,
                     onLike = { state.currentTrackRefId?.let(actions.likeTrack) },
                     onDismiss = actions.dismissMiniPlayer,
-                    onChooseArtists = state.nowPlayingActions.artists.singleOrNull()?.let { artist ->
-                        { state.nowPlayingActions.openArtist(artist.key.artistId.value) }
-                    } ?: if (state.nowPlayingActions.artists.isEmpty()) state.nowPlayingActions.openFallbackArtist
-                        else state.nowPlayingActions.chooseArtists,
+                    onOpenAlbum = state.nowPlayingActions.openAlbum,
                     artworkArtist = state.nowPlayingActions.artists.firstOrNull(),
                     onPrevious = {
                         if (state.playerState.previousMediaId != null) state.nowPlayingActions.previous()

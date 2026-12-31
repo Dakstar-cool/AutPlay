@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -55,6 +56,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -234,6 +236,20 @@ internal fun ProfilePairingScreen(
     modifier: Modifier = Modifier,
     showHero: Boolean = true,
 ) {
+    AccountPages(state, modifier) { page ->
+        ProfilePairingPage(state, actions, showHero, page)
+    }
+}
+
+@Composable
+private fun ProfilePairingPage(
+    state: ProfilePairingUiState,
+    actions: ProfilePairingActions,
+    showHero: Boolean,
+    page: AccountPage,
+) {
+    val pages = requireNotNull(LocalAccountNavigationHost.current)
+    val home = page == AccountPage.Home
     var origin by rememberSaveable { mutableStateOf("") }
     // An enrollment bearer is deliberately not saveable: process recreation must require a fresh entry.
     var invitation by remember { mutableStateOf("") }
@@ -246,15 +262,29 @@ internal fun ProfilePairingScreen(
     SecureAccountWindow(requiresSecureProfileWindow(state, publicInvitationDocument.isNotEmpty()))
 
     Column(
-        modifier = modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(if (showHero || state.pairing is PairingState.Connected) 16.dp else 12.dp),
     ) {
         val pending = state.portableAccount?.status?.pendingEnrollment == true
-        AccountOverview(state, actions, compact = !showHero, firstBindReserved = publicFirstBindReserved)
+        if (home || page == AccountPage.Account || page == AccountPage.Server ||
+            page == AccountPage.Connect && state.trustConfirmed) {
+            AccountOverview(state, actions, compact = !showHero, firstBindReserved = publicFirstBindReserved)
+        }
         // Only the saved request can resolve this attempt. Ordinary discovery and its Retry
         // would either be rejected by the first-bind gate or leave the request unresolved.
         if (pending) return@Column
-        state.selfPairing?.let { phones ->
+        if (page == AccountPage.RecoveryCode || page == AccountPage.CancellationCode) {
+            val cancellation = page == AccountPage.CancellationCode
+            val recovery = if (cancellation) actions.accountDeletion.cancellation else actions.accountRecovery
+            app.autplay.ui.PreferenceSurface {
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(stringResource(if (cancellation) R.string.deletion_cancel_description else R.string.recovery_description))
+                    ManualRecoveryEntry(recovery, pages::back)
+                }
+            }
+            return@Column
+        }
+        if (home) state.selfPairing?.let { phones ->
             if (!showHero && phones.canScan != phones.canAddPhone &&
                 phones.source == SelfPairingSourceState.Idle && phones.recipient == SelfPairingRecipientState.Idle
             ) {
@@ -268,7 +298,10 @@ internal fun ProfilePairingScreen(
         val connected = state.pairing is PairingState.Connected
         // Rechecking a saved binding is already visible in the overview and cannot be cancelled like a new invitation.
         val rechecking = (state.pairing as? PairingState.ExchangingInvitation)?.recheckingBinding == true
-        if (!publicFirstBindReserved && !rechecking) app.autplay.ui.PreferenceSection(
+        val pairingPage = page == AccountPage.Connect || page == AccountPage.Methods ||
+            page == AccountPage.Devices || page == AccountPage.Device || page == AccountPage.Access
+        if ((home || pairingPage) && !publicFirstBindReserved && !rechecking) AccountSection(
+            page = if (connected) AccountPage.Devices else AccountPage.Connect,
             title = stringResource(when {
                 connected -> R.string.profile_connected_devices
                 showHero -> R.string.profile_connect_optional
@@ -281,10 +314,9 @@ internal fun ProfilePairingScreen(
                 PairingState.NotConnected, PairingState.Cancelled -> stringResource(R.string.profile_connect_optional_summary)
                 else -> null
             },
-            initiallyExpanded = showHero || connected,
-            forceExpanded = when (state.pairing) {
+            inline = showHero || when (state.pairing) {
                 PairingState.NotConnected, PairingState.Cancelled -> false
-                is PairingState.Connected -> state.pendingRemoteAction != null
+                is PairingState.Connected -> false
                 else -> true
             } || when (state.admission?.admission) {
                 null, AdmissionState.RequestReady, AdmissionState.Connected, AdmissionState.Cancelled -> false
@@ -326,8 +358,10 @@ internal fun ProfilePairingScreen(
                 }
                 is PairingState.CheckingDiscovery -> PairingProgress(R.string.profile_connection_checking, actions.cancelPairing)
                 is PairingState.AwaitingTrust -> {
-                    Text(if (state.trustConfirmed) pairing.snapshot.apiOrigin else stringResource(R.string.profile_connection_trust),
-                        style = MaterialTheme.typography.titleMedium)
+                    if (!state.trustConfirmed || state.portableAccount == null || page == AccountPage.Methods) {
+                        Text(if (state.trustConfirmed) pairing.snapshot.apiOrigin else stringResource(R.string.profile_connection_trust),
+                            style = MaterialTheme.typography.titleMedium)
+                    }
                     if (!state.trustConfirmed) Text(stringResource(R.string.profile_trust_explanation))
                     state.serverLabel?.let { Text(stringResource(R.string.profile_server_named, it)) }
                     if (!state.trustConfirmed) TrustEvidence(pairing.snapshot)
@@ -370,9 +404,32 @@ internal fun ProfilePairingScreen(
                     } else OutlinedButton(onClick = actions.cancelPairing) { Text(stringResource(R.string.profile_cancel)) }
                 }
             }
-            state.admission?.let { AdmissionPanel(it, actions.admission) }
+            val trusted = state.pairing is PairingState.AwaitingTrust && state.trustConfirmed
+            val hasPasswordOption = trusted && state.portableAccount != null
+            val inAdmission = state.admission.blocksPasswordEntry()
+            val alternatives = page == AccountPage.Methods
+            if (hasPasswordOption && !inAdmission && !alternatives) {
+                val title = stringResource(R.string.account_show_alternatives)
+                OutlinedButton(onClick = { pages.open(AccountPage.Methods, title) },
+                    enabled = !state.accessBusy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text(title)
+                }
+            }
+            if (state.portableAccount == null || inAdmission || trusted && alternatives) {
+                state.admission?.let {
+                    val panel = if (trusted && it.admission == AdmissionState.Cancelled) AdmissionUiState() else it
+                    AdmissionPanel(panel, actions.admission)
+                    if (hasPasswordOption && inAdmission && it.admission !is AdmissionState.Exchanging &&
+                        it.admission != AdmissionState.Requesting && it.admission != AdmissionState.IdentityChanged) {
+                        OutlinedButton(onClick = { invitation = ""; if (alternatives) pages.back(); actions.admission.usePassword() },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                            Text(stringResource(R.string.account_back_to_password))
+                        }
+                    }
+                }
+            }
 
-            if (state.pairing is PairingState.AwaitingTrust && state.trustConfirmed) {
+            if (trusted && !inAdmission && (!hasPasswordOption || alternatives)) {
                 Button(onClick = actions.scanEnrollmentInvitation, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                     QrActionLabel(R.string.profile_scan_invitation_qr)
                 }
@@ -395,9 +452,10 @@ internal fun ProfilePairingScreen(
                 }
             }
         }
-        if (deviceInvitation != null) InvitationManagement(deviceInvitation, actions, compact = !showHero)
-        state.accountRecovery?.let { AccountRecoveryCard(it, actions.accountRecovery) }
-        state.publicAccountRegistration?.takeIf { state.pairing is PairingState.NotConnected &&
+        if ((home || page == AccountPage.Invite) && deviceInvitation != null)
+            InvitationManagement(deviceInvitation, actions, compact = !showHero)
+        if (home) state.accountRecovery?.let { AccountRecoveryCard(it, actions.accountRecovery) }
+        if (home || page == AccountPage.Join) state.publicAccountRegistration?.takeIf { state.pairing is PairingState.NotConnected &&
             state.portableAccount?.status?.publicId == null &&
             !selfPairingBlocksFirstBind(state.selfPairing) && !accountRecoveryBlocksFirstBind(state.accountRecovery) &&
             !accountDeletionBlocksFirstBind(state.accountDeletion) }?.let { registration ->
@@ -420,10 +478,10 @@ internal fun ProfilePairingScreen(
                 },
             )
         }
-        state.ownerProvisioning?.takeIf { it.available }?.let { owner ->
+        if (home || page == AccountPage.Owner) state.ownerProvisioning?.takeIf { it.available }?.let { owner ->
             OwnerProvisioningPanel(owner, actions, compact = !showHero)
         }
-        state.accountDeletion?.let { AccountDeletionCard(it, actions.accountDeletion) }
+        if (home) state.accountDeletion?.let { AccountDeletionCard(it, actions.accountDeletion) }
     }
 
     if (state.pairing is PairingState.AwaitingConfirmation && state.localDataChoiceRequired && state.localDataReview == null) {
@@ -474,13 +532,12 @@ private fun PublicAccountRegistrationPanel(
     onConfirmRegistration: () -> Unit,
     onCancel: () -> Unit,
 ) {
-    app.autplay.ui.PreferenceSection(
+    AccountSection(
+        page = AccountPage.Join,
         title = stringResource(R.string.profile_join_server),
         icon = AutPlayIcon.Invitation,
         summary = if (state == PublicAccountRegistrationState.Idle) stringResource(R.string.profile_invite_methods) else null,
-        initiallyExpanded = !compact,
-        forceExpanded = state != PublicAccountRegistrationState.Idle,
-        onCollapse = { onInvitationDocumentChanged("") },
+        inline = !compact || state != PublicAccountRegistrationState.Idle,
     ) {
         when (state) {
             PublicAccountRegistrationState.Idle,
@@ -548,11 +605,11 @@ private fun OwnerProvisioningPanel(
     compact: Boolean,
 ) {
     var displayName by rememberSaveable { mutableStateOf("") }
-    app.autplay.ui.PreferenceSection(
+    AccountSection(
+        page = AccountPage.Owner,
         title = stringResource(R.string.profile_owner_invite_friends),
         icon = AutPlayIcon.Invitation,
-        initiallyExpanded = !compact,
-        forceExpanded = state.busy || state.shownInvitation != null || state.errorCode != null,
+        inline = !compact || state.busy || state.shownInvitation != null || state.errorCode != null,
     ) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             app.autplay.ui.settings.SettingsHint(stringResource(R.string.profile_invite_friend_note))
@@ -766,13 +823,13 @@ private fun InvitationManagement(
     val validExpiry = expiry?.takeIf { it in state.minExpiryMinutes..state.maxExpiryMinutes }
     val busy = state.creating || state.cancelling
 
-    app.autplay.ui.PreferenceSection(
+    AccountSection(
+        page = AccountPage.Invite,
         title = stringResource(R.string.profile_invitation_management_title),
         icon = AutPlayIcon.Invitation,
         summary = stringResource(R.string.profile_device_invite_summary),
         modifier = Modifier.testTag("profile-invitation-management"),
-        initiallyExpanded = !compact,
-        forceExpanded = busy || state.createdSecret != null,
+        inline = !compact || busy || state.createdSecret != null,
     ) {
         app.autplay.ui.settings.SettingsHint(stringResource(R.string.profile_invitation_management_body))
         OutlinedTextField(
@@ -799,7 +856,10 @@ private fun InvitationManagement(
             onDismissRequest = { if (!busy) actions.dismissCreatedInvitation() },
             title = { Text(stringResource(R.string.profile_invitation_created_title)) },
             text = {
-                Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
+                Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     InvitationQrCode(secret)
                     Text(stringResource(R.string.profile_invitation_qr_scan_hint))
                     OutlinedButton(onClick = { showManualSecret = !showManualSecret }) {
@@ -850,13 +910,15 @@ private fun ConnectedProfile(
     val busy = state.accessBusy
     val current = state.devices.firstOrNull { it.current }
     val phone = current?.label ?: state.deviceLabel
+    val page = LocalAccountNavigationHost.current?.page
+    val list = page != AccountPage.Access && page != AccountPage.Device
     key(state.pairing, publicId, state.legacySession, state.accountLabel, phone) {
         var pending by remember { mutableStateOf<ProfileRemoteAction?>(null) }
         var selected by remember(state.devices) { mutableStateOf<DeviceSummary?>(null) }
-        if (current == null) {
+        if (list && current == null) {
             CurrentPhoneSummary(phone)
         }
-        if (state.devices.isNotEmpty()) {
+        if (state.devices.isNotEmpty() && page != AccountPage.Access) {
             AccountDevices(
                 devices = state.devices,
                 canRevoke = publicId != null,
@@ -864,7 +926,7 @@ private fun ConnectedProfile(
                 onRevoke = { selected = it },
             )
         }
-        if (state.canReenrollTrustedDevice) {
+        if (list && state.canReenrollTrustedDevice) {
             OutlinedButton(
                 enabled = !busy,
                 onClick = actions.reenrollTrustedDevice,
@@ -872,10 +934,10 @@ private fun ConnectedProfile(
             ) { Text(stringResource(R.string.profile_reenroll_device)) }
         }
         // A server-only presentation has no account card to host the sign-out button.
-        if (state.portableAccount == null) {
+        if (list && state.portableAccount == null) {
             AccountSignOutButton(enabled = !busy) { pending = ProfileRemoteAction.LOGOUT_CURRENT }
         }
-        if (!state.legacySession) DeviceAccessMenu(
+        if (!state.legacySession && page != AccountPage.Device) DeviceAccessMenu(
             compact = compact, phone = phone, busy = busy, requestConfirmation = { pending = it },
         )
 
@@ -943,6 +1005,7 @@ private fun ProfileActionConfirmation(
                 OutlinedTextField(
                     value = login, onValueChange = { login = it.take(24); failed = false },
                     label = { Text(stringResource(R.string.portable_account_login)) },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                     singleLine = true, enabled = enabled, modifier = Modifier.fillMaxWidth(),
                 )
                 AccountPasswordField(

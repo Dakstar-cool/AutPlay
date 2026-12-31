@@ -11,6 +11,46 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SelfPairingSourceRuntimeTest {
+    @Test fun expiredSourceQrCanBeClosedOnlyAfterStatusRetentionEndsAndServerRejectsStatus() = runBlocking {
+        val h = Harness()
+        h.runtime().start()
+        val journal = requireNotNull(h.store.values[SelfPairingRole.SOURCE.slot]).copyOf()
+        val resumed = h.runtime()
+        h.statusFailure = SelfPairingRemoteFailure("self_pairing_unavailable", statusDenied = true)
+        h.clock = h.expires.plusSeconds(86_399)
+        resumed.resume()
+        assertTrue(resumed.state.value is SelfPairingSourceState.Blocked)
+        h.clock = h.expires.plusSeconds(86_400)
+        h.statusFailure = SelfPairingRemoteFailure("self_pairing_unavailable")
+        resumed.resume()
+        assertTrue(resumed.state.value is SelfPairingSourceState.Blocked)
+        assertArrayEquals(journal, h.store.values[SelfPairingRole.SOURCE.slot])
+        h.statusFailure = SelfPairingRemoteFailure("self_pairing_unavailable", statusDenied = true)
+        resumed.resume()
+        assertEquals(SelfPairingSourceState.ExpiredStart, resumed.state.value)
+        assertArrayEquals(journal, h.store.values[SelfPairingRole.SOURCE.slot])
+        assertTrue(h.decisions.isEmpty())
+        resumed.dismiss()
+        assertNull(h.store.values[SelfPairingRole.SOURCE.slot])
+    }
+
+    @Test fun unknownDecisionCannotBeForgottenEvenAfterStatusRetentionEnds() = runBlocking {
+        val h = Harness()
+        val runtime = h.runtime()
+        runtime.start(); h.claimed = true; runtime.poll()
+        h.loseDecision = true
+        runtime.decide("APPROVE", (runtime.state.value as SelfPairingSourceState.Ready).status.comparisonCode)
+        val journal = requireNotNull(h.store.values[SelfPairingRole.SOURCE.slot]).copyOf()
+        h.clock = h.expires.plusSeconds(86_401)
+        h.statusFailure = SelfPairingRemoteFailure("self_pairing_unavailable", statusDenied = true)
+        val resumed = h.runtime()
+        resumed.resume()
+        assertTrue(resumed.state.value is SelfPairingSourceState.Blocked)
+        resumed.dismiss()
+        assertArrayEquals(journal, h.store.values[SelfPairingRole.SOURCE.slot])
+        assertEquals(1, h.decisions.size)
+    }
+
     @Test fun neverDeliveredAgedDecisionRequiresAnotherReviewAndCanExpire() = runBlocking {
         for (elapsed in listOf(180L, 1000L)) {
             val h = Harness()
@@ -103,6 +143,7 @@ class SelfPairingSourceRuntimeTest {
         var clock = Instant.now()
         val expires = clock.plusSeconds(900)
         var neverDelivered = false
+        var statusFailure: SelfPairingRemoteFailure? = null
         var ceremony = ""
         var claimed = false
         var approved = false
@@ -116,6 +157,7 @@ class SelfPairingSourceRuntimeTest {
             override suspend fun recipient(identity: SelfPairingIdentity, kind: String, ceremonyId: String, secret: ByteArray, request: ByteArray): JsonObject = error("unexpected recipient")
             override suspend fun source(identity: SelfPairingIdentity, profile: ServerProfileId, kind: String, ceremonyId: String, request: ByteArray?): JsonObject {
                 assertNotNull(store.values[SelfPairingRole.SOURCE.slot])
+                if (kind == "status") statusFailure?.let { throw it }
                 if (neverDelivered) {
                     if (kind == "start") throw IOException("not delivered")
                     throw SelfPairingRemoteFailure("self_pairing_unavailable")

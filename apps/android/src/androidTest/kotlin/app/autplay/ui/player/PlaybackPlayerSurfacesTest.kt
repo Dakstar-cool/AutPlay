@@ -49,11 +49,16 @@ import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.test.platform.app.InstrumentationRegistry
+import app.autplay.AlbumRouteFocus
+import app.autplay.PlayingAlbum
 import app.autplay.R
+import app.autplay.rememberOpenPlayingAlbum
 import app.autplay.application.artist.ArtistId
 import app.autplay.application.artist.ArtistKey
 import app.autplay.application.artist.ArtistSummary
+import app.autplay.application.library.CoreAlbumTrackIdentity
 import app.autplay.application.playback.ActiveQueueContext
 import app.autplay.domain.ServerProfileId
 import app.autplay.playback.presentation.PlaybackControlGate
@@ -65,6 +70,11 @@ import app.autplay.playback.presentation.RepeatModePresentation
 import app.autplay.ui.AutPlayTheme
 import app.autplay.ui.HomeSwipeTarget
 import app.autplay.ui.HomeSwipeTargets
+import app.autplay.ui.UiDestination
+import app.autplay.ui.core.DetailKind
+import app.autplay.ui.core.DetailTarget
+import app.autplay.ui.rememberAutPlayNavigationState
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -111,6 +121,109 @@ class PlaybackPlayerSurfacesTest {
                     .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
             }
         }
+    }
+
+    @Test fun localDragSurvivesPlaybackTicksAndCommitsOnlyOnRelease() {
+        val state = androidx.compose.runtime.mutableStateOf(ordinaryState().copy(source = PlaybackSourcePresentation.Local))
+        var begins = 0
+        var cancellations = 0
+        val commits = mutableListOf<Long>()
+        composeRule.setContent { AutPlayTheme {
+            val current = state.value
+            PlaybackTimeline(
+                state = current,
+                onSeekBegin = { begins++ },
+                onSeekCancel = { if (current.mediaId == "entry-1") cancellations++ },
+            ) { commits.add(it) }
+        } }
+        val slider = composeRule.onNodeWithContentDescription(context.getString(R.string.player_seek_description))
+        val rail = composeRule.onNodeWithTag("player-seek-track", useUnmergedTree = true)
+            .fetchSemanticsNode().boundsInRoot
+        val start = rail.left - slider.fetchSemanticsNode().boundsInRoot.left
+        fun x(fraction: Float) = start + rail.width * fraction
+        slider.performTouchInput {
+            down(Offset(x(.24f), centerY))
+            moveTo(Offset(x(.60f), centerY))
+        }
+        composeRule.runOnIdle { state.value = state.value.copy(positionMs = 42_400L) }
+        slider.performTouchInput {
+            moveTo(Offset(x(.35f), centerY))
+            moveTo(Offset(x(.85f), centerY))
+        }
+        composeRule.runOnIdle {
+            assertEquals(1, begins)
+            assertEquals(0, cancellations)
+            assertTrue(commits.isEmpty())
+        }
+        slider.performTouchInput { up() }
+        composeRule.runOnIdle { assertEquals(153_000.0, commits.single().toDouble(), 500.0) }
+        slider.performTouchInput { swipe(Offset(x(.85f), centerY), Offset(x(.2f), centerY), 70L) }
+        composeRule.runOnIdle {
+            assertEquals(2, begins)
+            assertEquals(2, commits.size)
+            assertEquals(36_000.0, commits.last().toDouble(), 500.0)
+        }
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { it(60_000f) }
+        composeRule.runOnIdle {
+            assertEquals(3, commits.size)
+            assertEquals(60_000L, commits.last())
+        }
+    }
+
+    @Test fun bufferingDoesNotMoveTheSeekBarOrCover() {
+        val status = androidx.compose.runtime.mutableStateOf(PlaybackStatus.Ready)
+        composeRule.setContent { AutPlayTheme {
+            NowPlayingScreen(ordinaryState().copy(playbackStatus = status.value, source = PlaybackSourcePresentation.Download),
+                {}, {}, {}, {}, {}, {}, {}, {}, true, {})
+        } }
+        fun positions() = listOf("player-cover", "player-seek-track", "player-transport-controls").map {
+            composeRule.onNodeWithTag(it, useUnmergedTree = true).getUnclippedBoundsInRoot()
+        }
+        val ready = positions()
+        composeRule.runOnIdle { status.value = PlaybackStatus.Buffering }
+        composeRule.onNodeWithText(context.getString(R.string.player_buffering)).assertIsDisplayed()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+        assertEquals(ready, positions())
+        composeRule.runOnIdle { status.value = PlaybackStatus.Ready }
+        assertEquals(ready, positions())
+    }
+
+    @Test fun downloadedTimelineKeepsTheCommittedTimeOnCancelledVerticalScrollWithoutMotion() {
+        val state = androidx.compose.runtime.mutableStateOf(ordinaryState().copy(
+            source = PlaybackSourcePresentation.Download, seekPreviewPositionMs = 95_000L,
+            playbackStatus = PlaybackStatus.Buffering,
+        ))
+        var cancels = 0
+        val commits = mutableListOf<Long>()
+        composeRule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                AutPlayTheme(interfaceAnimationsEnabled = false) {
+                    Box(Modifier.width(280.dp)) {
+                        PlaybackTimeline(state.value, onSeekCancel = { cancels++ }, buffering = true) { commits += it }
+                    }
+                }
+            }
+        }
+        val slider = composeRule.onNodeWithContentDescription(context.getString(R.string.player_seek_description))
+        val description = context.getString(R.string.player_progress_description, "1:35", "3:00")
+        val time = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, description)
+        slider.assert(time).performTouchInput {
+            down(Offset(width * .2f, centerY))
+            moveBy(Offset(0f, 64.dp.toPx()))
+            up()
+        }
+        composeRule.runOnIdle {
+            assertEquals(1, cancels)
+            assertTrue(commits.isEmpty())
+            state.value = state.value.copy(positionMs = 42_400L)
+        }
+        slider.assert(time)
+        composeRule.onNodeWithText("1:35").assertIsDisplayed()
+        composeRule.onNodeWithText("3:00").assertIsDisplayed()
+        composeRule.onNodeWithText(context.getString(R.string.player_buffering)).assertIsDisplayed()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { it(60_000f) }
+        composeRule.runOnIdle { assertEquals(listOf(60_000L), commits) }
     }
 
     @Test fun cancelledDragReturnsToLivePositionWithoutSeeking() {
@@ -234,6 +347,74 @@ class PlaybackPlayerSurfacesTest {
         val rail = composeRule.onNodeWithTag("player-seek-track", useUnmergedTree = true).getUnclippedBoundsInRoot()
         val thumb = composeRule.onNodeWithTag("player-seek-thumb", useUnmergedTree = true).getUnclippedBoundsInRoot()
         assertEquals((rail.top + rail.height / 2).value, (thumb.top + thumb.height / 2).value, .01f)
+    }
+
+    @Test fun miniPlayerOnlyCoverOpensAlbumAndOnlyStreamsShowBufferedProgress() {
+        val calls = mutableListOf<String>()
+        val source = androidx.compose.runtime.mutableStateOf(PlaybackSourcePresentation.Local)
+        composeRule.setContent { AutPlayTheme {
+            PlaybackMiniPlayer(ordinaryState().copy(source = source.value, bufferedPositionMs = 130_000L),
+                { calls += "player" }, {}, {}, onOpenAlbum = { calls += "album" })
+        } }
+        // Sample before tapping. Surface's platform ripple also covers the progress bar
+        // and runs independently of the Compose clock on Android.
+        fun distinguishable(a: Int, b: Int) = listOf(0, 8, 16).any { shift ->
+            kotlin.math.abs(((a shr shift) and 255) - ((b shr shift) and 255)) > 4
+        }
+        for (kind in PlaybackSourcePresentation.entries) {
+            composeRule.runOnIdle { source.value = kind }
+            val image = composeRule.onNodeWithTag("mini-player-progress", useUnmergedTree = true)
+                .captureToImage().asAndroidBitmap()
+            val played = image.getPixel(image.width / 10, image.height / 2)
+            val middle = image.getPixel(image.width / 2, image.height / 2)
+            val end = image.getPixel(image.width * 9 / 10, image.height / 2)
+            val colors = "$kind: ${played.toUInt().toString(16)}, ${middle.toUInt().toString(16)}, ${end.toUInt().toString(16)}"
+            assertTrue(colors, distinguishable(played, middle))
+            assertEquals(colors, kind == PlaybackSourcePresentation.Vault, distinguishable(middle, end))
+        }
+        composeRule.onNodeWithText("Fixture artist", useUnmergedTree = true).performTouchInput { click() }
+        composeRule.onNodeWithText("Fixture track", useUnmergedTree = true).performTouchInput { click() }
+        composeRule.onNodeWithTag("mini-player-open-album").assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp).performTouchInput { click() }
+        composeRule.runOnIdle { assertEquals(listOf("player", "player", "album"), calls) }
+    }
+
+    @Test fun albumLookupIsBoundToTheCurrentLibraryCardAndDoesNotBlockTheNextOne() {
+        val detail = androidx.compose.runtime.mutableStateOf(DetailTarget(DetailKind.Artist, "first"))
+        val focus = AlbumRouteFocus()
+        val delayed = CompletableDeferred<PlayingAlbum?>()
+        val album = PlayingAlbum("release", CoreAlbumTrackIdentity("track"))
+        val opened = mutableListOf<DetailTarget>()
+        var attempts = 0
+        var unavailable = 0
+        composeRule.setContent { AutPlayTheme(interfaceAnimationsEnabled = false) {
+            val player = ordinaryState()
+            val action = rememberOpenPlayingAlbum(
+                rememberAutPlayNavigationState(UiDestination.Library), player, "owner", focus,
+                selectedDetail = { detail.value },
+                findAlbum = { if (++attempts == 1) delayed.await() else album },
+                openDetail = { opened += it },
+                reportUnavailable = { unavailable++ },
+            )
+            PlaybackMiniPlayer(player, {}, {}, {}, onOpenAlbum = action)
+        } }
+        val cover = composeRule.onNodeWithContentDescription(context.getString(R.string.player_open_track_album))
+        cover.performClick()
+        cover.performClick()
+        composeRule.runOnIdle {
+            assertEquals(1, attempts)
+            detail.value = DetailTarget(DetailKind.Artist, "second")
+        }
+        cover.performClick()
+        composeRule.runOnIdle {
+            assertEquals(2, attempts)
+            delayed.complete(PlayingAlbum("stale", CoreAlbumTrackIdentity("old-track")))
+        }
+        composeRule.runOnIdle {
+            assertEquals(listOf(DetailTarget(DetailKind.Release, "release")), opened)
+            assertEquals(album.track, focus.trackFor("release"))
+            assertEquals(0, unavailable)
+        }
     }
 
     @Test fun miniPlayerRespectsSystemMotionForAnOverflowingTitle() {
@@ -1148,6 +1329,25 @@ class PlaybackPlayerSurfacesTest {
         composeRule.onNodeWithContentDescription(context.getString(R.string.action_play)).assertIsDisplayed()
         composeRule.onNodeWithTag("player-shuffle").assertIsDisplayed()
         composeRule.onNodeWithTag("player-repeat").assertIsDisplayed()
+    }
+
+    @Test fun openingArtworkKeepsThePlayerCoverUntilTheDialogStartsMoving() {
+        composeRule.setContent { AutPlayTheme {
+            NowPlayingScreen(ordinaryState(), {}, {}, {}, {}, {}, {}, {}, {}, true, {})
+        } }
+        val cover = composeRule.onNodeWithTag("player-cover")
+        val original = cover.captureToImage().asAndroidBitmap()
+        composeRule.mainClock.autoAdvance = false
+        try {
+            cover.performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.mainClock.advanceTimeByFrame()
+            composeRule.onNodeWithTag("fullscreen-artwork").assertExists()
+            // Read the player's own window, before the dialog has advanced its animation.
+            assertTrue(original.sameAs(cover.captureToImage().asAndroidBitmap()))
+        } finally { composeRule.mainClock.autoAdvance = true }
+        composeRule.onNodeWithContentDescription(context.getString(R.string.player_close_artwork)).performClick()
+        composeRule.onNodeWithTag("fullscreen-artwork").assertDoesNotExist()
+        assertTrue(original.sameAs(cover.captureToImage().asAndroidBitmap()))
     }
 
     @Test fun fullscreenArtworkInterpolatesCoverBoundsInBothDirections() {

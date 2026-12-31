@@ -21,7 +21,6 @@ import app.autplay.data.settings.NonSecretSettingsStore
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.playback.AutPlayPlaybackService
 import app.autplay.playback.PlaybackRuntimeState
-import app.autplay.playback.PlaybackUnavailableReason
 import app.autplay.playback.isMissingPlaybackAudio
 import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.playback.isResolvedPlaybackSource
@@ -74,13 +73,16 @@ class PlaybackPresentationAdapter(
     private val observingSurfaces = mutableSetOf<String>()
     private var ticker: Job? = null
     private var gesture: TimelineSeekGesture.State = TimelineSeekGesture.Idle
+    // A second touch may turn into scrolling or be cancelled while the first seek is in flight.
+    private class SeekRefresh(val committed: PlaybackPresentationState, val timeout: Job)
+    private var seekRefresh: SeekRefresh? = null
 
     private val listener = object : Player.Listener {
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             if (shouldRestoreDismissedMiniPlayer(playWhenReady, reason)) setMiniPlayerDismissed(false)
         }
         override fun onEvents(player: Player, events: Player.Events) {
-            publishFromController()
+            publishFromController(positionChanged = events.contains(Player.EVENT_POSITION_DISCONTINUITY))
             if (!foreground && !canKeepControllerInBackground()) releaseController()
         }
     }
@@ -128,6 +130,7 @@ class PlaybackPresentationAdapter(
 
     override fun onStop(owner: LifecycleOwner) {
         foreground = false
+        cancelSeekRefresh()
         gesture = TimelineSeekGesture.Idle
         updateTicker()
         if (canKeepControllerInBackground()) publishFromController() else releaseController()
@@ -142,20 +145,25 @@ class PlaybackPresentationAdapter(
         updateTicker()
     }
 
+    private fun cancelSeekRefresh() {
+        seekRefresh?.timeout?.cancel()
+        seekRefresh = null
+    }
+
     fun beginSeek(displayed: PlaybackPresentationState, targetMs: Long) {
         gesture = TimelineSeekGesture.begin(_state.value, targetMs, displayed)
-        publishFromController()
     }
 
     fun updateSeek(targetMs: Long) {
+        // The rail owns the live preview. Don't read the controller and recompose the app
+        // for every motion event; normal controller updates still revalidate this gesture.
         gesture = TimelineSeekGesture.drag(gesture, targetMs)
-        publishFromController()
     }
 
     /** Only the slider owning a preview can cancel it. Other surfaces may detach during a drag. */
     fun cancelSeek() {
         gesture = TimelineSeekGesture.Idle
-        _state.value = _state.value.copy(seekPreviewPositionMs = null)
+        _state.value = _state.value.copy(seekPreviewPositionMs = seekRefresh?.committed?.seekPreviewPositionMs)
     }
 
     /** Sends one seek only after the authoritative state and gate are rechecked. */
@@ -164,22 +172,29 @@ class PlaybackPresentationAdapter(
         gesture = result.state
         val commit = result.commit ?: run { publishFromController(); return }
         val current = controller ?: run { publishFromController(); return }
-        PlaybackCommandBoundary.commitSeek(
+        val sent = PlaybackCommandBoundary.commitSeek(
             port = commandPort(current),
             context = commandContext(current),
             commit = commit,
             seekable = current.isCurrentMediaItemSeekable && !current.isCurrentMediaItemLive,
         )
-        publishFromController()
+        if (!sent) return publishFromController()
+        // A tick can arrive before the service acknowledges the seek. Allow one full
+        // presentation interval, even if a paused player ignores the command.
+        cancelSeekRefresh()
+        val committed = _state.value.copy(seekPreviewPositionMs = commit.positionMs)
+        seekRefresh = SeekRefresh(committed, scope.launch {
+            delay(PRESENTATION_TICK_MS)
+            seekRefresh = null
+            publishFromController()
+        })
+        _state.value = committed
     }
 
     fun resumeIfPaused(snapshotId: String) {
         val current = controller ?: return
         val context = commandContext(current) as? ActiveQueueContext.Loaded ?: return
-        if (context.snapshotId == snapshotId && !commandPort(current).hasPlayIntent &&
-            gateFor(current, context, Player.COMMAND_PLAY_PAUSE) is PlaybackControlGate.Allowed
-        ) {
-            current.play()
+        if (context.snapshotId == snapshotId && PlaybackCommandBoundary.playIfPaused(commandPort(current), context)) {
             publishFromController()
         }
     }
@@ -316,7 +331,7 @@ class PlaybackPresentationAdapter(
         }
     }
 
-    private fun publishFromController() {
+    private fun publishFromController(positionChanged: Boolean = false) {
         if (!dismissalRestored) return
         val current = controller ?: run {
             publishDisconnected()
@@ -342,10 +357,11 @@ class PlaybackPresentationAdapter(
         val duration = current.duration.takeIf { it != androidx.media3.common.C.TIME_UNSET && it >= 0 }
         val live = current.isCurrentMediaItemLive
         val seekable = current.isCurrentMediaItemSeekable && !live && duration != null
-        val audioMissing = itemMetadata.extras?.getString("unavailable_reason").isMissingPlaybackAudio()
-        val gate = gateFor(current, context, Player.COMMAND_PLAY_PAUSE)
+        val port = commandPort(current)
+        val audioMissing = port.unavailableReason.isMissingPlaybackAudio()
+        val gate = PlaybackCommandBoundary.gate(port, context, Player.COMMAND_PLAY_PAUSE)
         val seekEnabled =
-            gateFor(current, context, Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, seekable = seekable) is PlaybackControlGate.Allowed
+            PlaybackCommandBoundary.gate(port, context, Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, seekable) is PlaybackControlGate.Allowed
         val next = PlaybackPresentationState(
             miniPlayerDismissed = _state.value.miniPlayerDismissed,
             mediaId = mediaId,
@@ -363,8 +379,7 @@ class PlaybackPresentationAdapter(
             audioMissing = audioMissing,
             canContinueWave = audioMissing && current.repeatMode == Player.REPEAT_MODE_OFF &&
                 PersonalWaveSession.isPersonalQueue((context as? ActiveQueueContext.Loaded)?.sourceContextId),
-            vaultNetworkUnavailable = itemMetadata.extras?.getString("unavailable_reason") ==
-                PlaybackUnavailableReason.VAULT_NETWORK_UNAVAILABLE.name ||
+            vaultNetworkUnavailable = port.variantLookupFailed ||
                 (current.playbackState == Player.STATE_IDLE && runtime?.unavailableReason == "NETWORK_RECOVERY_EXHAUSTED"),
             connection = PlaybackConnectionState.Connected,
             playbackStatus = when (current.playbackState) {
@@ -373,7 +388,7 @@ class PlaybackPresentationAdapter(
                 Player.STATE_ENDED -> PlaybackStatus.Ended
                 else -> PlaybackStatus.Idle
             },
-            source = when (current.mediaMetadata.extras?.getString("selected_source")) {
+            source = when (itemMetadata.extras?.getString("selected_source") ?: metadata.extras?.getString("selected_source")) {
                 "LOCAL_URI" -> PlaybackSourcePresentation.Local
                 "MEDIA3_DOWNLOAD" -> PlaybackSourcePresentation.Download
                 "VAULT_STREAM" -> PlaybackSourcePresentation.Vault
@@ -381,13 +396,14 @@ class PlaybackPresentationAdapter(
             },
             context = context,
             controls = gate,
+            vaultRetryEnabled = PlaybackCommandBoundary.canRetryVariant(port, context),
             dismissEnabled = PlaybackCommandGate.evaluateDismissal(context, mediaId,
                 current.isCommandAvailable(Player.COMMAND_PLAY_PAUSE)) is PlaybackControlGate.Allowed,
             previousMediaId = adjacentMediaId(current, context, forward = false),
             nextMediaId = adjacentMediaId(current, context, forward = true),
             seekEnabled = seekEnabled,
-            shuffleEnabled = gateFor(current, context, Player.COMMAND_SET_SHUFFLE_MODE) is PlaybackControlGate.Allowed,
-            repeatEnabled = gateFor(current, context, Player.COMMAND_SET_REPEAT_MODE) is PlaybackControlGate.Allowed,
+            shuffleEnabled = PlaybackCommandBoundary.gate(port, context, Player.COMMAND_SET_SHUFFLE_MODE) is PlaybackControlGate.Allowed,
+            repeatEnabled = PlaybackCommandBoundary.gate(port, context, Player.COMMAND_SET_REPEAT_MODE) is PlaybackControlGate.Allowed,
             shuffleModeEnabled = current.shuffleModeEnabled,
             repeatOnce = PlaybackRuntimeState.state.value.let { it.queueEntryId == mediaId && it.repeatMode == "ONCE" },
             repeatMode = when (current.repeatMode) {
@@ -397,7 +413,9 @@ class PlaybackPresentationAdapter(
             },
         )
         gesture = TimelineSeekGesture.reconcile(gesture, next)
-        _state.value = next.copy(seekPreviewPositionMs = (gesture as? TimelineSeekGesture.Dragging)?.targetMs)
+        val pending = pendingSeekPosition(seekRefresh?.committed, next, positionChanged)
+        if (pending == null) cancelSeekRefresh()
+        _state.value = next.copy(seekPreviewPositionMs = (gesture as? TimelineSeekGesture.Dragging)?.targetMs ?: pending)
         updateTicker()
     }
 
@@ -414,20 +432,6 @@ class PlaybackPresentationAdapter(
         if (index !in 0 until controller.mediaItemCount) return null
         return controller.getMediaItemAt(index).mediaId.takeIf(String::isNotBlank)
     }
-
-    private fun gateFor(
-        controller: MediaController,
-        context: ActiveQueueContext,
-        command: Int,
-        seekable: Boolean? = null,
-    ): PlaybackControlGate =
-        PlaybackCommandGate.evaluate(
-            context = context,
-            mediaId = controller.currentMediaItem?.mediaId,
-            commandAvailable = controller.isCommandAvailable(command),
-            sourceAvailable = controller.currentMediaItem.isResolvedPlaybackSource(),
-            seekable = seekable,
-        )
 
     private fun updateTicker() {
         val shouldTick = PlaybackPresentationCadence.shouldTick(
@@ -506,6 +510,7 @@ class PlaybackPresentationAdapter(
     }
 
     private fun publishWithoutCurrentItem(context: ActiveQueueContext, connection: PlaybackConnectionState) {
+        cancelSeekRefresh()
         gesture = TimelineSeekGesture.Idle
         val previous = _state.value
         val confirmed = previous.takeIf {
@@ -519,6 +524,7 @@ class PlaybackPresentationAdapter(
             context = context,
             connection = connection,
             controls = PlaybackCommandGate.evaluate(context, confirmed?.mediaId, commandAvailable = false),
+            vaultRetryEnabled = false,
             dismissEnabled = false,
             seekEnabled = false,
             shuffleEnabled = false,
@@ -552,6 +558,21 @@ internal class MiniPlayerDismissalCheckpoint(
     suspend fun persist(dismissed: Boolean) {
         settingsStore.mutate { it.copy(miniPlayerDismissed = dismissed) }
     }
+}
+
+/** A delayed discontinuity for an earlier seek must not erase the more recent target. */
+internal fun pendingSeekPosition(
+    previous: PlaybackPresentationState?,
+    next: PlaybackPresentationState,
+    positionChanged: Boolean,
+): Long? {
+    val target = previous?.seekPreviewPositionMs ?: return null
+    if (!next.canSeek || previous.mediaId != next.mediaId || previous.durationMs != next.durationMs) return null
+    if ((previous.context as? ActiveQueueContext.Loaded)?.snapshotId !=
+        (next.context as? ActiveQueueContext.Loaded)?.snapshotId) return null
+    val distance = kotlin.math.abs(next.positionMs - target)
+    if (distance == 0L || (positionChanged && distance <= PlaybackPresentationCadence.intervalMs)) return null
+    return target
 }
 
 internal fun shouldRestoreDismissedMiniPlayer(playWhenReady: Boolean, reason: Int): Boolean =

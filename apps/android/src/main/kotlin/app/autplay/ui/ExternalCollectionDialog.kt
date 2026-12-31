@@ -30,9 +30,27 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+// A resolved link can change kind, e.g. a SoundCloud set is a playlist or album.
+// Check every response, including resumed imports, before exposing a confirm action.
+internal suspend fun readImportPreview(
+    initial: ExternalCollection,
+    favoritesOnly: Boolean,
+    resume: suspend (String) -> ExternalCollection,
+    display: (ExternalCollection) -> Unit,
+): ExternalCollection? {
+    var page = initial
+    while (true) {
+        if (favoritesOnly && page.action != "FAVORITES") return null
+        display(page)
+        if (page.state != "READING") return page
+        page = resume(page.operation)
+    }
+}
+
 @Composable
 internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: String, initialFavorites: Boolean,
-                                      onFavoritesSaved: (() -> Unit)? = null, onClose: () -> Unit) = key(binding, initialLink, initialFavorites) {
+                                      onFavoritesSaved: (() -> Unit)? = null, onClose: () -> Unit) =
+    key(binding, initialLink, initialFavorites, onFavoritesSaved != null) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     suspend fun service() = AutPlayRuntime.serverFeatures(context, binding)
@@ -43,7 +61,7 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
     var artistOperation by rememberSaveable { mutableStateOf<String?>(null) }
     val artistLink = remember(link) { isYandexArtistLink(link) }
     val favoritesOnly = onFavoritesSaved != null
-    val importFavorites = favorites && !artistLink
+    val importFavorites = (favoritesOnly || favorites) && !artistLink
     var preview by remember { mutableStateOf<ExternalCollection?>(null) }
     var recent by remember { mutableStateOf(emptyList<Pair<String, String>>()) }
     var registered by remember { mutableStateOf<String?>(null) }
@@ -57,11 +75,14 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
         followUpPending = false
         scope.launch {
             try {
-                var page = block()
-                preview = page
-                while (page.state == "READING") {
-                    page = service().resumeCollection(page.operation)
-                    preview = page
+                val page = readImportPreview(
+                    block(), favoritesOnly, resume = { service().resumeCollection(it) }, display = { preview = it },
+                )
+                if (page == null) {
+                    preview = null
+                    operation = null
+                    error = R.string.artist_setup_wrong_import
+                    return@launch
                 }
                 if (page.state == "SAVED" && registered != page.operation) {
                     // The save is committed. Hand off local work even if the dialog closes.
@@ -93,6 +114,7 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
                     "soundcloud_not_configured", "spotify_not_configured" -> R.string.ext_not_configured
                     "choose_favorites" -> R.string.ext_choose_favorites
                     "artist_is_not_favorites" -> R.string.yandex_artist_favorites
+                    "album_is_not_favorites" -> R.string.artist_setup_wrong_import
                     "collection_too_large" -> if (artistLink) R.string.yandex_artist_too_large else R.string.ext_failed
                     "source_access_required", "playlist_ownership_required" -> R.string.ext_access
                     "rate_limited" -> R.string.ext_rate
@@ -107,7 +129,7 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
         }
     }
     LaunchedEffect(binding) {
-        try { recent = service().recentCollections() }
+        try { recent = service().recentCollections(favoritesOnly) }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { /* The link field can still be used. */ }
     }
@@ -135,7 +157,7 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
                     error = 0
                     if (!favoritesOnly && isYandexArtistLink(link)) favorites = false
                 }, singleLine = true, enabled = !busy, modifier = Modifier.testTag("external-link"),
-                    label = { Text(stringResource(R.string.ext_link)) })
+                    label = { Text(stringResource(if (favoritesOnly) R.string.artist_setup_link else R.string.ext_link)) })
                 if (artistLink) Text(stringResource(if (favoritesOnly) R.string.yandex_artist_favorites
                     else R.string.yandex_artist_import))
                 if (!favoritesOnly && !artistLink) Row { Checkbox(favorites, { favorites = it; operation = null },
@@ -159,7 +181,7 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
                 if (!page.complete && page.state in setOf("PREVIEW", "SESSION_PREVIEW")) Text(stringResource(R.string.ext_partial))
                 if (page.state == "SESSION_PREVIEW") Text(stringResource(R.string.ext_session))
                 if (artistPreview && page.state == "PREVIEW") Text(stringResource(R.string.yandex_artist_import))
-                page.setLinks.forEach { (url, name) ->
+                if (!favoritesOnly) page.setLinks.forEach { (url, name) ->
                     TextButton(enabled = !busy, onClick = {
                         val id = UUID.randomUUID().toString()
                         load { service().startCollection(url, false, id, false) }

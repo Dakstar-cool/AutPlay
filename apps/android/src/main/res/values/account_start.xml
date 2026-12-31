@@ -3,7 +3,7 @@
     <string name="onboarding_sona_title">Sona account</string>
     <string name="onboarding_register_mode">Register</string>
     <string name="onboarding_login_submit">Sign in</string>
-    <string name="account_start_server_detail">Sign in or create a server account</string>
+    <string name="account_start_server_detail">Sign in with a username and password</string>
     <string name="account_start_local_detail">Play music stored on this phone</string>
     <string name="account_start_second_detail">Scan a QR code from your first phone</string>
     <string name="account_start_existing">Already have an account?</string>

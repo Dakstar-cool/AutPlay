@@ -87,6 +87,7 @@ public fun AutPlayAdaptiveShell(
     artistDetailTitle: String? = null,
     artistDetailCollapsed: Boolean = false,
     librarySectionTitle: String? = null,
+    accountSectionTitle: String? = null,
     content: @Composable (
         destination: UiDestination,
         contentPadding: PaddingValues,
@@ -128,6 +129,7 @@ public fun AutPlayAdaptiveShell(
                     titleOverride = when {
                         artistDetailTitle != null -> artistDetailTitle.takeIf { artistDetailCollapsed }.orEmpty()
                         selectedDestination == UiDestination.Library -> librarySectionTitle
+                        selectedDestination == UiDestination.SettingsAccount -> accountSectionTitle
                         else -> null
                     },
                     containerColor = if (transparentBackdrop) Color.Transparent else backdropTint ?: background,
@@ -265,7 +267,7 @@ private fun CompactNavigationBar(
 ) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLowest) {
         Row(
-            Modifier.fillMaxWidth().navigationBarsPadding().height(61.dp).padding(horizontal = 6.dp)
+            Modifier.fillMaxWidth().navigationBarsPadding().height(55.dp).padding(horizontal = 6.dp)
                 .selectableGroup().testTag("compact-navigation"),
             verticalAlignment = Alignment.CenterVertically,
         ) {

@@ -755,6 +755,7 @@ internal fun buildLegacySecondaryRouteActions(
         shareOwnerAccountInvitation = shareOwnerAccountInvitation,
         admission = app.autplay.ui.profilepairing.AdmissionActions(
             request = { admissionSnapshot?.let(admissionRuntime::request) },
+            usePassword = { admissionRuntime.usePassword() },
             confirmComparison = admissionRuntime::confirmComparison,
             poll = admissionRuntime::poll,
             confirmAccount = admissionRuntime::confirmAccount,

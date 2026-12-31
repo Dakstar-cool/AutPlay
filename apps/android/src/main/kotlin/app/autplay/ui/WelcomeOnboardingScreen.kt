@@ -326,6 +326,8 @@ public fun WelcomeOnboardingScreen(
             if (choosingConnection) {
                 AccountEntryOption(R.string.onboarding_connect_sona, R.drawable.ic_autplay_server,
                     { changeStep(OnboardingStep.SignIn) }, R.string.account_start_server_detail, primary = true)
+                if (canRegister) AccountEntryOption(R.string.account_register_direct, R.drawable.ic_account_qr,
+                    { changeStep(OnboardingStep.Register) }, R.string.account_registration_detail)
                 AccountEntryOption(R.string.onboarding_listen_offline, R.drawable.ic_autplay_phone_audio,
                     { changeStep(OnboardingStep.Local) }, R.string.account_start_local_detail)
                 if (onConnectPhone != null || onRecoverAccount != null) {
@@ -350,6 +352,7 @@ public fun WelcomeOnboardingScreen(
                 } else if (signedOutId != null) {
                     Text(stringResource(R.string.account_start_saved, signedOutId), style = MaterialTheme.typography.titleMedium)
                 }
+                Text(stringResource(R.string.account_server_address_help), style = MaterialTheme.typography.bodyMedium)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
@@ -379,6 +382,8 @@ public fun WelcomeOnboardingScreen(
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     ) { Text(stringResource(R.string.account_start_keep_address)) }
                 }
+                if (owner == null) Text(stringResource(if (signingIn) R.string.account_login_help else R.string.account_register_help),
+                    style = MaterialTheme.typography.bodyMedium)
             } else Text(stringResource(R.string.account_start_local_id), style = MaterialTheme.typography.bodyMedium)
             if (owner == null) OutlinedTextField(
                 value = publicIdInput,
@@ -442,6 +447,7 @@ public fun WelcomeOnboardingScreen(
                     "FIRST_BIND_CEREMONY_BUSY", "ACCOUNT_CONNECTION_OUTCOME_PENDING" -> R.string.self_pairing_busy
                     "ACCOUNT_SERVER_IDENTITY_CHANGED" -> R.string.admission_identity_changed
                     "REGISTRATION_CLOSED" -> R.string.onboarding_registration_closed
+                    "ACCOUNT_SERVER_UNAVAILABLE", "SERVER_UNAVAILABLE" -> R.string.settings_account_check_network
                     else -> R.string.portable_account_operation_failed
                 }
                 val diagnostic = serverConnectionIssue().takeIf { usesServer && message == R.string.portable_account_operation_failed }

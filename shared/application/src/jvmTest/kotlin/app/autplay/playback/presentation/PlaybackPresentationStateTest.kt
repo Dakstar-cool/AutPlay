@@ -27,6 +27,24 @@ class PlaybackPresentationStateTest {
     }
 
     @Test
+    fun vaultRetryEnablesOnlyPlayWhileNavigationAndSleepTimerStayLocked() {
+        val state = PlaybackPresentationState(
+            mediaId = "entry-1",
+            context = ordinary,
+            controls = PlaybackCommandGate.evaluate(ordinary, "entry-1", commandAvailable = true, sourceAvailable = false),
+            vaultNetworkUnavailable = true,
+            vaultRetryEnabled = true,
+            nextMediaId = "entry-2",
+        )
+        assertTrue(state.canTogglePlayPause)
+        assertFalse(state.canNavigateQueue)
+        assertFalse(state.controls is PlaybackControlGate.Allowed)
+        assertFalse(state.copy(vaultRetryEnabled = false).canTogglePlayPause)
+        assertFalse(state.copy(playWhenReady = true).canTogglePlayPause)
+        assertFalse(state.copy(controls = PlaybackControlGate.Locked(PlaybackControlLockReason.WAVE_QUEUE)).canTogglePlayPause)
+    }
+
+    @Test
     fun unknownLiveAndNonSeekableStatesCannotSeek() {
         val unknown = PlaybackPresentationState(context = ordinary)
         val live = PlaybackPresentationState(mediaId = "entry-1", durationMs = 20_000, isLive = true, isSeekable = false, context = ordinary, controls = PlaybackControlGate.Allowed)

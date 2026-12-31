@@ -53,6 +53,7 @@ internal fun ProfileIdentityCard(
     actions: SocialActions,
     serverAvailable: Boolean,
     name: String?,
+    onEditAvatar: () -> Unit,
 ) = key(settings.activeServerProfileId, settings.activeUserId, settings.portableAccountId, settings.accountSignedOut) {
     val registration = state.publicIdRegistration
     val confirmed = (registration as? PublicIdRegistrationState.Confirmed)?.publicId
@@ -68,7 +69,7 @@ internal fun ProfileIdentityCard(
                 .padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            ProfilePortrait(settings)
+            ProfilePortrait(settings, onEditAvatar)
             val title = when {
                 confirmed != null && (name.isNullOrBlank() || name.removePrefix("@") == confirmed) -> "@$confirmed"
                 !name.isNullOrBlank() -> name
@@ -118,7 +119,7 @@ internal fun ProfileIdentityCard(
 }
 
 @Composable
-private fun ProfilePortrait(settings: NonSecretSettings) {
+private fun ProfilePortrait(settings: NonSecretSettings, onEditAvatar: () -> Unit) {
     val color = MaterialTheme.colorScheme.primary
     Box(Modifier.fillMaxWidth().height(96.dp), contentAlignment = Alignment.Center) {
         Canvas(Modifier.matchParentSize()) {
@@ -135,7 +136,7 @@ private fun ProfilePortrait(settings: NonSecretSettings) {
                 }
             }
         }
-        SettingsProfileAvatar(settings, Modifier.size(92.dp))
+        SettingsProfileAvatar(settings, Modifier.size(92.dp), onEdit = onEditAvatar)
     }
 }
 

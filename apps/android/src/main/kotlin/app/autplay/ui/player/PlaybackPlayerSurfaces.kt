@@ -1,5 +1,6 @@
 package app.autplay.ui.player
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 
@@ -79,6 +80,8 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.testTag
@@ -143,7 +146,7 @@ public fun PlaybackMiniPlayer(
     onDismiss: (() -> Unit)? = null,
     onPrevious: (() -> Unit)? = null,
     onNext: (() -> Unit)? = null,
-    onChooseArtists: (() -> Unit)? = null,
+    onOpenAlbum: (() -> Unit)? = null,
     artworkArtist: app.autplay.application.artist.ArtistSummary? = null,
     swipeTargets: HomeSwipeTargets = HomeSwipeTargets(),
 ) {
@@ -169,7 +172,7 @@ public fun PlaybackMiniPlayer(
     ) {
         Column {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 MiniPlayerTrackAnimation(
@@ -181,11 +184,22 @@ public fun PlaybackMiniPlayer(
                     ),
                     modifier = Modifier.weight(1f).padding(end = 4.dp),
                 ) { displayed, preview ->
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         val cover = if (preview == null) {
                             rememberArtworkPainter(rememberTrackOrArtistArtworkBitmap(state.localTrackRefId, state.artist, artworkArtist))
                         } else rememberTrackArtwork(preview.trackRefId)
-                        AutPlayArtwork(displayed.title, size = 40.dp, painter = cover)
+                        val album = onOpenAlbum?.takeIf {
+                            preview == null && displayed.id == state.mediaId && !trackMotion.awaitingPlayback
+                        }
+                        val albumLabel = stringResource(R.string.player_open_track_album)
+                        val albumAction = if (album == null) Modifier else Modifier
+                            .testTag("mini-player-open-album")
+                            .clip(MaterialTheme.shapes.small)
+                            .clickable(role = androidx.compose.ui.semantics.Role.Button, onClick = album)
+                            .semantics { contentDescription = albumLabel }
+                        Box(Modifier.size(48.dp).then(albumAction), contentAlignment = Alignment.Center) {
+                            AutPlayArtwork(displayed.title, size = 40.dp, painter = cover)
+                        }
                         Column(Modifier.weight(1f)) {
                             MarqueeTrackTitle(
                                 displayed.title,
@@ -195,11 +209,7 @@ public fun PlaybackMiniPlayer(
                             )
                             Text(
                                 displayed.artist,
-                                modifier = if (preview != null || onChooseArtists == null || displayed.id != state.mediaId) Modifier else
-                                    Modifier.testTag("mini-player-open-artists").clickable(
-                                        onClickLabel = stringResource(R.string.library_section_artists),
-                                        onClick = onChooseArtists,
-                                    ),
+                                modifier = Modifier.testTag("mini-player-artist"),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = miniColors.onSurfaceVariant,
                                 maxLines = 1,
@@ -223,7 +233,7 @@ public fun PlaybackMiniPlayer(
                     enabled = state.canTogglePlayPause,
                 )
             }
-            PlaybackProgressTrack(state, Modifier.fillMaxWidth().height(2.dp), miniColors)
+            PlaybackProgressTrack(state, Modifier.fillMaxWidth().height(2.dp).testTag("mini-player-progress"), miniColors)
         }
     }
 }
@@ -325,6 +335,7 @@ public fun NowPlayingScreen(
     var collapseCoverBounds by remember { mutableStateOf(Rect.Zero) }
     var coverOnScreen by remember { mutableStateOf(Rect.Zero) }
     var viewingArtwork by rememberSaveable { mutableStateOf(false) }
+    val artworkProgress = remember { Animatable(0f) }
     val trackSwipe = rememberHomeCarouselMotion(mediaId, state.localTrackRefId)
     val previousAction by rememberUpdatedState(onPrevious)
     val nextAction by rememberUpdatedState(onNext)
@@ -443,7 +454,10 @@ public fun NowPlayingScreen(
                                     val width = minOf(frame.width, frame.height * ratio)
                                     val half = Offset(width / 2, width / ratio / 2)
                                     coverOnScreen = Rect(frame.center - half, frame.center + half)
-                                }.graphicsLayer { alpha = if (viewingArtwork) 0f else 1f }.testTag("player-cover"),
+                                }.graphicsLayer {
+                                    // The dialog has its own layout pass. Keep the source until the image moves.
+                                    alpha = if (animations && artworkProgress.value > 0f) 0f else 1f
+                                }.testTag("player-cover"),
                             )
                         },
                     ) {
@@ -475,8 +489,16 @@ public fun NowPlayingScreen(
                                     }
                                 }),
                             )
-                            PlaybackTimeline(state, onSeekBegin, onSeekUpdate, accent, onSeekCancel) { onSeekCommit() }
-                            DirectControlMessage(state)
+                            val message = directControlMessage(state)
+                            val inlineBuffering = message == R.string.player_buffering && !state.isLive &&
+                                (state.durationMs ?: 0) > 0
+                            PlaybackTimeline(state, onSeekBegin, onSeekUpdate, accent, onSeekCancel, inlineBuffering) {
+                                onSeekCommit()
+                            }
+                            if (message != null && !inlineBuffering) {
+                                Text(stringResource(message), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                    color = AutPlayTokens.colors.mutedText, textAlign = TextAlign.Center)
+                            }
                             if (onToggleRoomPlayback == null) app.autplay.ui.playlist.MomentButton(state)
                             if (state.audioMissing && onRecoverAudio != null) {
                                 val pending = pendingDownloadLabel(downloadState)
@@ -514,6 +536,7 @@ public fun NowPlayingScreen(
             painter = artworkPainter,
             coverOnScreen = coverOnScreen,
             animations = animations,
+            progress = artworkProgress,
             onClosed = { viewingArtwork = false },
         )
     }
@@ -868,9 +891,7 @@ private fun PlaybackProgressTrack(
     modifier: Modifier,
     colors: ColorScheme,
 ) {
-    val duration = state.durationMs?.takeIf { it > 0 } ?: 1L
-    val played = (state.seekPreviewPositionMs ?: state.positionMs).coerceIn(0, duration).toFloat() / duration
-    val buffered = state.bufferedPositionMs.coerceIn(0, duration).toFloat() / duration
+    val duration = state.durationMs?.takeIf { it > 0 && !state.isLive }
     Canvas(modifier) {
         val height = size.height
         val radius = CornerRadius(height / 2f)
@@ -881,16 +902,19 @@ private fun PlaybackProgressTrack(
                 androidx.compose.ui.geometry.Size(width, height), radius)
         }
         segment(colors.surfaceVariant, 1f)
-        drawLine(colors.outline, Offset(0f, center.y), Offset(size.width, center.y), strokeWidth = 1.dp.toPx())
-        segment(colors.outlineVariant, buffered)
+        if (duration == null) return@Canvas
+        val played = (state.seekPreviewPositionMs ?: state.positionMs).coerceIn(0, duration).toFloat() / duration
+        if (state.source == PlaybackSourcePresentation.Vault) {
+            val buffered = state.bufferedPositionMs.coerceIn(0, duration).toFloat() / duration
+            if (buffered > played) segment(lerp(colors.surfaceVariant, colors.primary, .35f), buffered)
+        }
         segment(colors.primary, played)
     }
 }
 
-@Composable
-private fun DirectControlMessage(state: PlaybackPresentationState) {
+private fun directControlMessage(state: PlaybackPresentationState): Int? {
     val reason = (state.controls as? PlaybackControlGate.Locked)?.reason
-    val message = when {
+    return when {
         reason == PlaybackControlLockReason.WAVE_QUEUE -> R.string.player_timeline_locked_wave
         state.vaultNetworkUnavailable -> R.string.player_vault_network_unavailable
         state.audioMissing -> R.string.player_audio_missing
@@ -903,9 +927,6 @@ private fun DirectControlMessage(state: PlaybackPresentationState) {
         reason != null -> R.string.player_controls_unavailable
         state.playbackStatus == PlaybackStatus.Buffering -> R.string.player_buffering
         else -> null
-    }
-    if (message != null) {
-        Text(stringResource(message), color = AutPlayTokens.colors.mutedText, textAlign = TextAlign.Center)
     }
 }
 

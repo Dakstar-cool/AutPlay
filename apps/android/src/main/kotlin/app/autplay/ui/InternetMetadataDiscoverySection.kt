@@ -56,7 +56,7 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
     artistHeaderIncludesDownload: Boolean = false, artistPublicCounts: Map<String, Long> = emptyMap(),
     searchArtists: List<CoreArtistUiItem> = emptyList(), onOpenSearchArtist: (String) -> Unit = {},
     searchAlbums: List<CoreCollectionUiItem> = emptyList(), onOpenSearchAlbum: (String) -> Unit = {},
-    initialArtistReleases: Boolean = false) {
+    initialArtistReleases: Boolean = false, artistProgressVisible: Boolean = false) {
     val context = LocalContext.current
     val settings by remember { applicationNonSecretSettingsStore(context).settings }.collectAsState(initial = null)
     val profile = if (session != null) session.binding?.serverProfileId else settings?.activeServerProfileId
@@ -323,7 +323,7 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
         }
         when {
             profile == null || user == null || device == null -> Text(stringResource(R.string.music_need_server))
-            loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+            loading -> if (!artistPage || !artistProgressVisible) CatalogueLoading()
             pageError != null -> {
                 CatalogueErrorText(pageError)
                 TextButton(onClick = { retry++ }) { Text(stringResource(R.string.music_retry)) }
@@ -474,7 +474,7 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                 Text(stringResource(R.string.music_catalogue_more))
             }
         }
-        if (contextLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (contextLoading && !loading && !(artistPage && artistProgressVisible)) CatalogueLoading()
         if (contextError != null) {
             CatalogueErrorText(contextError)
             TextButton(modifier = Modifier.testTag("catalogue-context-retry"), onClick = { selected?.let { selectionSequence++; selected = it.copy(attempt = selectionSequence) } }) {
@@ -490,6 +490,12 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                 })
         }
     }
+}
+
+@Composable
+private fun CatalogueLoading() {
+    if (rememberInterfaceAnimationsEnabled()) LinearProgressIndicator(Modifier.fillMaxWidth())
+    else Text(stringResource(R.string.detail_loading), style = MaterialTheme.typography.bodySmall)
 }
 
 internal fun catalogueErrorCode(error: Exception): String = when (error) {

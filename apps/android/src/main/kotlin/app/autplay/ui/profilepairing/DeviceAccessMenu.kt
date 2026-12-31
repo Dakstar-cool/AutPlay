@@ -10,29 +10,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.SheetState
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -44,9 +30,7 @@ import app.autplay.R
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayPlatformIcon
 import app.autplay.ui.AutPlayTokens
-import app.autplay.ui.rememberInterfaceAnimationsEnabled
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DeviceAccessMenu(
     compact: Boolean,
@@ -55,11 +39,11 @@ internal fun DeviceAccessMenu(
     requestConfirmation: (ProfileRemoteAction) -> Unit,
 ) {
     val title = stringResource(R.string.device_access_manage)
-    var open by remember(compact, phone) { mutableStateOf(!compact) }
-    if (!compact) {
-        DeviceAccessRow(title, "profile-manage-access", open) { open = !open }
-        // The current phone is already named immediately above the inline controls.
-        if (open) AccessOptions(null, busy, requestConfirmation)
+    val pages = requireNotNull(LocalAccountNavigationHost.current)
+    if (!compact || pages.page == AccountPage.Access) {
+        Column(Modifier.fillMaxWidth().testTag("profile-access-page")) {
+            AccessOptions(phone.takeIf { compact }, busy, requestConfirmation)
+        }
         return
     }
 
@@ -67,7 +51,7 @@ internal fun DeviceAccessMenu(
         AccessDivider()
         Row(
             Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("profile-manage-access")
-                .clickable(role = Role.Button) { open = true },
+                .clickable(role = Role.Button) { pages.open(AccountPage.Access, title) },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -77,38 +61,6 @@ internal fun DeviceAccessMenu(
                 Text(stringResource(R.string.device_access_manage_hint),
                     style = MaterialTheme.typography.bodySmall, color = AutPlayTokens.colors.mutedText)
             }
-            AccessArrow()
-        }
-    }
-    if (!open) return
-    val density = LocalDensity.current
-    val sheet = if (rememberInterfaceAnimationsEnabled()) {
-        rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    } else remember(density) {
-        SheetState(
-            skipPartiallyExpanded = true,
-            positionalThreshold = { with(density) { 56.dp.toPx() } },
-            velocityThreshold = { with(density) { 125.dp.toPx() } },
-            initialValue = SheetValue.Expanded,
-        )
-    }
-    ModalBottomSheet(
-        onDismissRequest = { open = false },
-        sheetState = sheet,
-        containerColor = AutPlayTokens.colors.raisedSurface,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        tonalElevation = 0.dp,
-        modifier = Modifier.testTag("profile-access-sheet"),
-    ) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 20.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-                IconButton(onClick = { open = false }, modifier = Modifier.size(48.dp)) {
-                    AutPlayPlatformIcon(AutPlayIcon.Close, stringResource(R.string.music_close),
-                        Modifier.size(24.dp), AutPlayTokens.colors.mutedText)
-                }
-            }
-            AccessOptions(phone, busy, requestConfirmation)
         }
     }
 }
@@ -159,11 +111,5 @@ private fun AccessOption(action: ProfileRemoteAction, busy: Boolean, onClick: (P
             Text(stringResource(action.title), style = MaterialTheme.typography.titleSmall)
             Text(stringResource(action.summary), style = MaterialTheme.typography.bodySmall, color = AutPlayTokens.colors.mutedText)
         }
-        AccessArrow()
     }
-}
-
-@Composable
-private fun AccessArrow() {
-    AutPlayPlatformIcon(AutPlayIcon.ChevronDown, null, Modifier.size(18.dp).rotate(-90f), AutPlayTokens.colors.mutedText)
 }

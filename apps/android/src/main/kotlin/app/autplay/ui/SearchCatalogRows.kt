@@ -72,10 +72,10 @@ internal fun SearchArtistRow(
             artist.catalog.forEachIndexed { index, card ->
                 val detail = card.disambiguation ?: card.country ?: card.title
                 val caption = if (artist.catalog.size == 1) detail else stringResource(R.string.search_numbered_item, index + 1, detail)
-                DropdownMenuItem(text = { Text(stringResource(R.string.search_artist_catalog_tracks, caption)) },
+                AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.search_artist_catalog_tracks, caption)) },
                     modifier = Modifier.testTag("artist-tracks-" + card.entityId),
                     onClick = { dismiss(); openCatalog(card, false) })
-                if (index > 0) DropdownMenuItem(text = { Text(stringResource(R.string.search_artist_catalog_albums, caption)) },
+                if (index > 0) AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.search_artist_catalog_albums, caption)) },
                     modifier = Modifier.testTag("artist-albums-" + card.entityId),
                     onClick = { dismiss(); openCatalog(card, true) })
             }
@@ -257,11 +257,11 @@ private fun SearchEditionRow(
                 Modifier.padding(horizontal = 14.dp).size(20.dp).rotate(-90f), tint = AutPlayTokens.colors.mutedText)
         }
         if (more) TrackActionsMenu(Modifier.testTag("edition-actions-" + edition.key), R.string.search_edition_more) { dismiss ->
-            if (catalog != null) DropdownMenuItem(text = { Text(stringResource(R.string.search_edition_catalog)) },
+            if (catalog != null) AutPlayDropdownMenuItem(text = { Text(stringResource(R.string.search_edition_catalog)) },
                 modifier = Modifier.testTag("catalogue-browse-" + catalog.id),
                 onClick = { dismiss(); openCatalog(catalog) })
             edition.library.drop(1).forEachIndexed { index, item ->
-                DropdownMenuItem(text = {
+                AutPlayDropdownMenuItem(text = {
                     Text(stringResource(R.string.search_numbered_item, index + 2, item.title) + " · " + destination)
                 }, modifier = Modifier.testTag("edition-library-" + item.id),
                     onClick = { dismiss(); openLibrary(item.id) })

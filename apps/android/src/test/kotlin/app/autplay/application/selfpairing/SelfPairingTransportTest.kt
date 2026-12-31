@@ -1,5 +1,10 @@
 package app.autplay.application.selfpairing
 
+import app.autplay.data.security.CredentialStore
+import app.autplay.data.security.RefreshingSessionCredentials
+import app.autplay.data.security.SessionCredentialEnvelope
+import app.autplay.data.security.SessionCredentialEnvelopeCodec
+import app.autplay.domain.ServerProfileId
 import java.time.Duration
 import kotlinx.coroutines.runBlocking
 import okhttp3.Cookie
@@ -12,6 +17,31 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SelfPairingTransportTest {
+    @Test fun onlyExplicitSourceStatusDenialCanResolveAnExpiredQr() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val origin = server.url("/").toString().trimEnd('/')
+            val identity = SelfPairingIdentity(ID, 1, "a".repeat(64), origin, origin)
+            val profile = ServerProfileId(ID)
+            val credentials = object : CredentialStore {
+                override suspend fun read(profileId: ServerProfileId): ByteArray? = if (profileId == profile)
+                    SessionCredentialEnvelopeCodec.encode(SessionCredentialEnvelope("fixture-access", null, 0)) else null
+                override suspend fun write(profileId: ServerProfileId, material: ByteArray) = error("Unexpected write")
+                override suspend fun clear(profileId: ServerProfileId) = error("Unexpected clear")
+            }
+            val port = OkHttpSelfPairingTransport({ _, _ -> RefreshingSessionCredentials(origin, credentials) },
+                allowDevelopmentHttp = true)
+            val denied = """{"error":{"code":"self_pairing_unavailable"}}"""
+            for ((status, body, expected) in listOf(
+                Triple(403, denied, true), Triple(503, denied, false), Triple(403, "<html>gateway</html>", false),
+            )) {
+                server.enqueue(MockResponse().setResponseCode(status).addHeader("Cache-Control", "no-store").setBody(body))
+                val failure = runCatching { port.source(identity, profile, "status", ID) }.exceptionOrNull()
+                assertEquals(expected, (failure as SelfPairingRemoteFailure).statusDenied)
+            }
+        }
+    }
+
     @Test fun publicProofHasNoAmbientSessionAndNeverFollowsRedirects() = runBlocking {
         val server = MockWebServer()
         server.start()

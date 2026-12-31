@@ -3,6 +3,7 @@ package app.autplay.work
 import app.autplay.application.server.mergeUploadProgress
 import app.autplay.application.server.vaultUploadIntentId
 import app.autplay.application.sync.SyncStatus
+import app.autplay.application.sync.syncAttemptError
 import app.autplay.application.sync.syncNetworkErrorCode
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.data.local.entity.VaultUploadIntentEntity
@@ -76,6 +77,33 @@ class ServerWorkerPoliciesTest {
             SyncWorkerErrorDisposition.CANCEL,
             syncWorkerErrorDisposition(CancellationException("cancelled")),
         )
+    }
+
+    @Test
+    fun anOutageIsDistinctFromOneSlowRequestAndClearsAfterSuccess() {
+        val success = SyncStatus(0, 0, 0, 100L, "READY")
+        for (code in listOf("NETWORK_INTERRUPTED", "NETWORK_TIMEOUT", "SYNC_HTTP_408")) {
+            val first = syncAttemptError(null, code)
+            assertFalse(success.copy(lastErrorCode = first).serverUnavailable)
+            val repeated = syncAttemptError(first, code)
+            assertTrue(success.copy(lastErrorCode = repeated).serverUnavailable)
+            assertTrue(success.copy(lastErrorCode = syncAttemptError(repeated, code)).serverUnavailable)
+            assertFalse(success.copy(lastErrorCode = syncAttemptError(repeated, null)).serverUnavailable)
+            assertTrue(success.copy(lastErrorCode = syncAttemptError(repeated, "SYNC_HTTP_403")).accessDenied)
+        }
+        for (code in 502..504) {
+            assertTrue(success.copy(lastErrorCode = "SYNC_HTTP_$code").serverUnavailable)
+            assertTrue(success.copy(lastErrorCode = syncAttemptError("SYNC_HTTP_$code", "NETWORK_TIMEOUT")).serverUnavailable)
+            assertEquals(SyncWorkerErrorDisposition.RETRY, syncWorkerErrorDisposition(IllegalStateException("SYNC_HTTP_$code")))
+        }
+        assertFalse(success.copy(lastErrorCode = "SYNC_HTTP_429").serverUnavailable)
+        assertEquals("SYNC_HTTP_429", syncNetworkErrorCode(app.autplay.data.security.SessionRotationUnavailable(429)))
+        assertEquals(SyncWorkerErrorDisposition.FAILURE, syncWorkerErrorDisposition(IllegalStateException("SYNC_PAGE_STALLED")))
+        for (code in listOf("DEVICE_RESET_REQUIRED", "JOURNAL_RESET_REQUIRED")) {
+            assertEquals(SyncWorkerErrorDisposition.FAILURE, syncWorkerErrorDisposition(IllegalStateException(code)))
+            assertTrue(success.copy(lastErrorCode = code).journalMismatch)
+            assertFalse(success.copy(lastErrorCode = code).serverUnavailable)
+        }
     }
 
     @Test

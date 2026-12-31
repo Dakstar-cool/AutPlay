@@ -48,6 +48,27 @@ class WelcomeOnboardingScreenTest {
     private val phrase = "abcdefgh"
 
     @Test
+    fun firstScreenOffersRegistrationDirectlyAndExplainsServerQr() {
+        composeRule.setContent {
+            AutPlayTheme {
+                WelcomeOnboardingScreen(
+                    onComplete = { _, _ -> true },
+                    existingAccount = { _, _, _ -> true },
+                    newServerAccount = { _, _, _ -> true },
+                )
+            }
+        }
+        field(R.string.account_register_direct).performScrollTo().performClick()
+        field(R.string.onboarding_register_mode).assertIsSelected()
+        field(R.string.account_server_address_help).performScrollTo().assertIsDisplayed()
+        field(R.string.account_register_help).performScrollTo().assertIsDisplayed()
+        field(R.string.portable_account_password_repeat).performScrollTo().assertIsDisplayed()
+        field(R.string.onboarding_sign_in_mode).performScrollTo().performClick()
+        field(R.string.portable_account_password_repeat).assertDoesNotExist()
+        field(R.string.account_login_help).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
     fun largeTextKeepsBothModesReachableAndPasswordsSeparate() {
         composeRule.setContent {
             CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale = 2f)) {

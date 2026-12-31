@@ -171,7 +171,7 @@ internal fun TrackActionsMenu(
 @Composable
 internal fun AddToPlaylistMenu(onAdd: () -> Unit) {
     TrackActionsMenu { dismiss ->
-        androidx.compose.material3.DropdownMenuItem(
+        AutPlayDropdownMenuItem(
             text = { Text(stringResource(R.string.playlist_add_selected)) },
             onClick = { dismiss(); onAdd() },
         )

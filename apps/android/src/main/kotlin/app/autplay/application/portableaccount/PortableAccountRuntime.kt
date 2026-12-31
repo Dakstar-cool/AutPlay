@@ -203,7 +203,7 @@ class PortableAccountRuntime(
         } finally { gate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT) }
     }
 
-    internal enum class Enrollment { SIGN_IN, CONNECT_LOCAL, REGISTER_NEW }
+    internal enum class Enrollment { SIGN_IN, CONNECT_LOCAL, REGISTER_NEW, REGISTER_PROFILE }
 
     /** A form submission never authorizes replay of a previous signed request. */
     internal suspend fun connectOnboarding(
@@ -230,14 +230,18 @@ class PortableAccountRuntime(
     suspend fun registerNew(login: String, password: CharArray): Boolean =
         enroll(login, password, Enrollment.REGISTER_NEW)
 
+    suspend fun registerProfile(login: String, password: CharArray): Boolean =
+        enroll(login, password, Enrollment.REGISTER_PROFILE)
+
     private suspend fun enroll(login: String, password: CharArray, mode: Enrollment): Boolean = command {
         require(!credentials.hasPortableAccountPendingEnrollment()) { "ACCOUNT_CONNECTION_OUTCOME_PENDING" }
         val current = settings.settings.first()
         val publicId = requireNotNull(normalizeSocialPublicId(login)) { "PUBLIC_ID_INVALID" }
-        val creating = mode == Enrollment.REGISTER_NEW
+        val upgrading = mode == Enrollment.REGISTER_PROFILE
+        val creating = mode == Enrollment.REGISTER_NEW || upgrading
         if (creating) {
             require(PortableAccountCrypto.validPassword(password)) { "ACCOUNT_PASSWORD_INVALID" }
-            requireFreshInstallation(current)
+            if (upgrading) store.requireUnclaimedProfile(publicId) else requireFreshInstallation(current)
         }
         require(current.activeServerProfileId == null && current.m5Binding == null)
         require(current.m5PendingExchangeCheckpoint == null && current.m5AdmissionCheckpoint == null &&
@@ -321,15 +325,17 @@ class PortableAccountRuntime(
                     put("refresh", refresh.toString(Charsets.US_ASCII)); put("alias", alias)
                     put("profile_id", snapshot.serverProfileId.value); put("generation_id", snapshot.generationId)
                     put("identity_spki", Base64.getEncoder().encodeToString(spki))
-                    // This field lives only in the encrypted journal, outside the signed wire request.
+                    // These fields live only in the encrypted journal, outside the signed wire request.
                     if (creating) put("registration_recovery", requireNotNull(newRecovery))
+                    if (upgrading) put("registration_profile", publicId)
                 }
                 if (!creating) store.markServerEnrollmentAttempted(document)
                 BindingAuthorityWriteGate.serialized {
                     val latest = settings.settings.first()
                     require(latest.activeServerProfileId == null)
                     require(!credentials.hasPortableAccountPendingEnrollment())
-                    if (creating) requireFreshInstallation(latest)
+                    if (upgrading) store.requireUnclaimedProfile(publicId)
+                    else if (creating) requireFreshInstallation(latest)
                     savePending(envelope)
                     if (creating) store.stageRegistrationLocked(document, envelope.string("registration_recovery"))
                     require(pairing.preparePortableEnrollment(bound, spki, recovering = false))
@@ -396,6 +402,10 @@ class PortableAccountRuntime(
         }
         require(current.activeServerProfileId == null && (current.portableAccountId == document.accountId ||
             creating && current.portableAccountId == null)) { "ACCOUNT_CONTEXT_CHANGED" }
+        if ("registration_profile" in pending) require(creating &&
+            pending.string("registration_profile") == document.publicId && current.pendingPublicId == document.publicId) {
+            "ACCOUNT_CONTEXT_CHANGED"
+        }
         val discovery = when (val result = pairingPort.discovery(challenge.string("api_origin"))) {
             is PairingNetworkResult.Success -> result.value
             is PairingNetworkResult.Failure -> error("ACCOUNT_SERVER_UNAVAILABLE")
@@ -880,19 +890,28 @@ class PortableAccountRuntime(
         val document = PortableAccountDocument.parse(canonicalAccountRequest(request["account"]!!.jsonObject))
         val snapshot = snapshot(pending, request, document)
         val creating = "registration_recovery" in pending
+        val upgrading = "registration_profile" in pending
         val result = try { port(snapshot.apiOrigin).request("/portable-accounts/complete", authorization) }
         catch (failure: PortableAccountServerException) {
             val rejected = failure.code in setOf("public_id_unavailable", "account_limit_reached")
             val terminal = rejected || failure.code in setOf("account_device_limit_reached", "registration_closed",
                 "account_challenge_expired", "account_receipt_expired")
             if (terminal && failure.status in 400..499 && !failure.status.isUnavailableStatus()) {
-                // Only a definitively rejected fresh registration owns a disposable root.
-                // Expiry can follow a lost success. A later attempt always uses the retained root.
-                val discardFresh = creating && rejected
+                // Legacy logins without a passport can collide only at /complete. A definite
+                // collision must leave the original profile free to pair with that login by QR.
+                // Expiry can follow a lost success, so it always retains the root.
+                val discardFresh = creating && rejected && (!upgrading || failure.code == "public_id_unavailable")
                 BindingAuthorityWriteGate.serialized {
                     require(readPending() == pending) { "ACCOUNT_CONTEXT_CHANGED" }
                     if (discardFresh) {
+                        if (upgrading) {
+                            val current = settings.settings.first()
+                            require(current.portableAccountId == null && current.pendingPublicId == document.publicId &&
+                                pending.string("registration_profile") == document.publicId) { "ACCOUNT_CONTEXT_CHANGED" }
+                        }
                         store.discardRejectedRegistrationLocked(document)
+                    } else if (upgrading) {
+                        store.retainRegistrationLocked(document, null)
                     } else if (request.getValue("challenge").jsonObject.string("purpose") == "REGISTER") {
                         // An existing root can also have started an explicit first-run registration.
                         val current = settings.settings.first()
@@ -914,7 +933,10 @@ class PortableAccountRuntime(
         require(result.string("account_id") == document.accountId && result.string("binding_commit_id") == snapshot.bindingCommitId &&
             result.string("session_id") == result.string("session_family_id") && result.number("generation") == 0L)
         val device = DeviceId(result.string("device_id"))
-        if (creating) {
+        if (upgrading) BindingAuthorityWriteGate.serialized {
+            require(readPending() == pending) { "ACCOUNT_CONTEXT_CHANGED" }
+            store.retainRegistrationLocked(document, null)
+        } else if (creating) {
             require(readPending() == pending) { "ACCOUNT_CONTEXT_CHANGED" }
             require(store.recoverIdentity()?.fields == document.fields) { "ACCOUNT_CONTEXT_CHANGED" }
         }
@@ -955,7 +977,8 @@ class PortableAccountRuntime(
         try { block(); true }
         catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (error: Exception) {
-            val code = error.message.orEmpty().uppercase(java.util.Locale.ROOT)
+            val code = if (error is java.io.IOException && error.isServerUnreachable()) "ACCOUNT_SERVER_UNAVAILABLE"
+                else error.message.orEmpty().uppercase(java.util.Locale.ROOT)
             mutableState.value = mutableState.value.copy(error = code.takeIf { Regex("[A-Z][A-Z0-9_]{1,80}").matches(it) } ?: "ACCOUNT_OPERATION_FAILED")
             false
         } finally {

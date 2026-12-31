@@ -2,15 +2,22 @@ package app.autplay.ui.statistics
 
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.R
@@ -21,6 +28,7 @@ import app.autplay.application.statistics.OwnerTopGenre
 import app.autplay.application.statistics.OwnerTopTrack
 import app.autplay.ui.AutPlayTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -74,6 +82,32 @@ class ProfileStatisticsCardTest {
         listOf(7, 30, 365).forEach { days ->
             compose.onNodeWithText(context.resources.getQuantityString(R.plurals.statistics_window_days, days, days)).assertDoesNotExist()
         }
+    }
+
+    @Test
+    fun accountSummaryKeepsRefreshBelowTheTotalAtLargeFontAndLeadsWithTracks() {
+        var refreshes = 0
+        val account = snapshot.copy(accountId = "account", byPlayCount = true, topGenres = emptyList())
+        compose.setContent {
+            AutPlayTheme {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                    Column(Modifier.width(320.dp).verticalScroll(rememberScrollState())) {
+                        OwnerProfileStatisticsCard(OwnerProfileStatisticsState(account, accountBased = true), { refreshes++ })
+                    }
+                }
+            }
+        }
+        fun label(id: Int) = compose.onNodeWithText(context.getString(id))
+        val refresh = label(R.string.profile_stats_refresh)
+        val scope = label(R.string.account_statistics_description)
+        label(R.string.profile_stats_saved_history).assertDoesNotExist()
+        assertTrue(scope.getUnclippedBoundsInRoot().bottom <= refresh.getUnclippedBoundsInRoot().top)
+        refresh.performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        assertEquals(1, refreshes)
+        label(R.string.profile_stats_rank_plays).assertExists()
+        assertTrue(label(R.string.profile_stats_top_tracks).getUnclippedBoundsInRoot().top <
+            label(R.string.profile_stats_genres_empty).getUnclippedBoundsInRoot().top)
+        compose.onNodeWithText("Local song").performScrollTo().assertIsDisplayed()
     }
 
     @Test

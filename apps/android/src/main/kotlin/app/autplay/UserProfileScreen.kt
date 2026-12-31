@@ -2,23 +2,29 @@ package app.autplay
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.autplay.application.profilepairing.PairingState
 import app.autplay.application.social.FriendshipStatus
 import app.autplay.application.social.PublicIdRegistrationState
 import app.autplay.application.social.RoomInvitationStatus
 import app.autplay.ui.AutPlayIcon
+import app.autplay.ui.AutPlayPlatformIcon
 import app.autplay.ui.AutPlayTokens
-import app.autplay.ui.PreferenceSection
 import app.autplay.ui.PreferenceSurface
 import app.autplay.ui.settings.SettingsNavigationRow
+import app.autplay.ui.settings.SettingsPageSurface
 import app.autplay.ui.profilepairing.publicRegistrationBlocksOrdinaryFirstBind
 import app.autplay.ui.profilepairing.ProfilePairingUiState
 import app.autplay.application.publicaccess.PublicAccountRegistrationState
@@ -67,14 +73,27 @@ internal fun UserProfileScreen(state: LegacySecondaryRouteState, actions: Legacy
     val profile = state.profilePairing
     val connected = profile.pairing is PairingState.Connected
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        ProfileIdentityCard(state.settings, state.social, actions.social, state.socialAvailable, state.profileDisplayName())
+        ProfileIdentityCard(state.settings, state.social, actions.social, state.socialAvailable, state.profileDisplayName(),
+            onEditAvatar = { actions.navigate(UiDestination.SettingsAvatar) })
+        PreferenceSurface {
+            Column {
+                SettingsNavigationRow(UiDestination.Statistics, actions.navigate)
+                SettingsNavigationRow(UiDestination.PrivacyAndData, actions.navigate)
+            }
+        }
         val snapshot = state.social.snapshot
         val incoming = snapshot.friends.count { it.status == FriendshipStatus.PENDING_INBOUND } +
             snapshot.receivedInvitations.count { it.status == RoomInvitationStatus.PENDING }
         val summary = if (state.socialAvailable && incoming > 0) {
             stringResource(R.string.profile_friends_incoming, incoming)
         } else null
-        PreferenceSection(stringResource(R.string.profile_friends), AutPlayIcon.Wave, summary = summary) {
+        SettingsPageSurface {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                AutPlayPlatformIcon(AutPlayIcon.Wave, null, Modifier.size(24.dp), MaterialTheme.colorScheme.primary)
+                Text(stringResource(R.string.profile_friends), Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.titleMedium)
+            }
+            if (summary != null) Text(summary, style = MaterialTheme.typography.bodyMedium, color = AutPlayTokens.colors.mutedText)
             if (state.socialAvailable) {
                 SocialPanel(state.social, actions.social)
             } else {
@@ -88,12 +107,6 @@ internal fun UserProfileScreen(state: LegacySecondaryRouteState, actions: Legacy
                     onClick = { actions.navigate(UiDestination.SettingsAccount) },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(stringResource(R.string.settings_account_devices)) }
-            }
-        }
-        PreferenceSurface {
-            Column {
-                SettingsNavigationRow(UiDestination.Statistics, actions.navigate)
-                SettingsNavigationRow(UiDestination.PrivacyAndData, actions.navigate)
             }
         }
         if (connected && app.autplay.ui.LocalDeveloperMode.current) {

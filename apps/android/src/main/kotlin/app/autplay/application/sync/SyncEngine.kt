@@ -20,6 +20,7 @@ import app.autplay.data.local.entity.SyncCursorEntity
 import app.autplay.data.local.entity.SyncRuntimeStatusEntity
 import app.autplay.data.security.BindingAuthorityWriteGate
 import app.autplay.data.security.SessionRequiredException
+import app.autplay.data.security.SessionRotationUnavailable
 import app.autplay.data.local.entity.SyncBootstrapStateEntity
 import app.autplay.data.local.entity.TombstoneEntity
 import app.autplay.data.local.entity.AggregateRedirectEntity
@@ -74,12 +75,28 @@ data class SyncStatus(
         lastErrorCode == "DEVICE_REVOKED" || lastErrorCode == "SYNC_HTTP_401"
     val accessDenied: Boolean get() = lastErrorCode == "SYNC_HTTP_403"
     val trustError: Boolean get() = lastErrorCode == "SYNC_TRUST_ERROR"
+    val journalMismatch: Boolean get() = lastErrorCode.requiresJournalReview()
     val timedOut: Boolean get() = lastErrorCode == "NETWORK_TIMEOUT" || lastErrorCode == "SYNC_HTTP_408"
-    val serverUnavailable: Boolean get() = lastErrorCode == "NETWORK_UNAVAILABLE"
+    val serverUnavailable: Boolean get() = lastErrorCode.indicatesOutage()
 }
+
+internal fun String?.requiresJournalReview() = this == "DEVICE_RESET_REQUIRED" || this == "JOURNAL_RESET_REQUIRED"
+
+private fun String?.indicatesOutage() = this == "NETWORK_UNAVAILABLE" || this == "SERVER_NOT_RESPONDING" ||
+    this == "SYNC_HTTP_502" || this == "SYNC_HTTP_503" || this == "SYNC_HTTP_504"
+
+// A single long request may be a slow first sync. Repeated interruptions are evidence
+// of an outage even if Android still reports Wi-Fi and the saved session is valid.
+private fun String?.interruptedExchange() =
+    this == "NETWORK_TIMEOUT" || this == "NETWORK_INTERRUPTED" || this == "SYNC_HTTP_408"
+
+internal fun syncAttemptError(previous: String?, current: String?): String? =
+    if (current.interruptedExchange() && (previous.interruptedExchange() || previous.indicatesOutage()))
+        "SERVER_NOT_RESPONDING" else current
 
 /** A dropped socket or a deadline says nothing about the validity of the session. */
 internal fun syncNetworkErrorCode(error: IOException): String = when {
+    error is SessionRotationUnavailable -> "SYNC_HTTP_${error.status}"
     error is InterruptedIOException || error.cause is InterruptedIOException -> "NETWORK_TIMEOUT"
     error is SSLPeerUnverifiedException || error is SSLHandshakeException -> "SYNC_TRUST_ERROR"
     error is UnknownHostException || error is ConnectException || error is NoRouteToHostException ->
@@ -121,10 +138,12 @@ class SyncCoordinator(
     private val token: () -> String = { UUID.randomUUID().toString() },
     private val recoverMusicReset: (suspend (ClientEventBinding) -> ClientEventBinding)? = null,
     private val afterSync: (ClientEventBinding) -> Unit = {},
+    private val monotonicNanos: () -> Long = System::nanoTime,
 ) {
     suspend fun run(binding: ClientEventBinding): Boolean = runForWorker(binding) == SyncRunOutcome.COMPLETE
 
     suspend fun runForWorker(initialBinding: ClientEventBinding): SyncRunOutcome {
+        val startedNanos = monotonicNanos()
         val initialCursor = requireCursor(initialBinding)
         check(database.journalDao().lineageById(initialCursor.journalLineageId)?.userId == initialBinding.userId.value) {
             "SYNC_PROFILE_NOT_ACTIVE"
@@ -149,25 +168,39 @@ class SyncCoordinator(
                     val dao = database.syncDao()
                     val cursor = dao.cursor(profile)
                     if (cursor == null || cursor.journalLineageId != lineage) return@withWriteTransaction false
-                    val successAt = if (completed) nowMs() else dao.runtimeStatus(profile)?.lastSuccessAtMs
+                    val previous = dao.runtimeStatus(profile)
+                    val successAt = if (completed) nowMs() else previous?.lastSuccessAtMs
                     if (completed) dao.upsertCursor(cursor.copy(lastSyncAtMs = successAt))
-                    dao.upsertRuntimeStatus(SyncRuntimeStatusEntity(profile, error, attemptStartedAt, successAt))
+                    dao.upsertRuntimeStatus(SyncRuntimeStatusEntity(
+                        profile, syncAttemptError(previous?.lastErrorCode, error), attemptStartedAt, successAt,
+                    ))
                     true
                 }
             }
 
+        var unresolvedJournal: String? = null
         try {
+            unresolvedJournal = database.syncDao().runtimeStatus(profile)?.lastErrorCode?.takeIf { it.requiresJournalReview() }
             val binding = try {
                 transport.bind(initialBinding)
                 initialBinding
             } catch (reset: MusicResetRequiredException) {
                 checkLatest()
+                // Checking a rejected journal is not permission to replace it.
+                if (unresolvedJournal != null) throw reset
                 val recovery = recoverMusicReset ?: throw reset
                 recovery(initialBinding).also { transport.bind(it) }
             }
             checkLatest()
             val cursor = requireCursor(binding)
             lineage = cursor.journalLineageId
+            // The server has now accepted the existing epoch for this exact device.
+            // Bootstrap the read projection without reassigning or deleting local intents.
+            if (unresolvedJournal != null) {
+                checkLatest()
+                resetSnapshot(cursor)
+                unresolvedJournal = null
+            }
             database.withWriteTransaction {
                 requireCurrentJournal(cursor)
                 database.journalDao().recoverUnboundJournal(cursor.journalLineageId)
@@ -192,7 +225,9 @@ class SyncCoordinator(
                 }
                 hasMore = outcome.hasMore
                 pages++
-            } while (hasMore && pages < MAX_DRAIN_PAGES)
+                // A large snapshot can take minutes per page. Yield at a committed
+                // page boundary so a slow pass cannot keep occupying one worker.
+            } while (hasMore && pages < MAX_DRAIN_PAGES && monotonicNanos() - startedNanos < PAGE_BUDGET_NANOS)
             if (hasMore) {
                 // A healthy bounded page drain must not enter WorkManager's exponential retry.
                 if (!recordAttempt()) return SyncRunOutcome.SUPERSEDED
@@ -214,6 +249,13 @@ class SyncCoordinator(
         } catch (error: Exception) {
             if (latestAttempts[key] !== attempt) return SyncRunOutcome.SUPERSEDED
             if (error.message == "SYNC_PROFILE_NOT_ACTIVE") throw error
+            // Until this device's original epoch has been accepted, the durable
+            // review requirement takes precedence over a failed probe (e.g. 503).
+            // Losing it would admit an automatic bind on the next local edit.
+            if (unresolvedJournal != null) {
+                if (!recordAttempt(unresolvedJournal)) return SyncRunOutcome.SUPERSEDED
+                throw IllegalStateException(unresolvedJournal, error)
+            }
             val code = when (error) {
                 is IOException -> syncNetworkErrorCode(error)
                 is IllegalStateException -> error.message?.takeIf(STABLE_ERROR::matches)
@@ -268,12 +310,16 @@ class SyncCoordinator(
             throw error
         } catch (error: Exception) {
             database.withWriteTransaction {
-                if (error is IllegalStateException &&
+                val http = (error as? IllegalStateException)?.message?.substringAfter("SYNC_HTTP_", "")?.toIntOrNull()
+                // A failed request is not a rejection of individual events. WorkManager
+                // owns the delay. Preserve the journal retry budget and original identities.
+                if (error is IOException || http == 408 || http == 429 || http in 500..599 ||
+                    error is IllegalStateException && error.message.requiresJournalReview() ||
+                    error is IllegalStateException &&
                     error.message in setOf("SYNC_PROFILE_NOT_ACTIVE", "SYNC_NETWORK_POLICY_BLOCKED", "SYNC_HTTP_403")) {
                     journal.releaseCancelledLease(cursor.journalLineageId, lease)
                 } else {
-                    val connectionLost = error is java.io.IOException
-                    leased.forEach { retry(cursor, it, lease, "NETWORK_UNAVAILABLE", null, connectionLost) }
+                    leased.forEach { retry(cursor, it, lease, "NETWORK_UNAVAILABLE", null) }
                 }
             }
             throw error
@@ -334,6 +380,9 @@ class SyncCoordinator(
             resetSnapshot(cursor)
             return DrainOutcome(true)
         }
+        check(!page.hasMore || page.nextCursor.isNotBlank() && page.nextCursor != cursor.opaqueCursor) {
+            "SYNC_PAGE_STALLED"
+        }
         return DrainOutcome(page.hasMore, applyPage(binding, cursor, page))
     }
 
@@ -369,6 +418,9 @@ class SyncCoordinator(
             return DrainOutcome(false, "SNAPSHOT_RESTART_PENDING")
         }
         checkLatest()
+        check(!page.hasMore || !page.nextPageToken.isNullOrBlank() && page.nextPageToken != bootstrap?.pageToken) {
+            "SYNC_PAGE_STALLED"
+        }
         if (page.events.any { !isProjectionSupported(it) }) {
             database.withWriteTransaction {
                 requireCurrentJournal(cursor)
@@ -1057,9 +1109,8 @@ class SyncCoordinator(
         lease: String,
         code: String,
         retryAfterMs: Long?,
-        connectionLost: Boolean = false,
     ) {
-        val decision = SyncAttemptPolicy.afterRetry(event.attemptCount, retryAfterMs, connectionLost)
+        val decision = SyncAttemptPolicy.afterRetry(event.attemptCount, retryAfterMs)
         database.journalDao().finishAttempt(cursor.journalLineageId, event.eventId, lease, decision.state, if (decision.state == "PENDING") nowMs() + decision.delayMs else null, code)
     }
 
@@ -1095,6 +1146,7 @@ class SyncCoordinator(
         val STABLE_ERROR = Regex("[A-Z][A-Z0-9_]{2,99}")
         const val LEGACY_PROFILE = "legacy-unscoped"
         const val MAX_DRAIN_PAGES = 10
+        val PAGE_BUDGET_NANOS = java.util.concurrent.TimeUnit.MINUTES.toNanos(2)
         const val MAX_PUSH_DRAIN_BATCHES = 5
         const val PUSH_BATCH_LIMIT = 100
         const val LEASE_MS = 60_000L

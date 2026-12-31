@@ -14,7 +14,7 @@ import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.ui.UiDestination
-import app.autplay.ui.welcome.EditWelcomeArtistsDialog
+import app.autplay.ui.EditArtistChoices
 import app.autplay.work.DeferredWorkKind
 import app.autplay.work.DeferredWorkRequest
 import app.autplay.work.DeferredWorkScheduler
@@ -49,8 +49,7 @@ internal fun rememberArtistChoicesEditorAction(
     if (binding == null || settings.m5Binding == null || settings.accountSignedOut) return null
     var open by rememberSaveable(binding, destination) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    if (open) EditWelcomeArtistsDialog(
-        ru = settings.appLanguage == "RU",
+    if (open) EditArtistChoices(
         load = { AutPlayRuntime.serverFeatures(context, binding).savedWelcomeArtists() },
         browse = { parent, query, seen ->
             AutPlayRuntime.serverFeatures(context, binding).welcomeArtists(parent, query, seen)

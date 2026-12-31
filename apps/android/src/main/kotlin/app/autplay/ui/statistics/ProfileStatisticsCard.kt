@@ -10,22 +10,21 @@ import androidx.compose.foundation.background
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.TextButton
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.autplay.R
@@ -41,65 +40,53 @@ fun OwnerProfileStatisticsCard(
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    StatisticsSurface(modifier) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val stacked = maxWidth < 240.dp * LocalDensity.current.fontScale
-            val header: @Composable (Modifier) -> Unit = { descriptionModifier ->
-                Text(
-                    stringResource(if (state.accountBased) R.string.account_statistics_description else R.string.profile_stats_saved_history),
-                    modifier = descriptionModifier,
-                    color = AutPlayTokens.colors.mutedText,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                TextButton(onClick = onRefresh, enabled = !state.loading) {
-                    Text(stringResource(R.string.profile_stats_refresh))
+    val statistics = state.snapshot
+    val empty = statistics != null && statistics.listenedMs == 0L && statistics.topGenres.isEmpty() &&
+        statistics.topTracks.isEmpty() && statistics.topArtists.isEmpty()
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        StatisticsSurface(Modifier) {
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val stacked = maxWidth < 276.dp * LocalDensity.current.fontScale
+                val summary: @Composable (Modifier) -> Unit = { labelModifier ->
+                    Column(labelModifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(stringResource(R.string.profile_stats_listened_time), Modifier.semantics { heading() },
+                            style = MaterialTheme.typography.titleMedium)
+                        if (statistics != null) {
+                            Text(ownerDurationText(statistics.listenedMs), style = MaterialTheme.typography.displaySmall,
+                                color = MaterialTheme.colorScheme.primary)
+                            Text(stringResource(if (state.accountBased) R.string.account_statistics_description
+                                else R.string.profile_stats_saved_history),
+                                color = AutPlayTokens.colors.mutedText, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onRefresh, enabled = !state.loading,
+                        modifier = Modifier.heightIn(min = 48.dp).then(if (stacked) Modifier.fillMaxWidth() else Modifier),
+                    ) { Text(stringResource(R.string.profile_stats_refresh)) }
+                }
+                if (stacked) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { summary(Modifier.fillMaxWidth()) }
+                } else {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically) { summary(Modifier.weight(1f)) }
                 }
             }
-            if (stacked) {
-                Column { header(Modifier.fillMaxWidth()) }
-            } else {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) { header(Modifier.weight(1f)) }
+            val status = when {
+                state.loading -> R.string.profile_stats_refreshing
+                state.refreshFailed -> if (statistics == null) R.string.profile_stats_load_error else R.string.profile_stats_refresh_error
+                statistics == null -> R.string.profile_stats_initial
+                empty -> R.string.statistics_empty
+                else -> R.string.profile_stats_time_note
             }
+            Text(stringResource(status), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (state.refreshFailed) MaterialTheme.colorScheme.error else AutPlayTokens.colors.mutedText)
         }
-        if (state.loading) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-            Text(stringResource(R.string.profile_stats_refreshing), color = AutPlayTokens.colors.mutedText)
-        }
-        if (state.refreshFailed) {
-            Text(stringResource(if (state.snapshot == null) R.string.profile_stats_load_error else R.string.profile_stats_refresh_error),
-                color = MaterialTheme.colorScheme.error)
-        }
-        val statistics = state.snapshot
-        if (statistics != null) {
-            val empty = statistics.listenedMs == 0L && statistics.topGenres.isEmpty() &&
-                statistics.topTracks.isEmpty() && statistics.topArtists.isEmpty()
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(stringResource(R.string.profile_stats_listened_time), style = MaterialTheme.typography.labelLarge,
-                    color = AutPlayTokens.colors.mutedText)
-                Text(ownerDurationText(statistics.listenedMs), style = MaterialTheme.typography.displaySmall,
-                    color = MaterialTheme.colorScheme.primary)
-                Text(stringResource(if (empty) R.string.statistics_empty else R.string.profile_stats_time_note),
-                    style = if (empty) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
-                    color = AutPlayTokens.colors.mutedText)
-            }
-            if (empty) return@StatisticsSurface
-            val byPlays = statistics.byPlayCount
+        if (statistics == null || empty) return@Column
+        val byPlays = statistics.byPlayCount
+        StatisticsSurface(Modifier) {
             Text(stringResource(if (byPlays) R.string.profile_stats_rank_plays else R.string.profile_stats_rank_time),
                 style = MaterialTheme.typography.labelLarge, color = AutPlayTokens.colors.mutedText)
-            RankingSection(stringResource(R.string.profile_stats_top_genres), statistics.topGenres.isEmpty(),
-                stringResource(R.string.profile_stats_genres_empty)) {
-                Text(stringResource(if (byPlays) R.string.profile_stats_genres_play_note else R.string.profile_stats_genres_note),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AutPlayTokens.colors.mutedText)
-                statistics.topGenres.take(3).forEachIndexed { index, genre ->
-                    RankingRow(index + 1, genre.genre, null, genre.listenedMs, statistics.topGenres.first().listenedMs,
-                        genre.playSessionCount.takeIf { byPlays }, statistics.topGenres.first().playSessionCount)
-                }
-            }
             RankingSection(stringResource(R.string.profile_stats_top_tracks), statistics.topTracks.isEmpty(),
                 stringResource(R.string.profile_stats_tracks_empty)) {
                 statistics.topTracks.take(3).forEachIndexed { index, track ->
@@ -117,8 +104,15 @@ fun OwnerProfileStatisticsCard(
                         artist.playSessionCount.takeIf { byPlays }, statistics.topArtists.first().playSessionCount)
                 }
             }
-        } else if (!state.loading && !state.refreshFailed) {
-            Text(stringResource(R.string.profile_stats_initial))
+            RankingSection(stringResource(R.string.profile_stats_top_genres), statistics.topGenres.isEmpty(),
+                stringResource(R.string.profile_stats_genres_empty)) {
+                statistics.topGenres.take(3).forEachIndexed { index, genre ->
+                    RankingRow(index + 1, genre.genre, null, genre.listenedMs, statistics.topGenres.first().listenedMs,
+                        genre.playSessionCount.takeIf { byPlays }, statistics.topGenres.first().playSessionCount)
+                }
+                Text(stringResource(if (byPlays) R.string.profile_stats_genres_play_note else R.string.profile_stats_genres_note),
+                    style = MaterialTheme.typography.bodySmall, color = AutPlayTokens.colors.mutedText)
+            }
         }
     }
 }

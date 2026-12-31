@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
@@ -67,7 +66,7 @@ internal fun LibraryCategoryMenu(category: LibrarySearchCategory, select: (Libra
         ) {
             LibrarySearchCategory.entries.forEach { option ->
                 if (option == LibrarySearchCategory.Auto && !vaultAvailable) return@forEach
-                DropdownMenuItem(text = { Text(stringResource(option.label)) },
+                AutPlayDropdownMenuItem(text = { Text(stringResource(option.label)) },
                     leadingIcon = { RadioButton(selected = option == category, onClick = null) },
                     modifier = Modifier.testTag("search-kind-${option.name.lowercase()}").semantics { selected = option == category },
                     onClick = {

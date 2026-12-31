@@ -12,6 +12,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.room3.Room
@@ -60,7 +61,7 @@ class MomentScreenDeviceTest {
         db.close()
     }
 
-    private fun render(withWave: Boolean = true, large: Boolean = false) {
+    private fun render(withWave: Boolean = true, large: Boolean = false, sourceTitle: String = title) {
         runBlocking { db.libraryDao().upsertTrackRef(track) }
         val uri = Uri.parse("content://${instrumentation.context.packageName}.readable/audio/1")
         val audio = ResolvedPlaybackSource(LocalId(ref), uri, SelectedAudioSource.LOCAL_URI)
@@ -70,7 +71,7 @@ class MomentScreenDeviceTest {
             loads++
             check(edit.ref == ref)
             val version = checkNotNull(audio.momentVersion(context, repo.profile))
-            MomentSource(ref, version, PlaybackWindow(0, 40_000, 40_000), edit.position, audio, title, "Fixture")
+            MomentSource(ref, version, PlaybackWindow(0, 40_000, 40_000), edit.position, audio, sourceTitle, "Fixture")
         }, waveform = { if (withWave) momentWaveform(context, it) else null },
             artwork = { null }, playback = playback, preview = preview, failed = MutableStateFlow(null))
         val player = PlaybackPresentationState(localTrackRefId = ref, positionMs = 35_000, durationMs = 40_000)
@@ -226,7 +227,7 @@ class MomentScreenDeviceTest {
         render(withWave = false)
         compose.onNodeWithTag("save-moment").performClick()
         awaitRange(range("00:05", "00:35", "00:30"))
-        compose.onNodeWithText("Fixture · $title").assertExists()
+        compose.onNodeWithText("Fixture").assertTextEquals("Fixture", title)
         val field = compose.onNodeWithTag("moment-title")
         field.performTextReplacement("First chorus")
         field.performImeAction()
@@ -326,12 +327,21 @@ class MomentScreenDeviceTest {
     }
 
     @Test fun largeTextAndStaticFallbackKeepControlsAndActualPreviewPosition() {
-        render(withWave = false, large = true)
+        val filename = "Long_title_without_spaces_".repeat(5) + ".mp3"
+        render(withWave = false, large = true, sourceTitle = filename)
         compose.onNodeWithTag("moments").performClick()
         awaitText(text(R.string.moments_first))
         press(R.string.moments_finish)
         compose.onNodeWithTag("save-moment").performClick()
         awaitText(text(R.string.moments_wave_error))
+        compose.onNodeWithText("Fixture").assertTextEquals("Fixture", filename)
+        compose.onNodeWithText(filename, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { action ->
+                val layouts = mutableListOf<TextLayoutResult>()
+                assertTrue(action(layouts))
+                assertEquals(1, layouts.single().lineCount)
+                assertTrue(layouts.single().isLineEllipsized(0))
+            }
         compose.onNodeWithContentDescription(text(R.string.moments_cut)).assertExists()
         nudge(R.string.moments_end, "00:35")
         button(R.string.moments_last).performScrollTo().assertIsEnabled()

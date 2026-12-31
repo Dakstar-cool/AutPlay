@@ -121,7 +121,7 @@ class ProfileIdentityTest {
                 AutPlayTheme(interfaceAnimationsEnabled = false) {
                     Column(Modifier.width(288.dp).verticalScroll(rememberScrollState())) {
                         val display = (state.value.publicIdRegistration as? PublicIdRegistrationState.Pending)?.publicId ?: name
-                        ProfileIdentityCard(settings, state.value, actions, serverAvailable, display)
+                        ProfileIdentityCard(settings, state.value, actions, serverAvailable, display, onEditAvatar = {})
                     }
                 }
             }

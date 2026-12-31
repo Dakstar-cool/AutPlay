@@ -157,7 +157,8 @@ class CatalogDeviceAcceptanceTest {
             tile("Albums", "library-album:${album.album}")
             tapTag("album-track-${album.albumEntries[1]}")
             compose.waitUntil(15_000) { PlaybackRuntimeState.state.value.let { it.isPlaying && it.localUserTrackRefId == tracks[1] } }
-            compose.onNodeWithTag("mini-player-track", useUnmergedTree = true).performTouchInput { click(androidx.compose.ui.geometry.Offset(10f, center.y)) }
+            tapTag("persistent-mini-player")
+            node(hasTestTag("now-playing-panel")).assertIsDisplayed()
             fromPlayer()
             editName()
             compose.waitUntil(10_000) { runBlocking { runCatching { entries().size == 1 }.getOrDefault(false) } }
