@@ -1,5 +1,20 @@
 # Production Deployment Boundary
 
+## Android and Sona 1.1.14
+
+Follow the [upgrade procedure from 1.1.13](CI_RELEASE.md#upgrade-1114).
+The repository owner may personally approve one production request for
+`v1.1.14` at `7c0fd371d0b0965db6473cffbc69070baf053e7f`. The workflow
+checks the owner's identity, release tag and commit against the approval
+history and release inputs. Restore the environment's self-review restriction
+as soon as the run ends, including after cancellation or failure.
+
+Before migration, verify a joint PostgreSQL and Vault backup, restore it in
+isolation and rehearse the upgrade from `0103_admin_access` to
+`0107_preservation_copy`. Keep the independent ledgers and verify worker
+startup. The review exception leaves the signing, audit, recovery, migration,
+acceptance and operator decision requirements in force.
+
 ## Android and Sona 1.1.13
 
 Follow the [upgrade procedure from 1.1.11 or 1.1.12](CI_RELEASE.md#upgrade-1113)
@@ -11,7 +26,7 @@ path. Both original tags use `0100_diagnostic_history`. Intermediate
 administrative builds may already have applied some or all of the migrations.
 
 Bind the exact source, signed APK, server archive and operator components to
-the target acceptance. For this release the owner authorized solo approval
+the target acceptance. For 1.1.13 only, the owner authorized solo approval
 and waived the requirement to confirm a backup generation or restore drill
 before an in-place switch on an existing, verified `0103_admin_access` host.
 Record recovery as unverified. Keep all existing backups, volumes, independent
@@ -101,7 +116,7 @@ target configuration. Missing choices cannot be guessed by a provider-neutral re
 Use the [Production approval workflow](../../.github/workflows/production-approval.yml)
 from protected `master`. Limit the `production` environment to that branch.
 Require an authorized reviewer and never use an administrator bypass.
-Prevent self-review except during the owner-approved 1.1.13 rollout.
+Prevent self-review except for the single 1.1.14 request described above.
 Keep server access and signing material on the operator side.
 
 1. Prepare a local UTF-8 request file for one rollout. Include a unique request ID,
@@ -117,8 +132,8 @@ Keep server access and signing material on the operator side.
    master revision, run inputs, successful jobs and the run's approval history.
    Require one explicit approval for this environment by the agreed reviewer,
    distinct from the initiator unless the repository owner is acting alone on
-   the exact 1.1.13 commit pinned by the workflow. Restore the self-review
-   restriction after this release. Recheck the request digest, expiry, tag, artifacts
+   the exact 1.1.14 commit pinned by the workflow. Restore the self-review
+   restriction after the run. Recheck the request digest, expiry, tag, artifacts
    and live preconditions. Record the run ID with the operator decision.
 
 The workflow records approval only. It has read access, creates no deployment
@@ -131,7 +146,7 @@ After the decisions are accepted, the deployment implementation must:
 
 - consume an immutable image digest produced from a green commit;
 - use a protected GitHub `production` environment and prevent self-approval where the repository
-  plan supports it, subject to the 1.1.13 exception above;
+  plan supports it, subject to the 1.1.14 exception above;
 - back up PostgreSQL and Vault as one named generation before any migration;
 - validate the expected Alembic head before and after the change;
 - deploy without destructive database or Vault fallback;
