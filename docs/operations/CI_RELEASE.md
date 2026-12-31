@@ -200,10 +200,12 @@ local finalizer passed.
 
 <a id="upgrade-1113"></a>
 
-## Upgrading from 1.1.12 to 1.1.13
+## Upgrading from 1.1.11 or 1.1.12 to 1.1.13
 
 The [1.1.13 release notes](../release/RELEASE_NOTES_1.1.13.md) cover Android
-build 62 and the consolidated Sona revision. Keep `v1.1.12` immutable.
+build 62 and the consolidated Sona revision. The prior public Android release
+is 1.1.11 (60). Keep the intermediate `v1.1.12` tag immutable. No intermediate
+installation is needed for the direct upgrade.
 
 1. Verify the approved source commit, all applicable CI jobs and test steps
    against that revision's workflows, signed APK identity, server archive,
@@ -211,20 +213,28 @@ build 62 and the consolidated Sona revision. Keep `v1.1.12` immutable.
    evidence under [DEPLOYMENT.md](DEPLOYMENT.md).
 2. Back up PostgreSQL and Vault as one generation and verify restoration in
    isolation. Preserve the independent privacy ledger. Determine the actual
-   starting head, including any intermediate administrative builds, and rehearse
-   the migration to the single `0103_admin_access` head. Stop writers before
-   migration and follow the administrative upgrade procedure below.
+   starting head. The 1.1.11 and original 1.1.12 tags use `0100_diagnostic_history`.
+   Rehearse the [migration](../../server/migrations/README.md) from 0100,
+   0101 or 0102 on the isolated copy. Stop writers before migrating the target
+   to the single `0103_admin_access` head. When the single head is already
+   `0103_admin_access`, verify the existing state and skip migration.
 3. Start the matching API, Admin Web, Stream, workers and configured service
    agent. Check readiness, retained data, owner isolation, authorized byte ranges,
-   sync and playback with the previous Android client. If shared acquisition is
-   enabled, align the agent, launcher, downloader image and Vault bridge with the
-   same source revision while preserving the queue and receipts.
+   sync and playback with the previous Android client. On build 60, record the
+   first and repeated My Wave requests during a simultaneous offline pack refresh.
+   Capture HTTP status, server duration and time to first sound separately.
+   If shared acquisition is enabled, align the agent, launcher, downloader image
+   and Vault bridge with the same source revision while preserving the queue
+   and receipts.
 4. Reauthenticate Admin Web sessions issued before origin binding. Keep the
    existing approved private route until the separate domain/network acceptance
    is complete. Test Vault integrity and recovery on isolated data, and verify
    the configured service-control permissions before enabling recovery actions.
-5. Test the exact signed `app.autplay` build 62 with the same signer over build
-   61. Room remains 37. Preserve and compare the profile, library, downloads,
+5. Test the exact signed `app.autplay` build 62 directly over the public build 60
+   with the same signer. Keep the 61 → 62 check separate for installations of
+   build 61. Record each starting version and any untested path. Keep the
+   existing installation and data on the Galaxy M52. Room remains 37.
+   Preserve and compare the profile, library, downloads,
    queue and position. Check first-run registration with a separate test profile,
    QR pairing, account recovery, device access and explicit profile sync. Check
    cache clearing, retained downloads, wave artwork, weekly release order,

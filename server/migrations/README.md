@@ -1,4 +1,4 @@
-# PostgreSQL migrations for Sona 1.1.12
+# PostgreSQL migrations for Sona 1.1.13
 
 The single Alembic head is [`0103_admin_access`](versions/0103_admin_access.py).
 It follows [`0102_vault_integrity`](versions/0102_vault_integrity.py).
@@ -8,7 +8,7 @@ revisions share the `0098` prefix.
 
 ## Rehearsing the upgrade
 
-Follow the [upgrade procedure for Sona 1.1.12](../../docs/operations/CI_RELEASE.md#upgrade-1112).
+Follow the [upgrade procedure for Sona 1.1.13](../../docs/operations/CI_RELEASE.md#upgrade-1113).
 Verify an [isolated restore](../../docs/operations/BACKUP_RESTORE.md#isolated-restore)
 of PostgreSQL and Vault before changing a persistent installation. Stop writers
 and record the account, queue and Vault state on the rehearsal copy.
@@ -27,7 +27,10 @@ Confirm the starting revision on the isolated copy. Sona 1.1.9 uses
 the original 1.1.12 tag use [`0100_diagnostic_history`](versions/0100_diagnostic_history.py).
 The first Admin Web build with administrative deletion uses [`0101_admin_deletion`](versions/0101_admin_deletion.py).
 The first build with Vault integrity jobs uses `0102_vault_integrity`.
-Keep writers stopped.
+If `0103_admin_access` is already the sole revision, skip the upgrade command
+and preserve any passkey origins recorded since migration. For the direct
+upgrade from 1.1.11, apply 0101 through 0103 in order from the 1.1.13 checkout.
+Keep writers stopped. Stop and investigate unknown or multiple heads.
 
 ```sh
 uv run --project server --frozen alembic -c server/alembic.ini upgrade 0103_admin_access
