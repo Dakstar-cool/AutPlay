@@ -545,6 +545,32 @@ def test_cli_enables_both_sources_in_order_for_durable_queue(monkeypatch, tmp_pa
     assert len(calls) == 1
 
 
+def test_soundcloud_rejects_changed_publication_before_file_validation(monkeypatch, tmp_path):
+    selected = _info()
+    monkeypatch.setattr(worker, "_select", lambda *args: selected)
+    monkeypatch.setattr(worker.YoutubeDL, "urlopen", lambda *a, **k: pytest.fail("network"))
+
+    def replace_id(ydl, info, *, download):
+        assert info["id"] == "1234"
+        info["id"] = "9876"
+        return info
+
+    monkeypatch.setattr(worker.YoutubeDL, "process_ie_result", replace_id)
+    output = tmp_path / "output"
+    with pytest.raises(worker._SourceError, match="download_result_invalid"):
+        worker._download(
+            {
+                "provider": "soundcloud",
+                "artist": "Artist",
+                "title": "Song",
+                "max_bytes": 100000,
+                "output_directory": str(output),
+            }
+        )
+    assert selected["id"] == "9876"
+    assert not output.exists()
+
+
 @pytest.mark.parametrize(
     "provider,seconds,expected_ok",
     [

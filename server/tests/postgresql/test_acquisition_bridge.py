@@ -486,9 +486,10 @@ def test_owner_bridge_quality_upgrade_retains_playback_and_catalog_identity(
     mbid = str(uuid4())
 
     def sample(name: str) -> Any:
-        directory = tmp_path / "music" / "tracks" / name / "hitmo"
+        provider = "yt_dlp" if name == "new" else "soundcloud"
+        directory = tmp_path / "music" / "tracks" / name / provider
         directory.mkdir(parents=True)
-        payload = name.encode()
+        payload = b"new" if name == "mirror" else name.encode()
         (directory / "track.mp3").write_bytes(payload)
         digest = hashlib.sha256(payload).hexdigest()
         path = directory.parent / "receipt.json"
@@ -497,12 +498,22 @@ def test_owner_bridge_quality_upgrade_retains_playback_and_catalog_identity(
                 dict(
                     schema_version=1,
                     key=name,
-                    provider="hitmo",
+                    provider=provider,
                     filename="track.mp3",
                     bytes=len(payload),
                     sha256=digest,
                     duration_seconds=60,
                     item=fields,
+                    source_metadata=dict(
+                        schema_version=1,
+                        provider="YOUTUBE" if name == "new" else "SOUNDCLOUD",
+                        source_id=(
+                            "_abcdefghij"
+                            if name == "new"
+                            else {"old": "101", "mirror": "102"}.get(name, "103")
+                        ),
+                        fields=dict(**fields, album="Album") if name == "new" else {},
+                    ),
                 )
             )
         )
@@ -549,7 +560,10 @@ def test_owner_bridge_quality_upgrade_retains_playback_and_catalog_identity(
             payload = b"invalid" if path.read_bytes() == b"wrong" else fp
             return ChromaprintEvidence("chromaprint", "1.6.1", 60000, payload)
 
-    backend = bridge.Backend(owner, provision=True)
+    archive = tmp_path / "state" / "preservation"
+    archive.mkdir(parents=True)
+    (archive / "mode.txt").write_text("enabled")
+    backend = bridge.Backend(owner, provision=True, preservation_root=archive)
     ingest = VaultIngestHandler(
         repository=TransactionalIngestRepository(
             SqlAlchemyVaultUnitOfWorkFactory(backend.sessions)
@@ -602,6 +616,23 @@ def test_owner_bridge_quality_upgrade_retains_playback_and_catalog_identity(
                 tmp_path,
             )
             assert route(s, uuid4(), *args[1:]) is None
+            with s.begin_nested() as check:
+                s.execute(
+                    text("""
+                        WITH pin AS (
+                            INSERT INTO discovery.preservation_case(owner,event,document)
+                            VALUES (:owner,'protected','{}') RETURNING owner,event
+                        )
+                        INSERT INTO discovery.preservation_version(
+                            owner,event,revision,document,object_id,variant_id)
+                        SELECT pin.owner,pin.event,'one','{}',v.vault_object_id,v.audio_variant_id
+                        FROM pin CROSS JOIN vault.audio_variant v WHERE v.audio_variant_id=:id
+                    """),
+                    dict(owner=owner, id=UUID(first["variant_id"])),
+                )
+                with pytest.raises(UpgradeReview, match="protected"):
+                    route(s, *args)
+                check.rollback()
             s.execute(text("UPDATE vault.recording_canonical_variant SET policy_version='manual'"))
             with pytest.raises(UpgradeReview, match="protected"):
                 route(s, *args)
@@ -629,6 +660,7 @@ def test_owner_bridge_quality_upgrade_retains_playback_and_catalog_identity(
             assert upgraded[key] == first[key]
         identical = run(new)
         assert identical["quality_decision"] == "identical"
+        assert run(sample("mirror"))["quality_decision"] == "identical"
         tools = _PATH.parent
         monkeypatch.syspath_prepend(str(tools))
         monkeypatch.syspath_prepend(str(tools / "local_music_acquisition/src"))
@@ -648,6 +680,20 @@ def test_owner_bridge_quality_upgrade_retains_playback_and_catalog_identity(
             assert s.scalar(text("SELECT count(*) FROM library.library_entry")) == 1
             assert s.scalar(text("SELECT count(*) FROM importing.import_job")) == 1
             assert s.scalar(text("SELECT count(*) FROM vault.audio_variant")) == 3
+            copies = s.execute(
+                text("""
+                SELECT provider, publication_id, digest, fingerprint_payload
+                FROM discovery.preservation_copy WHERE owner=:owner AND proof='receipt'
+            """),
+                {"owner": owner},
+            ).all()
+            # The replay retains the earlier copy, the upgrade and the second publication
+            # of identical bytes. Rejected and lower-quality bytes never inherit playback.
+            assert sorted(tuple(row) for row in copies) == [
+                ("soundcloud", "101", old.sha256, fp),
+                ("soundcloud", "102", new.sha256, fp),
+                ("youtube", "_abcdefghij", new.sha256, fp),
+            ]
             ref_digest = s.scalar(
                 text("""
                 SELECT quality_flags->'recording_reference'->>'sha256'

@@ -158,6 +158,14 @@ def route(
         )
     if (
         row["policy_version"] != POLICY
+        or session.scalar(
+            text("""
+                SELECT EXISTS(SELECT FROM discovery.preservation_version
+                  WHERE variant_id=:old AND removed_at IS NULL
+                    AND decision IS DISTINCT FROM 'reject')
+            """),
+            {"old": variant},
+        )
         or not row["upload_session_id"]
         or row["recording_kind"] not in ("STUDIO", "UNKNOWN")
         or row["version_text"]

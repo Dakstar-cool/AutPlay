@@ -6,6 +6,7 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+from autplay.adapters.postgresql.artist_portrait_overrides import ArtistPortraitOverrides
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.domain.auth import AccountRole, Principal
@@ -64,6 +65,7 @@ def app(
     configured: bool = True,
     artwork_cache: CatalogPageCache | None = None,
     artwork_reader: Callable[[Principal, str], bytes | None] | None = None,
+    portraits: ArtistPortraitOverrides | None = None,
 ) -> FastAPI:
     def authenticated(request: Request) -> None:
         if request.headers.get("Authorization") != "Bearer owner":
@@ -81,10 +83,29 @@ def app(
             MusicDiscoveryService(factory, artwork_cache, artwork_reader) if configured else None,
             authenticated=authenticated,
             enabled=enabled,
+            portraits=portraits,
         ),
         prefix="/api/v1",
     )
     return application
+
+
+def test_artist_setup_requests_catalog_portraits_only_when_authenticated_and_opted_in() -> None:
+    artist = uuid4()
+    route = f"/api/v1/music/discovery/artist-portraits/{artist}/image"
+    portraits = Mock(spec_set=ArtistPortraitOverrides)
+    portraits.artwork.side_effect = [None, b"\xff\xd8\xffimage"]
+    with TestClient(app(Provider(), portraits=portraits)) as client:
+        assert client.get(route, params={"include_catalog": True}).status_code == 401
+        portraits.artwork.assert_not_called()
+        client.headers.update({"Authorization": "Bearer owner"})
+        assert client.get(route).status_code == 204
+        portraits.artwork.assert_called_once_with(artist, False, include_catalog=False)
+        response = client.get(route, params={"include_catalog": True})
+        portraits.artwork.assert_called_with(artist, False, include_catalog=True)
+        assert response.content == b"\xff\xd8\xffimage"
+        assert response.headers["Cache-Control"] == "private, no-store, max-age=0"
+        assert response.headers["Vary"] == "Authorization"
 
 
 def test_private_catalogue_search_and_drilldown_preserve_uuid_capability_and_bounds() -> None:

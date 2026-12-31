@@ -1,7 +1,10 @@
-# PostgreSQL migrations for Sona 1.1.13
+# PostgreSQL migrations for Sona
 
-The single Alembic head is [`0103_admin_access`](versions/0103_admin_access.py).
-It follows [`0102_vault_integrity`](versions/0102_vault_integrity.py).
+The single Alembic head is [`0107_preservation_copy`](versions/0107_preservation_copy.py).
+It follows [`0106_preservation_origin`](versions/0106_preservation_origin.py),
+[`0105_preservation_archive`](versions/0105_preservation_archive.py),
+[`0104_preservation_monitor`](versions/0104_preservation_monitor.py) and
+[`0103_admin_access`](versions/0103_admin_access.py).
 The [readiness probe](../src/autplay/adapters/postgresql/readiness.py) checks the
 full revision ID. Use full IDs when inspecting the chain because two earlier
 revisions share the `0098` prefix.
@@ -27,13 +30,19 @@ Confirm the starting revision on the isolated copy. Sona 1.1.9 uses
 the original 1.1.12 tag use [`0100_diagnostic_history`](versions/0100_diagnostic_history.py).
 The first Admin Web build with administrative deletion uses [`0101_admin_deletion`](versions/0101_admin_deletion.py).
 The first build with Vault integrity jobs uses `0102_vault_integrity`.
-If `0103_admin_access` is already the sole revision, skip the upgrade command
-and preserve any passkey origins recorded since migration. For the direct
-upgrade from 1.1.11, apply 0101 through 0103 in order from the 1.1.13 checkout.
+Watcher 2.0 uses 0105 and Watcher 2.1 uses 0106. For Watcher 2.2, upgrade through
+0107 from the matching checkout. Skip the upgrade only when 0107 is already the
+sole revision. Existing versions, search results and grants remain intact.
+Check that `discovery.preservation_copy` starts empty before restarting the
+bridge. Migration 0107 never infers publication IDs or full fingerprints from
+previous search results or short fingerprints. Configure
+[metadata search](../../docs/development/PRESERVATION_SEARCH.md) separately.
+Set the archive mode to `paused` to suspend work while preserving the schema.
+Downgrades refuse to discard snapshots, cached results and fingerprint history.
 Keep writers stopped. Stop and investigate unknown or multiple heads.
 
 ```sh
-uv run --project server --frozen alembic -c server/alembic.ini upgrade 0103_admin_access
+uv run --project server --frozen alembic -c server/alembic.ini upgrade 0107_preservation_copy
 uv run --project server --frozen alembic -c server/alembic.ini current
 ```
 
@@ -62,6 +71,11 @@ the upgrade. The relying party ID identifies the registration domain. A
 successful passkey sign-in records the verified HTTPS origin and login time.
 Verify each device separately on the intended domain. Keep the local CLI
 available during the test.
+
+Revision 0107 keys each copy by owner, service, publication ID and file SHA-256.
+An empty publication ID preserves a gap in a legacy receipt. A missing full
+Chromaprint leaves both the payload and its timestamp empty. Downgrade to 0106
+refuses to discard any copy evidence, including incomplete rows.
 
 Downgrade to 0102 is blocked once any key has either digest, even after
 revocation. To roll back a domain change, restore the previous private

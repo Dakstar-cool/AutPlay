@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
@@ -711,6 +711,42 @@ def test_artist_snapshot_updates_latest_without_rereading_tracks_or_replacing_ed
         ).view()
     ]
     assert "tracks" in artist_overview_view(final, uuid4())
+
+
+def test_cold_artist_overview_preserves_catalogue_backpressure() -> None:
+    owner = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
+    provider = Provider(MetadataProviderError("metadata_provider_busy", retry_after_seconds=2))
+    service = MusicDiscoveryService(lambda _: nullcontext(provider))
+    with pytest.raises(MusicError) as failure:
+        service.artist_overview(owner, uuid4(), Mock())
+    assert failure.value.code == "music_discovery_busy"
+    assert failure.value.status_code == 503
+    assert failure.value.retryable and failure.value.retry_after_seconds == 2
+
+
+def test_stale_overview_and_artwork_share_one_background_slot() -> None:
+    owner = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
+    artist = uuid4()
+    doc = build_artist_overview(Provider(), artist, None, datetime.now(UTC).date())
+    cache = Mock(spec_set=CatalogPageCache)
+    cache.saved.return_value = (doc, datetime.now(UTC) - timedelta(days=1))
+    service = MusicDiscoveryService(lambda _: nullcontext(Provider()), cache, Mock())
+    tasks: list[Callable[[], None]] = []
+    image = Mock(return_value=b"cover")
+    service.artist_overview(owner, artist, tasks.append)
+    refresh, artwork = tasks
+
+    def during_refresh(*args: object, **kwargs: object) -> dict[str, object]:
+        artwork()
+        image.assert_not_called()
+        return doc
+
+    cache.update.side_effect = during_refresh
+    with patch.object(service, "artist_portrait", image):
+        refresh()
+        cache.update.assert_called_once()
+        artwork()
+        image.assert_called_once_with(owner, artist)
 
 
 def test_saved_artist_overview_is_shared_and_stale_refresh_runs_after_the_read() -> None:

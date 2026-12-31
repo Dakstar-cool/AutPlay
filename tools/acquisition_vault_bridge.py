@@ -19,13 +19,16 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
+
+_COPY_PROVIDERS = frozenset({"yt_dlp", "soundcloud"})
 
 
 class ReceiptError(ValueError):
@@ -44,6 +47,9 @@ class Receipt:
     completed_at_ns: int = 0
     source_metadata: dict[str, object] | None = None
     policy_reasons: tuple[str, ...] = ()
+    provider: str = ""
+    handoff_owner: str | None = None
+    aliases: tuple[Receipt, ...] = ()
 
     @property
     def metadata_sha256(self) -> str:
@@ -51,6 +57,21 @@ class Receipt:
             self.source_metadata or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
+
+    def eligible_copy(self, owner: UUID) -> bool:
+        return (
+            self.provider in _COPY_PROVIDERS
+            and not self.policy_reasons
+            and self.handoff_owner in (None, str(owner))
+        )
+
+
+def _receipt_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Never let a second source_id or provider silently replace the first.
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ReceiptError("receipt_duplicate_key")
+    return result
 
 
 def metadata_evidence(raw: object, provider: str) -> dict[str, object] | None:
@@ -80,9 +101,10 @@ def read_receipt(path: Path, root: Path) -> Receipt:
     """Accept only complete, bounded receipts and regular files inside an explicit root."""
     if path.is_symlink() or path.stat().st_size > 32_768:
         raise ReceiptError("receipt_invalid")
-    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_receipt_object)
     if (
         not isinstance(doc, dict)
+        or type(doc.get("schema_version")) is not int
         or doc.get("schema_version") != 1
         or doc.get("key") != path.parent.name
     ):
@@ -100,7 +122,7 @@ def read_receipt(path: Path, root: Path) -> Receipt:
         raise ReceiptError("receipt_path_invalid")
     stat = audio.stat()
     size, digest = doc.get("bytes"), doc.get("sha256")
-    if not isinstance(size, int) or not 0 < size <= 2 * 1024**3 or stat.st_size != size:
+    if type(size) is not int or not 0 < size <= 2 * 1024**3 or stat.st_size != size:
         raise ReceiptError("receipt_size_invalid")
     if not isinstance(digest, str) or len(digest) != 64:
         raise ReceiptError("receipt_hash_invalid")
@@ -168,6 +190,8 @@ def read_receipt(path: Path, root: Path) -> Receipt:
         path.stat().st_mtime_ns,
         source,
         reasons,
+        provider=doc["provider"],
+        handoff_owner=str(doc["vault_handoff_owner"]) if "vault_handoff_owner" in doc else None,
     )
 
 
@@ -197,10 +221,53 @@ def save(path: Path, value: dict[str, Any], *, durable: bool = True) -> None:
         os.close(directory)
 
 
+def remember_receipt(receipts: dict[str, Receipt], receipt: Receipt) -> None:
+    """Keep one playable import, including all its independent publication receipts."""
+    first = receipts.setdefault(receipt.identity, receipt)
+    if first is not receipt and receipt.provider in _COPY_PROVIDERS:
+        receipts[receipt.identity] = replace(first, aliases=(*first.aliases, receipt))
+
+
+def _copy_key(owner: UUID, copies: tuple[Receipt, ...]) -> str:
+    # Stable across scans and alias order. Checkpoints never store private source IDs.
+    keys = sorted({(r.sha256, r.provider, r.metadata_sha256) for r in copies})
+    return hashlib.sha256(json.dumps([str(owner), keys]).encode()).hexdigest()
+
+
+def _copy_was_uploaded(checkpoint: dict[str, Any]) -> bool:
+    # A rejected preview has no upload. A completed upload can also lose a
+    # playback comparison, in which case its own verified bytes still exist.
+    decision = checkpoint.get("quality_decision")
+    if decision == "kept":
+        return bool(checkpoint.get("upload_id"))
+    return decision in {None, "identical", "upgraded", "replayed"}
+
+
+def pending_copies(
+    receipt: Receipt, checkpoint: dict[str, Any], owner: UUID | None
+) -> tuple[Receipt, ...]:
+    if (
+        owner is None
+        or not _copy_was_uploaded(checkpoint)
+        or checkpoint.get("copy_retry_at", 0) > time.time()
+    ):
+        return ()
+    copies = tuple(r for r in (receipt, *receipt.aliases) if r.eligible_copy(owner))
+    if not copies or (
+        "copy_error" not in checkpoint and checkpoint.get("copy_sha256") == _copy_key(owner, copies)
+    ):
+        return ()
+    return copies
+
+
 class Backend:
     """Reuse owner-scoped application commands, fenced ingest and sync publication."""
 
-    def __init__(self, owner: UUID, *, provision: bool = False) -> None:
+    preservation_root: Path | None = None
+
+    def __init__(
+        self, owner: UUID, *, provision: bool = False, preservation_root: Path | None = None
+    ) -> None:
         from autplay.application.imports import ImportService
         from autplay.application.shared_acquisition import SharedAcquisition
         from autplay.domain.resource_admission import LocalBridgeClaim
@@ -212,6 +279,9 @@ class Backend:
 
         settings = load_api_settings()
         self.chunk_bytes = settings.vault_max_chunk_bytes
+        self.vault_root = settings.vault_root
+        self.minimum_free = settings.vault_low_disk_bytes
+        self.max_object_bytes = settings.vault_max_object_bytes
         # All local transfers on this backend share a single admission actor.
         # Keep import, validation, ingest and publication concurrent. Competing
         # local writes otherwise queue repeatedly for the same commit guard.
@@ -232,10 +302,20 @@ class Backend:
         )
         self.sessions = sessionmaker(self.engine, expire_on_commit=False)
         self.owner = owner
+        self.preservation_root = preservation_root
         self.device = uuid5(owner, "autplay-acquisition-vault-bridge-v1")
         self.imports = ImportService(self.sessions)
-        self.vault = build_vault_http_service(settings, self.engine)
-        self.principal = self.authorize(provision=provision)
+        try:
+            self.principal = self.authorize(provision=provision)
+        except Exception:
+            self.engine.dispose()
+            raise
+        # The direct upload service provisions directories. Metadata-only
+        # startup must not construct it, even on an already provisioned Vault.
+        self._vault_init = threading.Lock()
+        self._build_vault: Callable[[], Any] | None = partial(
+            build_vault_http_service, settings, self.engine
+        )
         root = settings.catalogue_acquisition_control_root
         self.agent = (
             SharedAcquisition(root, owner, self.sessions)
@@ -246,6 +326,58 @@ class Backend:
         if not settings.direct_vault_upload_enabled:
             self.resource = ResourceIoRuntime(settings, maximum=16)
             self.resource.start()
+
+    @cached_property
+    def vault(self) -> Any:
+        # cached_property alone can call its getter on multiple receipt threads.
+        with self._vault_init:
+            if self._build_vault is not None:
+                self._vault_service = self._build_vault()
+                self._build_vault = None
+            return self._vault_service
+
+    def archive_enabled(self) -> bool:
+        if self.preservation_root is None:
+            return False
+        from autplay.application.preservation_origin import archive_mode
+
+        return archive_mode(self.preservation_root) == "enabled"
+
+    def record_copies(
+        self,
+        session: Any,
+        copies: tuple[Receipt, ...],
+        state: dict[str, Any],
+        *,
+        variant: UUID | None = None,
+    ) -> None:
+        if (
+            not _copy_was_uploaded(state)
+            or not copies
+            or not all(r.eligible_copy(self.owner) for r in copies)
+            or not self.archive_enabled()
+        ):
+            return
+        from autplay.application.preservation_copies import record_receipt
+
+        for receipt in copies:
+            result = record_receipt(
+                session,
+                self.owner,
+                receipt.provider,
+                receipt.source_metadata,
+                receipt.sha256,
+                receipt.byte_size,
+                variant=variant,
+                audio=receipt.audio,
+                permitted=self.archive_enabled,
+            )
+            if result not in {"ready", "missing_id", "missing_print", "unchanged"}:
+                state.update(copy_error=result, copy_retry_at=time.time() + 300)
+                return
+        state["copy_sha256"] = _copy_key(self.owner, copies)
+        state.pop("copy_error", None)
+        state.pop("copy_retry_at", None)
 
     def schedule_metadata(self, receipt: Receipt, checkpoint: dict[str, Any]) -> None:
         """A separate transaction schedules existing deferred work without provider I/O."""
@@ -415,7 +547,8 @@ class Backend:
                 raise ReceiptError("receipt_recording_conflict")
 
     def advance(
-        self, receipt: Receipt, checkpoint: dict[str, Any], *, preservation: bool = False
+        self, receipt: Receipt, checkpoint: dict[str, Any], *,
+        preservation: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         from autplay.adapters.postgresql.library_runtime import LibraryRepository
         from autplay.adapters.postgresql.models import (
@@ -448,6 +581,11 @@ class Backend:
                             session, self.owner, self.device, json.loads(receipt.payload)[0],
                             receipt.sha256, receipt.byte_size, acoustic,
                         )
+                        if target and target.get("quality_decision") == "identical":
+                            self.record_copies(
+                                session, (receipt,), target, variant=UUID(target["variant_id"])
+                            )
+                            session.commit()
                 except UpgradeReview as error:
                     raise ReceiptError(str(error)) from error
                 if target:
@@ -595,6 +733,8 @@ class Backend:
                     if offset == receipt.byte_size:
                         break
             if offset == receipt.byte_size:
+                if preservation:
+                    preservation()
                 self.vault.complete(self.principal, upload_id)
                 state["state"] = "INGESTING"
             return state
@@ -632,6 +772,8 @@ class Backend:
                 if not receipt.policy_reasons:
                     promote(session, committed.audio_variant_id, acoustic, receipt.sha256,
                             item["artist"], item["title"])
+            if preservation:
+                preservation()
             if "previous_variant_id" in state and not preservation:
                 from autplay.adapters.postgresql.recording_upgrade import upgrade
 
@@ -662,9 +804,13 @@ class Backend:
                 )
             ) != committed.audio_variant_id:
                 raise ReceiptError("receipt_recording_conflict")
+            # Playback may resolve to a different encoding. Bind the actual committed bytes.
+            self.record_copies(session, (receipt,), state, variant=committed.audio_variant_id)
             session.commit()
         variant = self.vault.resolve_playback_variant(self.principal, UUID(state["ref_id"]))
         with self.sessions() as session:
+            if preservation:
+                preservation()
             # Match SyncService's lock order: owner publication fence before library row.
             CatalogArtistSyncPublisher().publish(
                 session, self.owner, ref_ids=(UUID(state["ref_id"]),)
@@ -790,7 +936,13 @@ class Backend:
                 self.resource.service.release(self.bridge, fence)
 
 
-def select_work(receipts: dict[str, Receipt], checkpoints: dict[str, Any], limit: int) -> list[str]:
+def select_work(
+    receipts: dict[str, Receipt],
+    checkpoints: dict[str, Any],
+    limit: int,
+    *,
+    archive_owner: UUID | None = None,
+) -> list[str]:
     """New completions preempt backfill without cancelling its durable operations."""
     pending = (
         r
@@ -798,6 +950,7 @@ def select_work(receipts: dict[str, Receipt], checkpoints: dict[str, Any], limit
         if checkpoints.get(key, {}).get("state") != "NEEDS_REVIEW"
         and (
             checkpoints.get(key, {}).get("state") != "PUBLISHED"
+            or pending_copies(r, checkpoints[key], archive_owner)
             or (
                 metadata_pending(r, checkpoints[key])
                 and (
@@ -888,12 +1041,46 @@ def advance_metadata_checkpoint(
     return {**state, "metadata_state": "SCHEDULED", "metadata_scheduled_at": time.time()}
 
 
+def advance_published_checkpoint(
+    backend: Backend, receipt: Receipt, previous: dict[str, Any]
+) -> dict[str, Any]:
+    published = advance_metadata_checkpoint(backend, receipt, previous)
+    if receipt.provider not in _COPY_PROVIDERS and not receipt.aliases:
+        return published
+    copies = pending_copies(receipt, published, backend.owner)
+    if not copies or not backend.archive_enabled():
+        return published
+    # A late receipt or alias did not take part in the original upload. Check
+    # each file again before matching the owner's upload by digest and size.
+    refreshed = dict(published)
+    verified = []
+    failure = None
+    for copy in copies:
+        try:
+            verify_audio(copy)
+        except (OSError, ReceiptError) as error:
+            # A corrupt alias must not suppress the other verified publications.
+            failure = type(error).__name__
+        else:
+            verified.append(copy)
+    try:
+        if verified:
+            with backend.sessions.begin() as session:
+                backend.record_copies(session, tuple(verified), refreshed)
+    except Exception as error:
+        refreshed = dict(published)
+        failure = type(error).__name__
+    if failure:
+        refreshed.update(copy_error=failure, copy_retry_at=time.time() + 300)
+    return refreshed
+
+
 def advance_checkpoint(
     backend: Backend, receipt: Receipt, previous: dict[str, Any]
 ) -> dict[str, Any]:
     """Advance an isolated identity; retry state never mutates another receipt."""
     if previous.get("state") == "PUBLISHED":
-        return advance_metadata_checkpoint(backend, receipt, previous)
+        return advance_published_checkpoint(backend, receipt, previous)
     if receipt.policy_reasons:
         return {**previous, "state": "NEEDS_REVIEW", "error": receipt.policy_reasons[0]}
     if previous.get("retry_at", 0) > time.time():
@@ -913,7 +1100,7 @@ def advance_checkpoint(
         updated.pop("lock_retries", None)
         updated.pop("failures", None)
         if updated["state"] == "PUBLISHED":
-            return advance_metadata_checkpoint(backend, receipt, updated)
+            return advance_published_checkpoint(backend, receipt, updated)
         return updated
     except ReceiptError as error:
         return {**previous, "state": "NEEDS_REVIEW", "error": str(error)}
@@ -1055,7 +1242,7 @@ class PlaylistCatalogPublisher:
                                     {"recording": UUID(state["recording_id"]), "sha": candidate["sha256"]})
                             if conflict:
                                 raise TerminalJobError("preservation.edition_conflict")
-                    updated = (self.backend.advance(receipt, state, preservation=True) if original_guard
+                    updated = (self.backend.advance(receipt, state, preservation=original_guard) if original_guard
                                else self.backend.advance(receipt, state))
                     if updated != state:
                         save(checkpoint, updated)
@@ -1128,7 +1315,6 @@ class PlaylistCatalogPublisher:
 
 
 def playlist_worker(backend, root, stop, watcher, release_config=None, personal=None):
-    from autplay.application.music_preservation import PRESERVE
     from autplay.adapters.postgresql.jobs_uow import SqlAlchemyJobUnitOfWorkFactory
     from autplay.adapters.system import Uuid7Generator
     from autplay.application.playlist_vault import (
@@ -1196,10 +1382,6 @@ def playlist_worker(backend, root, stop, watcher, release_config=None, personal=
         )
     worker = build_cpu_worker(uow_factory=SqlAlchemyJobUnitOfWorkFactory(backend.sessions),
                               ids=Uuid7Generator(), handlers=handlers)
-    originals_worker = build_cpu_worker(
-        uow_factory=SqlAlchemyJobUnitOfWorkFactory(backend.sessions, claim_owner=backend.owner),
-        ids=Uuid7Generator(), handlers={PRESERVE: lambda ctx, lease: watcher.acquire(ctx, lease, publisher)},
-    )
     while not stop.is_set():
         enabled = False
         try:
@@ -1208,7 +1390,7 @@ def playlist_worker(backend, root, stop, watcher, release_config=None, personal=
                     WHERE provider_key='autplay.server-catalog' AND enabled AND deleted_at IS NULL AND 'STREAM'=ANY(capabilities))"""))
             if enabled and personal_worker is not None:
                 personal_worker.run_once()
-            if originals_worker.run_once().outcome.value == "IDLE" and enabled:
+            if enabled:
                 if worker.run_once().outcome.value == "IDLE":
                     if release_worker is not None and release_enabled():
                         release_worker.run_once()
@@ -1216,6 +1398,49 @@ def playlist_worker(backend, root, stop, watcher, release_config=None, personal=
             enabled = False
             print("playlist catalog database unavailable", file=sys.stderr, flush=True)
         stop.wait(2 if enabled else 30)
+
+
+def preservation_watcher(backend: Backend, root: Path) -> Any:
+    from autplay.adapters.filesystem.vault import FilesystemVaultStorage
+    from autplay.application.music_preservation import PreservationWatcher
+    from autplay.application.preservation_vault import OriginalStore
+    from autplay.domain.vault import VaultLimits
+
+    # Validate the existing layout without creating it. Both threads share
+    # one store across mode changes. The worker checks the mode on each claim.
+    storage = FilesystemVaultStorage.open_existing(
+        backend.vault_root,
+        limits=VaultLimits(
+            max_object_bytes=backend.max_object_bytes, max_chunk_bytes=backend.chunk_bytes
+        ),
+    )
+    return PreservationWatcher(
+        backend.sessions, backend.owner, root,
+        store=OriginalStore(storage, backend.minimum_free, chunk_bytes=backend.chunk_bytes),
+        provider_enabled=backend.playlist_downloads_enabled,
+    )
+
+
+def preservation_worker(backend, root, stop, watcher):
+    from autplay.adapters.postgresql.jobs_uow import SqlAlchemyJobUnitOfWorkFactory
+    from autplay.adapters.system import Uuid7Generator
+    from autplay.application.music_preservation import PRESERVE
+    from autplay.entrypoints.worker_cpu import build_cpu_worker
+    from sqlalchemy.exc import OperationalError
+
+    # Private files do not require enabling provider downloads.
+    publisher = PlaylistCatalogPublisher(backend, root, stop) if backend.playlist_downloads_enabled else None
+    worker = build_cpu_worker(
+        uow_factory=SqlAlchemyJobUnitOfWorkFactory(backend.sessions, claim_owner=backend.owner),
+        ids=Uuid7Generator(), handlers={PRESERVE: lambda ctx, lease: watcher.acquire(ctx, lease, publisher)},
+    )
+    while not stop.is_set():
+        try:
+            if watcher.heartbeat() and worker.run_once().outcome.value != "IDLE":
+                continue
+        except OperationalError:
+            print("preservation worker database unavailable", file=sys.stderr, flush=True)
+        stop.wait(10)
 
 
 def preservation_scans(watcher, stop):
@@ -1307,11 +1532,14 @@ def main() -> int:
     args.state.mkdir(parents=True, exist_ok=True)
     lock = (args.state / "bridge.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    backend = Backend(args.owner, provision=args.provision_device)
+    backend = Backend(
+        args.owner, provision=args.provision_device, preservation_root=args.state / "preservation"
+    )
     try:
         personal = personal_release_watcher(
             backend, args.state, "off" if args.once else args.personal_releases,
         )
+        watcher = None if args.once else preservation_watcher(backend, args.state / "preservation")
     except Exception:
         backend.close()
         raise
@@ -1319,10 +1547,10 @@ def main() -> int:
     # use I/O concurrently. PostgreSQL still owns leases, replay and publish ordering.
     executor = ThreadPoolExecutor(max_workers=8)
     playlist_stop = threading.Event()
-    from autplay.application.music_preservation import PreservationWatcher
-
-    watcher = PreservationWatcher(backend.sessions, backend.owner, args.state / "preservation")
-    playlist_executor = ThreadPoolExecutor(max_workers=4)
+    playlist_executor = ThreadPoolExecutor(max_workers=5)
+    originals = None if args.once else playlist_executor.submit(
+        preservation_worker, backend, args.state / "playlist-audio", playlist_stop, watcher
+    )
     personal_monitor = (
         playlist_executor.submit(personal.run, playlist_stop) if personal is not None else None
     )
@@ -1363,6 +1591,8 @@ def main() -> int:
     next_scan = next_summary = next_status_log = scan_seconds = 0.0
     invalid = 0
     while not stopping or in_flight:
+        if originals is not None and originals.done():
+            originals.result()
         if monitor is not None and monitor.done():
             monitor.result()
         if release_monitor is not None and release_monitor.done():
@@ -1398,7 +1628,7 @@ def main() -> int:
                         else:
                             receipt = read_receipt(path, root)
                             receipt_cache[path] = (signature, receipt)
-                        receipts.setdefault(receipt.identity, receipt)
+                        remember_receipt(receipts, receipt)
                     except OSError, ValueError, KeyError, TypeError:
                         invalid += 1
             scan_seconds = time.monotonic() - scan_started
@@ -1406,7 +1636,12 @@ def main() -> int:
             # The next scan also picks up metadata retries whose delay expired.
             refresh_selection = True
         if refresh_selection:
-            selected = select_work(receipts, checkpoints, args.max_active)
+            selected = select_work(
+                receipts,
+                checkpoints,
+                args.max_active,
+                archive_owner=backend.owner if backend.archive_enabled() else None,
+            )
             refresh_selection = False
         active = selected
         if args.once:

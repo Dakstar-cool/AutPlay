@@ -252,6 +252,130 @@ def published(value):
     }
 
 
+def archive_receipt(root, key, provider, metadata, owner):
+    directory = root / "tracks" / key / provider
+    directory.mkdir(parents=True, exist_ok=True)
+    audio = directory / "track.flac"
+    if not audio.exists():
+        audio.write_bytes(b"fixture")
+    data = audio.read_bytes()
+    document = {
+        "schema_version": 1,
+        "key": key,
+        "provider": provider,
+        "vault_handoff_owner": str(owner),
+        "filename": audio.name,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "bytes": len(data),
+        "duration_seconds": 60,
+        "item": {"artist": "Artist", "title": "Song"},
+        "source_metadata": metadata,
+    }
+    path = directory.parent / "receipt.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return bridge.read_receipt(path, root)
+
+
+def test_bridge_rejects_duplicate_publication_id_and_scrubs_foreign_provider(tmp_path):
+    raw = dict(evidence(), provider="YOUTUBE", source_id="_abcdefghij")
+    value = archive_receipt(tmp_path, "one", "soundcloud", raw, uuid4())
+    assert value.provider == "soundcloud" and value.source_metadata is None
+    text = value.path.read_text().replace('"source_id":', '"source_id": "123", "source_id":', 1)
+    value.path.write_text(text)
+    with pytest.raises(bridge.ReceiptError, match="receipt_duplicate_key"):
+        bridge.read_receipt(value.path, tmp_path)
+
+
+def test_bridge_archives_only_verified_receipts_while_enabled(tmp_path, monkeypatch):
+    from autplay.application import preservation_copies
+
+    record = Mock(return_value="missing_print")
+    monkeypatch.setattr(preservation_copies, "record_receipt", record)
+    backend = object.__new__(bridge.Backend)
+    backend.owner, backend.preservation_root = uuid4(), tmp_path
+    raw = dict(evidence(), provider="SOUNDCLOUD", source_id="3456", fields={})
+    value = archive_receipt(tmp_path, "one", "soundcloud", raw, backend.owner)
+    assert value.eligible_copy(backend.owner)
+    session, variant = Mock(), uuid4()
+    for mode in ("report", "paused", "invalid"):
+        (tmp_path / "mode.txt").write_text(mode)
+        backend.record_copies(session, (value,), {}, variant=variant)
+    (tmp_path / "mode.txt").write_text("enabled")
+    backend.record_copies(session, (value,), {"quality_decision": "kept"}, variant=variant)
+    foreign = replace(value, handoff_owner=str(uuid4()))
+    backend.record_copies(session, (foreign,), {}, variant=variant)
+    record.assert_not_called()
+    state = {}
+    backend.record_copies(session, (value,), state, variant=variant)
+    record.assert_called_once_with(
+        session,
+        backend.owner,
+        "soundcloud",
+        value.source_metadata,
+        value.sha256,
+        value.byte_size,
+        variant=variant,
+        audio=value.audio,
+        permitted=backend.archive_enabled,
+    )
+    assert state["copy_sha256"]
+    kept = dict(quality_decision="kept", upload_id=str(uuid4()))
+    assert bridge.pending_copies(value, kept, backend.owner) == (value,)
+    backend.record_copies(session, (value,), kept, variant=variant)
+    assert record.call_count == 2 and record.call_args.kwargs["variant"] == variant
+    assert not bridge.pending_copies(value, kept, backend.owner)
+
+
+def test_late_publication_and_alias_recheck_bytes_without_reimport(tmp_path, monkeypatch):
+    from autplay.application import preservation_copies
+
+    record = Mock(return_value="ready")
+    monkeypatch.setattr(preservation_copies, "record_receipt", record)
+    backend = object.__new__(bridge.Backend)
+    backend.owner, backend.preservation_root = uuid4(), tmp_path
+    backend.sessions = MagicMock()
+    backend.advance = Mock(side_effect=AssertionError("must not upload again"))
+    backend.schedule_metadata = Mock()
+    (tmp_path / "mode.txt").write_text("enabled")
+    original = archive_receipt(tmp_path, "sc", "soundcloud", None, backend.owner)
+    state = dict(published(original), quality_decision="identical")
+    state = bridge.advance_checkpoint(backend, original, state)
+    assert record.call_args.args[3] is None
+    raw = dict(evidence(), provider="SOUNDCLOUD", source_id="3456", fields={})
+    late = archive_receipt(tmp_path, "sc", "soundcloud", raw, backend.owner)
+    yt = dict(evidence(), provider="YOUTUBE", source_id="-abcdefghij")
+    yt["fields"]["title"] = "Song"
+    alias = archive_receipt(tmp_path, "yt", "yt_dlp", yt, backend.owner)
+    receipts = {}
+    for copy in (late, alias):
+        bridge.remember_receipt(receipts, copy)
+    assert list(receipts) == [original.identity]
+    grouped = receipts[original.identity]
+    assert bridge.select_work(receipts, {original.identity: state}, 1) == []
+    assert bridge.select_work(receipts, {original.identity: state}, 1, archive_owner=backend.owner)
+    alias.audio.write_bytes(b"corrupt")
+    failed = bridge.advance_checkpoint(backend, grouped, state)
+    assert failed["copy_error"] == "ReceiptError"
+    assert failed["state"] == "PUBLISHED" and record.call_count == 2
+    assert record.call_args.args[3] == late.source_metadata
+    alias.audio.write_bytes(b"fixture")
+    refreshed = archive_receipt(tmp_path, "yt", "yt_dlp", yt, backend.owner)
+    verified = replace(grouped, aliases=(refreshed,))
+    updated = bridge.advance_checkpoint(backend, verified, dict(failed, copy_retry_at=0))
+    assert "copy_error" not in updated
+    assert [call.args[3] for call in record.call_args_list] == [
+        None,
+        late.source_metadata,
+        late.source_metadata,
+        refreshed.source_metadata,
+    ]
+    assert all(call.kwargs["variant"] is None for call in record.call_args_list)
+    assert bridge.advance_checkpoint(backend, verified, updated) == updated
+    assert record.call_count == 4
+    backend.advance.assert_not_called()
+    backend.schedule_metadata.assert_not_called()
+
+
 def test_bridge_retries_same_offset_with_new_admission_after_release(tmp_path, monkeypatch):
     import threading
 

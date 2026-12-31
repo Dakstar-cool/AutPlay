@@ -24,9 +24,9 @@ from sqlalchemy.schema import AddConstraint, CreateIndex, CreateTable
 def test_complete_table_and_column_inventory() -> None:
     """Every reference table and column is present exactly once."""
     assert set(metadata.tables) == set(EXPECTED_TABLE_KEYS)
-    assert len(metadata.tables) == 205
+    assert len(metadata.tables) == 212
     assert sum(len(table.columns) for table in metadata.tables.values()) == EXPECTED_COLUMN_COUNT
-    assert EXPECTED_COLUMN_COUNT == 2227
+    assert EXPECTED_COLUMN_COUNT == 2291
     assert {
         key: len(table.columns) for key, table in metadata.tables.items()
     } == EXPECTED_TABLE_COLUMN_COUNTS
@@ -36,7 +36,7 @@ def test_complete_table_and_column_inventory() -> None:
 def test_all_rows_are_typed_mappers_without_relationship_behavior() -> None:
     """Mappings are storage rows, not a second domain model."""
     configure_mappers()
-    assert len(MAPPED_ROWS) == 205
+    assert len(MAPPED_ROWS) == 212
     assert {str(row.__table__) for row in MAPPED_ROWS} == set(EXPECTED_TABLE_KEYS)
     assert all(not list(sa_inspect(row).relationships) for row in MAPPED_ROWS)
 
@@ -71,7 +71,7 @@ def test_explicit_index_inventory_and_no_python_defaults() -> None:
     """All reference indexes are mapped and defaults remain database-owned."""
     indexes = {index.name for table in metadata.tables.values() for index in table.indexes}
     assert indexes == EXPECTED_EXPLICIT_INDEX_NAMES
-    assert len(indexes) == 181
+    assert len(indexes) == 184
     assert all(
         column.default is None for table in metadata.tables.values() for column in table.columns
     )
@@ -118,5 +118,5 @@ def test_complete_mapping_definition_fingerprint() -> None:
     )
     fingerprint = hashlib.sha256("\n".join(statements).encode()).hexdigest()
 
-    # 0103 records the passkey's relying party and last verified browser origin.
-    assert fingerprint == "6e2fd3ffa406e31a3eba393001fd71e435963ba3f1a3ea64682e20d6d11b1c63"
+    # 0107 records each publication and its archived file with full fingerprint evidence.
+    assert fingerprint == "b899fb8186cf0e32ccce3875092d9a4bc22340e436f79b199ca3a103f211cc51"

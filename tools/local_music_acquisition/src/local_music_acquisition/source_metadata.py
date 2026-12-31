@@ -27,6 +27,29 @@ _IDS = frozenset({"mb_recording_id", "mb_release_id", "mb_release_group_id"})
 _NUMBERS = frozenset({"track_number", "disc_number"})
 _KINDS = frozenset({"album", "track", "thumbnail", "avatar", "waveform"})
 _SOURCE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}")
+_PUBLICATION_IDS = {
+    "yt_dlp": re.compile(r"[A-Za-z0-9_-]{11}"),
+    "soundcloud": re.compile(r"[1-9][0-9]{0,18}"),
+}
+
+
+def confirmed_publication(provider: str, selected_id: object, result: object) -> bool:
+    """Compare the verified detail ID to the final result, never to a search label."""
+    if provider not in _PUBLICATION_IDS or not isinstance(result, dict):
+        return False
+    expected = SOURCE_PROVIDERS[provider].casefold()
+    for key in ("ie_key", "extractor_key", "extractor"):
+        if key in result and str(result[key]).casefold() != expected:
+            return False
+    actual = result.get("id")
+    for identifier in (selected_id, actual):
+        if not isinstance(identifier, str) and not (
+            provider == "soundcloud" and type(identifier) is int
+        ):
+            return False
+        if not _PUBLICATION_IDS[provider].fullmatch(str(identifier)):
+            return False
+    return str(actual) == str(selected_id)
 
 
 def _text(value: object, limit: int = 500) -> str | None:
@@ -50,7 +73,7 @@ def _partial_date(value: object) -> str | None:
 
 def _art_url(value: object, provider: str) -> str | None:
     """Retain known public image origins as hints; never fetch images here."""
-    if not isinstance(value, str) or len(value) > 1000 or any(ord(c) <= 32 for c in value):
+    if not isinstance(value, str) or len(value) > 1000 or not value.isprintable() or " " in value:
         return None
     try:
         parsed = urlsplit(value)
@@ -102,7 +125,7 @@ def bounded_source_metadata(raw: object, *, provider: str) -> dict[str, object] 
     source_id = raw.get("source_id")
     if (
         not isinstance(source_id, str)
-        or _SOURCE_ID.fullmatch(source_id) is None
+        or _PUBLICATION_IDS.get(provider, _SOURCE_ID).fullmatch(source_id) is None
         or "://" in source_id
     ):
         return None
@@ -160,14 +183,23 @@ def bounded_source_metadata(raw: object, *, provider: str) -> dict[str, object] 
                 isinstance(kind, str)
                 and kind in _KINDS
                 and isinstance(image_id, str)
-                and _SOURCE_ID.fullmatch(image_id)
+                and (_SOURCE_ID.fullmatch(image_id) or image_id == source_id)
                 and "://" not in image_id
                 and url is not None
             ):
                 images.append({"kind": kind, "source_id": image_id, "url": url})
     result["artwork"] = images
-    encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return result if len(encoded.encode("utf-8")) <= MAX_EVIDENCE_BYTES else None
+    # Use the bridge's wire-size calculation. An oversized optional picture or
+    # tag must not remove the identity of the archived publication.
+    if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= MAX_EVIDENCE_BYTES:
+        return result
+    if provider not in _PUBLICATION_IDS:
+        return None
+    result["artwork"] = []
+    if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > MAX_EVIDENCE_BYTES:
+        result["fields"] = {}
+        result["external_ids"] = {}
+    return result
 
 
 def native_metadata(
@@ -181,6 +213,8 @@ def native_metadata(
     artwork: list[dict[str, object]] | None = None,
 ) -> dict[str, object] | None:
     if not isinstance(source_id, (str, int)) or isinstance(source_id, bool):
+        return None
+    if provider == "yt_dlp" and not isinstance(source_id, str):
         return None
     if isinstance(native_album_id, bool):
         native_album_id = None

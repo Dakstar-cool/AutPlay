@@ -178,6 +178,24 @@ def test_supplement_deduplicates_before_and_after_baseline_and_leaves_grants_alo
         assert all(r not in call.args[0] for r in external)
 
 
+def test_skipped_supplement_does_not_cache_failure_or_block_next_poll() -> None:
+    from threading import BoundedSemaphore
+
+    artist = uuid4()
+    cache = Mock(spec_set=CatalogPageCache)
+    cache.saved.return_value = None
+    index = ArtistReleaseIndex(cache, Mock(spec_set=ArtistReleaseSources))
+    lookup = Mock(return_value={})
+    slot = BoundedSemaphore(1)
+    with slot:
+        index.supplement(artist, {}, lookup, lambda run: run(), background_slot=slot)
+    lookup.assert_not_called()
+    cache.update.assert_not_called()
+    index.supplement(artist, {}, lookup, lambda run: run(), background_slot=slot)
+    lookup.assert_called_once()
+    cache.update.assert_called_once()
+
+
 def test_one_failed_service_does_not_hide_the_other_or_block_retries() -> None:
     artist = uuid4()
     cache = Mock(spec_set=CatalogPageCache)

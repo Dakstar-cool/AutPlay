@@ -39,6 +39,7 @@ def test_scan_deduplicates_jobs_and_requires_exact_original(
     engine = create_engine(database_url)
     sessions = sessionmaker(engine)
     owner = world.owner_user_id
+    (tmp_path / "mode.txt").write_text("enabled")
     watcher = PreservationWatcher(sessions, owner, tmp_path)
     track = next(iter(archive()))
 
@@ -81,7 +82,7 @@ def test_scan_deduplicates_jobs_and_requires_exact_original(
         watcher.tick(sources)
         with sessions.begin() as session:
             [first] = reports(session, owner)
-            assert first["counts"] == dict(new=4, present=1, queued=1, unavailable=1, review=1)
+            assert first["counts"] == dict(new=0, queued=2, unavailable=1, review=1)
             assert first["sources"]["broken"] == "TimeoutError"
             assert reports(session, world.other_user_id) == []
             request = uuid4()
@@ -91,20 +92,24 @@ def test_scan_deduplicates_jobs_and_requires_exact_original(
         watcher.tick(sources)
         with sessions.begin() as session:
             second, first = reports(session, owner)
-            assert second["counts"] == dict(new=1, present=1, pending=2, unavailable=1, review=1)
-            assert session.execute(
-                text(
-                    "SELECT priority,payload->>'event' FROM jobs.job "
-                    "WHERE job_type='music.preservation.original'"
+            assert second["counts"] == dict(new=0, pending=3, unavailable=1, review=1)
+            # This digest exists only outside the owner's visible library.
+            assert [
+                tuple(row)
+                for row in session.execute(
+                    text(
+                        "SELECT priority,payload->>'event' FROM jobs.job "
+                        "WHERE job_type='music.preservation.original' ORDER BY 2"
+                    )
                 )
-            ).one() == (1, "missing")
+            ] == [(1, "missing"), (1, "present")]
             request_run(session, owner, uuid4())
         rows[1] = case("missing", status="retracted")
         watcher.tick(sources)
         with sessions() as session:
             latest, previous, first = reports(session, owner)
             assert latest["counts"]["historical"] == 1
-            assert previous["counts"]["pending"] == 2
+            assert previous["counts"]["pending"] == 3
     finally:
         engine.dispose()
 
@@ -123,7 +128,8 @@ def test_authorized_source_through_real_queue_and_vault(
     )
     from autplay.application.imports import ImportJobHandler
     from autplay.application.job_worker import JobHandlerRegistry, JobWorker
-    from autplay.application.music_preservation import PRESERVE, original_in_vault
+    from autplay.application.music_preservation import PRESERVE
+    from autplay.application.preservation_vault import OriginalStore, held_file
     from autplay.application.vault_ingest import VaultIngestHandler
     from autplay.domain.jobs import JobKey
     from autplay.domain.vault import AudioTechnicalMetadata, ChromaprintEvidence
@@ -171,7 +177,13 @@ def test_authorized_source_through_real_queue_and_vault(
         expires_at="2099-01-01T00:00:00+00:00",
     )
     (tmp_path / "originals.json").write_text(json.dumps({"fixture": entry}))
-    watcher = PreservationWatcher(sessions, identity, tmp_path)
+    (tmp_path / "mode.txt").write_text("enabled")
+    watcher = PreservationWatcher(
+        sessions,
+        identity,
+        tmp_path,
+        store=OriginalStore(FilesystemVaultStorage(tmp_path / "vault")),
+    )
 
     class Provider:
         def download(self, candidate_id: str, path: Path) -> Path:
@@ -275,7 +287,7 @@ def test_authorized_source_through_real_queue_and_vault(
                 if wrong_edition
                 else ("COMPLETED", None)
             )
-            assert original_in_vault(session, digest) == (not wrong_edition)
+            assert bool(held_file(session, identity, digest)) == (not wrong_edition)
             assert reports(session, identity)[0]["counts"].get("downloaded", 0) == int(
                 not wrong_edition
             )
@@ -301,7 +313,8 @@ def test_authorized_source_through_real_queue_and_vault(
             watcher.tick(source)
             with sessions() as session:
                 latest = reports(session, identity)[0]
-                assert latest["counts"] == {"new": 0, "historical": 2}
+                # The removed album member is a new tracklist change, not a new loss.
+                assert latest["counts"] == {"new": 1, "historical": 2}
     finally:
         backend.close()
         engine.dispose()

@@ -3,17 +3,21 @@
 import hashlib
 import json
 import re
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from datetime import date
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+from uuid import UUID
 from xml.etree import ElementTree
 
 MAX_BYTES = 1_048_576
+_MUSICBRAINZ_LOCK = threading.Lock()
+_next_musicbrainz_request = 0.0
 NEWS = "https://www.theguardian.com/music/rss"
 # Dates describe the evidence, not a claim that a historical restriction remains in force.
 _GAGA = "https://www.thefader.com/2019/01/11/lady-gaga-r-kelly-do-what-u-want-deleted"
@@ -156,38 +160,50 @@ def https(url: object) -> str:
     return url
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate_source_field")
+    return result
+
+
 def read_document(path: Path) -> object:
     with path.open("rb") as stream:
         value = stream.read(MAX_BYTES + 1)
     if len(value) > MAX_BYTES:
         raise ValueError("source_too_large")
-    return json.loads(value)
+    return json.loads(value, object_pairs_hook=_unique_fields)
+
+
+class IncompleteResponse(ValueError):
+    """A partial snapshot must never displace the previously validated one."""
 
 
 def fetch(url: str) -> bytes:
-    request = Request(https(url), headers={"User-Agent": "AutPlay-MPW/1.0"})
-    for attempt in range(3):
-        try:
-            with urlopen(request, timeout=8) as response:
-                https(response.geturl())
-                data: bytes = response.read(MAX_BYTES + 1)
-            if len(data) > MAX_BYTES:
-                raise ValueError("source_too_large")
-            return data
-        except (OSError, URLError) as error:
-            if attempt == 2 or (
-                isinstance(error, HTTPError) and error.code not in (408, 429, 500, 502, 503, 504)
-            ):
-                raise
-            time.sleep(2**attempt)
-    raise RuntimeError("preservation_fetch_attempts_exhausted")
+    # Retry scheduling is persisted by the monitor, not multiplied by local retries.
+    request = Request(
+        https(url),
+        headers={"User-Agent": "AutPlay-MPW/2.0 (https://github.com/Dakstar-cool/AutPlay)"},
+    )
+    with urlopen(request, timeout=8) as response:
+        https(response.geturl())
+        data: bytes = response.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            raise ValueError("source_too_large")
+        length = response.getheader("Content-Length")
+        if response.status != 200 or (length is not None and int(length) != len(data)):
+            raise IncompleteResponse
+        return data
 
 
 def news(url: str = NEWS) -> Iterator[dict[str, Any]]:
     data = fetch(url)
     if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
         raise ValueError("invalid_news_xml")
-    for item in ElementTree.fromstring(data).findall("./channel/item")[:100]:
+    channel = ElementTree.fromstring(data).find("./channel")
+    if channel is None:
+        raise IncompleteResponse
+    for item in channel.findall("item")[:100]:
         headline = (item.findtext("title") or "").strip()
         link = item.findtext("link") or ""
         if not re.search(
@@ -198,6 +214,7 @@ def news(url: str = NEWS) -> Iterator[dict[str, Any]]:
         ):
             continue
         https(link)
+        published = item.findtext("pubDate")
         key = hashlib.sha256(link.encode()).hexdigest()
         yield dict(
             event="news-" + key,
@@ -206,7 +223,7 @@ def news(url: str = NEWS) -> Iterator[dict[str, Any]]:
             title=headline[:450],
             version="",
             scope="press report",
-            date="",
+            date=parsedate_to_datetime(published).date().isoformat() if published else "",
             reason="Report requires corroboration.",
             url=link,
             confidence="review",
@@ -214,13 +231,50 @@ def news(url: str = NEWS) -> Iterator[dict[str, Any]]:
         )
 
 
-def withdrawn_releases() -> Iterator[dict[str, Any]]:
-    from uuid import UUID
+def wait_musicbrainz_slot() -> None:
+    """Share the process-local request budget with optional recording searches."""
+    global _next_musicbrainz_request
+    with _MUSICBRAINZ_LOCK:
+        delay = _next_musicbrainz_request - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        _next_musicbrainz_request = time.monotonic() + 1.1
 
-    data = json.loads(
-        fetch("https://musicbrainz.org/ws/2/release/?query=status%3Awithdrawn&limit=100&fmt=json")
-    )
-    for release in data["releases"]:
+
+def _musicbrainz_pages(progress: dict[str, Any]) -> Iterator[tuple[int, list[dict[str, Any]]]]:
+    offset = progress.get("offset", 0)
+    total = progress.get("count")
+    seen = {item["event"].removeprefix("mb-") for item in progress.get("rows", ())}
+    while total is None or offset < total:
+        wait_musicbrainz_slot()
+        data = json.loads(
+            fetch(
+                "https://musicbrainz.org/ws/2/release/?query=status%3Awithdrawn"
+                f"&limit=100&fmt=json&offset={offset}"
+            )
+        )
+        count = data["count"]
+        rows = data["releases"]
+        if (
+            type(count) is not int
+            or count < 0
+            or (total is not None and count != total)
+            or data["offset"] != offset
+            or not isinstance(rows, list)
+            or len(rows) != min(100, count - offset)
+        ):
+            raise IncompleteResponse
+        for release in rows:
+            if release["id"] in seen:
+                raise IncompleteResponse
+            seen.add(release["id"])
+        yield count, rows
+        total = count
+        offset += len(rows)
+
+
+def _withdrawn_rows(rows: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    for release in rows:
         if str(release.get("status", "")).casefold() != "withdrawn":
             continue
         mbid = str(UUID(release["id"]))
@@ -234,12 +288,25 @@ def withdrawn_releases() -> Iterator[dict[str, Any]]:
             title=release["title"],
             version="release " + mbid,
             scope=release.get("country") or "catalogue",
+            region=release.get("country") or "",
             date="",
             reason="MusicBrainz marks this edition as withdrawn.",
             url="https://musicbrainz.org/release/" + mbid,
             confidence="review",
             status="reported",
         )
+
+
+def withdrawn_releases(*, progress: dict[str, Any] | None = None) -> Iterator[dict[str, Any]]:
+    """Keep only complete pages for a bounded retry. Never publish a partial census."""
+    cursor = {} if progress is None else progress
+    ready = cursor.setdefault("rows", [])
+    yield from ready
+    for count, page in _musicbrainz_pages(cursor):
+        rows = list(_withdrawn_rows(page))
+        yield from rows
+        ready.extend(rows)
+        cursor.update(count=count, offset=cursor.get("offset", 0) + len(page))
 
 
 def apple_listings() -> Iterator[dict[str, Any]]:
@@ -251,7 +318,7 @@ def apple_listings() -> Iterator[dict[str, Any]]:
     result = json.loads(fetch(url))
     listings = result["results"]
     if not isinstance(listings, list) or len(listings) != result["resultCount"]:
-        raise ValueError("invalid_storefront_response")
+        raise IncompleteResponse
     for row in archive():
         catalog_id = ids.get(row["event"])
         if catalog_id is None:
@@ -260,7 +327,7 @@ def apple_listings() -> Iterator[dict[str, Any]]:
             item.get("collectionId") == catalog_id and item.get("artistName") == row["artist"]
             for item in listings
         )
-        yield dict(row, listing="listed" if listed else "absent", listing_url=url)
+        yield dict(row, region="US", listing="listed" if listed else "absent", listing_url=url)
 
 
 def validate(record: object) -> dict[str, str]:
@@ -297,9 +364,20 @@ def validate(record: object) -> dict[str, str]:
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
             raise ValueError("invalid_original_digest")
         row["original_sha256"] = digest
+    for key in ("edition_id", "release_id", "recording_id", "isrc"):
+        if key in record:
+            value = record[key]
+            if not isinstance(value, str) or not 1 <= len(value.strip()) <= 128:
+                raise ValueError("invalid_preservation_identity")
+            row[key] = value.strip()
     if record.get("listing") in ("listed", "absent"):
         row["listing"] = record["listing"]
         row["listing_url"] = https(record["listing_url"])
+    if "region" in record:
+        region = record["region"]
+        if not isinstance(region, str) or len(region) > 80:
+            raise ValueError("invalid_preservation_region")
+        row["region"] = region.strip()
     https(row["url"])
     if row["date"]:
         date.fromisoformat(row["date"])
@@ -325,9 +403,11 @@ def observations(record: dict[str, Any]) -> Iterator[dict[str, Any]]:
         # Each member inherits the evidence and scope of this specific withdrawn edition.
         identity = {key: track[key] for key in ("event", "artist", "title", "version")}
         document = {**row, **identity, "kind": "track"}
-        document.pop("original_sha256", None)
-        if "original_sha256" in track:
-            document["original_sha256"] = track["original_sha256"]
+        for key in ("original_sha256", "recording_id", "isrc"):
+            document.pop(key, None)
+        for key in ("original_sha256", "edition_id", "release_id", "recording_id", "isrc"):
+            if key in track:
+                document[key] = track[key]
         member = validate(document)
         event = member["event"]
         if event == row["event"] or (event in members and members[event] != member):
@@ -344,7 +424,7 @@ def adapters(root: Path) -> Iterator[tuple[str, Callable[[], Iterable[dict[str, 
     yield "musicbrainz", withdrawn_releases
     yield "itunes-us", apple_listings
     # Each file holds up to 500 observations keyed by stable event ID.
-    # Only explicitly configured curated sources can confirm a case or retract an earlier report.
+    # Supplemental feeds are evidence only, even when they claim confirmation.
     for path in sorted((root / "feeds").glob("*.json"))[:32]:
 
         def records(path: Path = path) -> list[dict[str, Any]]:
@@ -352,6 +432,7 @@ def adapters(root: Path) -> Iterator[tuple[str, Callable[[], Iterable[dict[str, 
             rows = json.loads(fetch(source["url"])) if isinstance(source, dict) else source
             if not isinstance(rows, list) or len(rows) > 500:
                 raise ValueError("invalid_preservation_feed")
-            return rows
+            return [dict(row, confidence="review") for row in rows]
 
-        yield "feed:" + path.stem[:80], records
+        key = hashlib.sha256(path.name.encode()).hexdigest()[:16]
+        yield "feed:" + key, records

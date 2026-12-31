@@ -1,0 +1,37 @@
+{% set copies = archive.copies %}
+<section id="archive-copies" data-archive-panel aria-label="{{ t('mpw_copies') }}">
+  <dl class="archive-counts archive-summary">
+    {% for key in ("total", "ready", "missing_id", "missing_print") %}
+      <div><dt>{{ t("mpw_copy_" ~ key) }}</dt><dd>{{ format_count(copies[key]) }}</dd></div>
+    {% endfor %}
+  </dl>
+  <p>{{ t("mpw_copy_counts") }}</p>
+  <div class="archive-evidence">
+    <h3>{{ t("mpw_copy_recent") }}</h3>
+    <p>{{ t("mpw_copy_notice") }}</p>
+    {% if copies.recent %}
+      <ol>
+        {% for row in copies.recent %}
+          <li>
+            <div class="archive-evidence-heading">
+              <strong>{{ archive_provider(row.provider) }}</strong>
+              {% if row.publication_id %}
+                <span>{{ t("mpw_copy_id") }} · <code>{{ row.publication_id }}</code></span>
+              {% else %}
+                <span class="pill pill-warn">{{ t("mpw_copy_missing_id") }}</span>
+              {% endif %}
+              <span class="pill pill-{{ 'good' if row.full else 'warn' }}">{{ t("mpw_copy_full" if row.full else "mpw_copy_missing_print") }}</span>
+            </div>
+            <p>{{ t("mpw_sha256") }} · <code>{{ row.digest }}</code></p>
+            <dl class="archive-facts">
+              <div><dt>{{ t("mpw_duration_ms") }}</dt><dd>{{ format_count(row.duration_ms) }}</dd></div>
+              <div><dt>{{ t("mpw_copy_proof") }}</dt><dd>{{ t("mpw_copy_" ~ row.proof) }}</dd></div>
+            </dl>
+          </li>
+        {% endfor %}
+      </ol>
+    {% else %}
+      <p>{{ t("mpw_copy_empty") }}</p>
+    {% endif %}
+  </div>
+</section>

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.catalog_images import image_bytes
 from autplay.adapters.postgresql.models.catalogue_context import CatalogBrowsePageRow
+from autplay.adapters.postgresql.shared_catalog import PUBLISHED_AUDIO
 from autplay.application.music_library import MusicError
 from autplay.domain.auth import Principal
 from autplay.domain.track_metadata import MUZMO_PLACEHOLDER_ARTWORK_SHA256
@@ -67,11 +68,52 @@ class ArtistPortraitOverrides:
         )
         return cast(UUID | None, found)
 
-    def artwork(self, identity: UUID, musicbrainz: bool) -> bytes | None:
+    def artwork(
+        self, identity: UUID, musicbrainz: bool, *, include_catalog: bool = False
+    ) -> bytes | None:
         with self.sessions() as session:
             artist = self._artist(session, identity, musicbrainz)
-            row = session.get(CatalogBrowsePageRow, _key(artist)) if artist else None
-            return image_bytes(session, row.document) if row else None
+            if artist is None:
+                return None
+            row = session.get(CatalogBrowsePageRow, _key(artist))
+            if row:
+                return image_bytes(session, row.document)
+            if not include_catalog:
+                return None
+            # A new listener has no personal track references yet. Only use named
+            # provider portraits from published recordings, never a user's track art.
+            sha = session.scalar(
+                text(f"""
+                WITH photos AS (
+                    SELECT photo->>'provider' AS provider, photo->>'artist_id' AS profile,
+                           photo->>'sha256' AS sha
+                    FROM catalog.artist a JOIN catalog.artist_credit_name n USING(artist_id)
+                    JOIN catalog.artist_credit c USING(artist_credit_id)
+                    JOIN catalog.recording r USING(artist_credit_id)
+                    JOIN ({PUBLISHED_AUDIO}) pub USING(recording_id)
+                    JOIN library.user_track_ref ref ON ref.recording_id=r.recording_id
+                    JOIN library.track_metadata md USING(user_track_ref_id)
+                    CROSS JOIN LATERAL (SELECT md.document->'catalog_artist_image_v1' AS photo) p
+                    WHERE a.artist_id=:artist AND ref.deleted_at IS NULL AND c.deleted_at IS NULL
+                      AND lower(trim(coalesce(md.document#>>'{{fields,title}}',ref.raw_title)))=
+                          lower(trim(r.title))
+                      AND photo->>'provider' IN ('DEEZER','YANDEX')
+                      AND photo->>'artist_id' ~ '^[1-9][0-9]*$'
+                      AND lower(trim(photo->>'name'))=lower(trim(a.name))
+                      AND lower(trim(coalesce(photo->>'credit',photo->>'name')))=
+                          lower(trim(coalesce(md.document#>>'{{fields,artist}}',ref.raw_artist)))
+                      AND photo->>'sha256' ~ '^[a-f0-9]{{64}}$'
+                )
+                SELECT min(sha) FROM photos
+                JOIN library.metadata_artwork art ON art.sha256=photos.sha
+                WHERE NOT EXISTS (
+                    SELECT FROM photos GROUP BY provider HAVING count(DISTINCT profile)>1
+                ) GROUP BY provider
+                ORDER BY provider LIMIT 1
+                """),
+                {"artist": artist},
+            )
+            return image_bytes(session, {"image_sha256": sha}) if sha else None
 
     @staticmethod
     def _provider_portrait(session: Session, artist: UUID) -> bool:

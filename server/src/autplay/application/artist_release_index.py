@@ -5,7 +5,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from typing import Any
 from uuid import UUID
 
@@ -264,6 +264,7 @@ class ArtistReleaseIndex:
         schedule: Callable[[Callable[[], None]], None],
         *,
         scan: list[dict[str, str]] | None = None,
+        background_slot: BoundedSemaphore | None = None,
     ) -> dict[str, object]:
         # Older pages have only grouped display cards and cannot support an edition scan.
         key = f"musicbrainz:linked-releases-v3:{artist}"
@@ -297,7 +298,12 @@ class ArtistReleaseIndex:
             self._active.add(artist)
 
         def refresh() -> None:
+            admitted = background_slot is None or background_slot.acquire(blocking=False)
             try:
+                # Skipped work must not populate the failure cache or leave the
+                # artist marked active. A later poll can try again.
+                if not admitted:
+                    return
                 # Finish the HTTP calls before acquiring a transactional cache lock.
                 try:
                     fresh = self._fetch(artist, lookup, now)
@@ -310,6 +316,8 @@ class ArtistReleaseIndex:
                 # No third-party response, credentials, URL or artist identifier in logs.
                 _LOG.warning("Supplementary release refresh unavailable")
             finally:
+                if admitted and background_slot is not None:
+                    background_slot.release()
                 with self._lock:
                     self._active.discard(artist)
 
