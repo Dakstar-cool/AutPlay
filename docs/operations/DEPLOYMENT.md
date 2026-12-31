@@ -10,8 +10,14 @@ from intermediate build 61 separately. Sona requires the single
 path. Both original tags use `0100_diagnostic_history`. Intermediate
 administrative builds may already have applied some or all of the migrations.
 
-Bind the exact source, signed APK, server archive, backup generation and operator
-components to the target acceptance. Domain, DNS and transport changes follow
+Bind the exact source, signed APK, server archive and operator components to
+the target acceptance. For this release the owner authorized solo approval
+and waived the requirement to confirm a backup generation or restore drill
+before an in-place switch on an existing, verified `0103_admin_access` host.
+Record recovery as unverified. Keep all existing backups, volumes, independent
+ledgers and previous containers. This exception does not authorize migration,
+data removal or changes to the backup service. Stop if the schema differs.
+Domain, DNS and transport changes follow
 their own [Admin Web acceptance](ADMIN_WEB_ACCESS.md); installing this release
 does not authorize an untested network switch.
 
@@ -94,13 +100,14 @@ target configuration. Missing choices cannot be guessed by a provider-neutral re
 
 Use the [Production approval workflow](../../.github/workflows/production-approval.yml)
 from protected `master`. Limit the `production` environment to that branch.
-Require an authorized reviewer, prevent self-review and never use an administrator
-bypass. Keep server access and signing material on the operator side.
+Require an authorized reviewer and never use an administrator bypass.
+Prevent self-review except during the owner-approved 1.1.13 rollout.
+Keep server access and signing material on the operator side.
 
 1. Prepare a local UTF-8 request file for one rollout. Include a unique request ID,
    an expiry within the audit window, the target, the release tag and source commit,
    SHA-256 values for the signed APK, server archive, image configuration, operator
-   components and final manifest, and the backup, acceptance and rollback records.
+   components and final manifest, and the recovery status, acceptance plan and rollback records.
    Keep the file private and exclude credentials. Give the reviewer the local
    record through the agreed private channel.
 2. Dispatch the workflow with the stable tag, full release commit and SHA-256 of
@@ -109,7 +116,9 @@ bypass. Keep server access and signing material on the operator side.
 3. Before switching services, independently verify the workflow path, trusted
    master revision, run inputs, successful jobs and the run's approval history.
    Require one explicit approval for this environment by the agreed reviewer,
-   distinct from the initiator. Recheck the request digest, expiry, tag, artifacts
+   distinct from the initiator unless the repository owner is acting alone on
+   the exact 1.1.13 commit pinned by the workflow. Restore the self-review
+   restriction after this release. Recheck the request digest, expiry, tag, artifacts
    and live preconditions. Record the run ID with the operator decision.
 
 The workflow records approval only. It has read access, creates no deployment
@@ -122,7 +131,7 @@ After the decisions are accepted, the deployment implementation must:
 
 - consume an immutable image digest produced from a green commit;
 - use a protected GitHub `production` environment and prevent self-approval where the repository
-  plan supports it;
+  plan supports it, subject to the 1.1.13 exception above;
 - back up PostgreSQL and Vault as one named generation before any migration;
 - validate the expected Alembic head before and after the change;
 - deploy without destructive database or Vault fallback;
