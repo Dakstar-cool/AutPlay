@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Stable release tag, e.g. v1.1.13
+        description: Stable release tag, e.g. v1.1.14
         required: true
         type: string
       source_commit:
@@ -96,8 +96,8 @@ jobs:
               raise SystemExit("A user approval is required")
           if reviewer["id"] == int(os.environ["GITHUB_ACTOR_ID"]):
               if not (reviewer["id"] == int(os.environ["OWNER_ID"])
-                      and os.environ["RELEASE_TAG"] == "v1.1.13"
-                      and os.environ["SOURCE_COMMIT"] == "e2030bd6295b3435837db6f9411a788ce6677eac"):
+                      and os.environ["RELEASE_TAG"] == "v1.1.14"
+                      and os.environ["SOURCE_COMMIT"] == "7c0fd371d0b0965db6473cffbc69070baf053e7f"):
                   raise SystemExit("This request requires a separate reviewer")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               print("Production approval recorded. Deployment and acceptance are separate.", file=summary)
