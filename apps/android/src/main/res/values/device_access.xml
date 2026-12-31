@@ -8,7 +8,6 @@
     <string name="device_no_sessions_hint">A device stays linked after you sign out or a session expires.</string>
     <string name="device_same_name_hint">Reinstalling AutPlay can make the same device appear twice.</string>
     <string name="device_registered">Linked · %1$s</string>
-    <string name="device_show_all">Show all devices (%1$d)</string>
     <string name="device_show_fewer">Collapse list</string>
     <string name="device_access_manage">Manage access</string>
     <string name="device_access_manage_hint">Unlink this phone or end all sessions</string>

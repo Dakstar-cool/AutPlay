@@ -40,6 +40,7 @@ import app.autplay.ui.ServerFeaturesUiState
 import app.autplay.ui.UiDestination
 import app.autplay.ui.profilepairing.ProfilePairingActions
 import app.autplay.ui.profilepairing.ProfilePairingUiState
+import app.autplay.ui.settings.settingsPageMotion
 import app.autplay.application.social.SocialRuntimeState
 import app.autplay.application.statistics.OwnerProfileStatisticsState
 import app.autplay.ui.social.SocialActions
@@ -162,7 +163,7 @@ internal fun LegacySecondaryRouteRenderer(
         .takeIf { state.destination == UiDestination.SettingsAccount }
     val scroll = accountPages?.scroll ?: androidx.compose.runtime.key(state.destination.route) { rememberScrollState() }
     val settingsPage = state.destination.isSettingsDestination || state.destination == UiDestination.Profile
-    val motion = if (settingsPage) app.autplay.ui.settings.settingsPageMotion(state.destination) else Modifier
+    val motion = if (settingsPage) Modifier.settingsPageMotion(state.destination) else Modifier
     Column(
         modifier = Modifier
             .fillMaxSize()

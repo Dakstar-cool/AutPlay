@@ -7,6 +7,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -133,7 +134,7 @@ internal fun rememberAccountSync(
         }
 
         val observingSince = remember { System.currentTimeMillis() }
-        var accountIdleSince by remember { mutableStateOf(observingSince) }
+        var accountIdleSince by remember { mutableLongStateOf(observingSince) }
         // A large account transfer can outlast the library polling interval. Start
         // its quiet period at completion, not at screen creation or library success.
         LaunchedEffect(work.accountWork) {

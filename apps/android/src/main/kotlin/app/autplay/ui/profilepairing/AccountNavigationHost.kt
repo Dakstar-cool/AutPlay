@@ -18,6 +18,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -59,7 +60,7 @@ internal class AccountNavigationHost {
     val title get() = stack.lastOrNull()?.title
     val device get() = stack.lastOrNull()?.device
     val onBack: (() -> Unit)? get() = if (stack.isEmpty()) null else ::back
-    var direction by mutableStateOf(0)
+    var direction by mutableIntStateOf(0)
         private set
     var busy = false
 
@@ -118,7 +119,7 @@ internal fun AccountPages(state: ProfilePairingUiState, modifier: Modifier, cont
         // Dispose the outgoing form immediately. Never keep two active password fields or QR codes.
         key(page, pages.device) {
             val direction = pages.direction
-            val motion = if (direction == 0) Modifier else settingsPageMotion(UiDestination.SettingsAccount, direction)
+            val motion = if (direction == 0) Modifier else Modifier.settingsPageMotion(UiDestination.SettingsAccount, direction)
             Column(modifier.fillMaxWidth().then(motion), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (external == null && page != AccountPage.Home) {
                     Row(verticalAlignment = Alignment.CenterVertically) {

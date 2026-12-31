@@ -15,15 +15,15 @@ import app.autplay.ui.rememberInterfaceAnimationsEnabled
 
 /** Enter with a single live page. Previous forms and their effects leave immediately. */
 @Composable
-internal fun settingsPageMotion(
+internal fun Modifier.settingsPageMotion(
     page: UiDestination,
     direction: Int = if (page == UiDestination.Settings) -1 else 1,
 ): Modifier {
-    if (!rememberInterfaceAnimationsEnabled()) return Modifier
+    if (!rememberInterfaceAnimationsEnabled()) return this
     val progress = remember(page) { Animatable(0f) }
     LaunchedEffect(progress) { progress.animateTo(1f, tween(200)) }
     val sign = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -direction else direction
-    return Modifier.graphicsLayer {
+    return graphicsLayer {
         translationX = sign * 28.dp.toPx() * (1f - progress.value)
         alpha = .65f + .35f * progress.value
     }

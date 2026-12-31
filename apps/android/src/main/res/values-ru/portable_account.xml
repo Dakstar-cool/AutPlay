@@ -31,7 +31,6 @@
     <string name="account_register_profile">Создайте пароль для профиля @%1$s на этом телефоне. Если подключение прервётся, профиль останется на телефоне.</string>
     <string name="account_link_conflict">На этой Sona логин занят другим аккаунтом. Данные на телефоне сохранены. Отмените подключение и выберите сервер своего аккаунта или продолжайте слушать офлайн.</string>
     <string name="account_show_alternatives">Приглашение или подтверждение администратора</string>
-    <string name="account_hide_alternatives">Скрыть другие способы подключения</string>
     <string name="account_back_to_password">Отменить заявку и перейти к паролю</string>
     <string name="account_server_address_help">Введите адрес Sona или нажмите значок QR и отсканируйте код сервера. Адрес или код можно получить у владельца сервера.</string>
     <string name="account_register_help">Придумайте логин и пароль от 8 символов. С ними вы сможете войти на другом телефоне.</string>

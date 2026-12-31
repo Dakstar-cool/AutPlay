@@ -31,7 +31,6 @@
     <string name="account_register_profile">Create a password for @%1$s on this phone. If the connection is interrupted, the profile stays on this phone.</string>
     <string name="account_link_conflict">Another account uses this username on this Sona server. Your data is still on this phone. Cancel the connection and choose your own server or keep listening offline.</string>
     <string name="account_show_alternatives">Invitation or administrator approval</string>
-    <string name="account_hide_alternatives">Hide other connection options</string>
     <string name="account_back_to_password">Cancel the request and use a password</string>
     <string name="account_server_address_help">Enter the Sona address or tap the QR icon to scan the server code. Ask the server owner for the address or code.</string>
     <string name="account_register_help">Choose a username and a password of at least 8 characters. Use them to sign in on another phone.</string>

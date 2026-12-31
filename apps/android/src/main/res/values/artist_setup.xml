@@ -5,8 +5,8 @@
     <string name="artist_setup_search">Find an artist</string>
     <string name="artist_setup_clear">Clear search</string>
     <string name="artist_setup_photo">Photo credit</string>
-    <string name="artist_setup_progress">%1$d of %2$d selected</string>
-    <string name="artist_setup_selected">%1$d selected</string>
+    <string name="artist_setup_progress">Selected %1$d / %2$d</string>
+    <string name="artist_setup_selected">Selected %1$d</string>
     <string name="artist_setup_imported">From your favorites · %1$d</string>
     <string name="artist_setup_limit">60 artists selected. Deselect one to add another.</string>
     <string name="artist_setup_empty">There are no artists in the catalog yet.</string>

@@ -739,7 +739,7 @@ internal fun AutPlayBootstrap(
             val resumeHome = journalChecked && onboardingComplete && !rotationPending
             var onboardingChecked by remember(portableAccountRuntime, onboardingComplete) { mutableStateOf(false) }
             var startupIssue by remember(portableAccountRuntime, onboardingComplete) { mutableStateOf<Int?>(null) }
-            var startupAttempt by remember { mutableStateOf(0) }
+            var startupAttempt by remember { mutableIntStateOf(0) }
             val selfPairingUi = rememberSelfPairingUi(
                 selfPairingSource, selfPairingRecipient, pairingRuntimeState.pairing,
                 publicRegistrationState, binding != null, resumeHome,
