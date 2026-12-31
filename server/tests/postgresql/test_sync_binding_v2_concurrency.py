@@ -204,19 +204,26 @@ def test_actual_unique_race_has_bounded_exact_readback_not_blind_success(
     from autplay.adapters.postgresql.sync_binding_v2 import SqlAlchemySyncBindingRepository
 
     h = qualified
-    body, reached, release = h.request(), Event(), Event()
+    body, reached_or_done, release = h.request(), Event(), Event()
     original = SqlAlchemySyncBindingRepository.bind_unused
 
     def held(self: Any, *args: Any, **kwargs: Any) -> None:
-        reached.set()
-        assert release.wait(timeout=3)
+        reached_or_done.set()
+        assert release.wait(w.remaining_seconds()), "cursor publisher did not release the binder"
         original(self, *args, **kwargs)
 
     monkeypatch.setattr(SqlAlchemySyncBindingRepository, "bind_unused", held)
     with private_workers(h, database_url, database_connection, contenders=1) as w:
-        w.futures.append(w.pool.submit(result_or_code, w.service, h, body))
+        binding = w.pool.submit(result_or_code, w.service, h, body)
+        w.futures.append(binding)
+        # Wake on early failure too, so a failed bind cannot look like a slow rendezvous.
+        binding.add_done_callback(lambda _: reached_or_done.set())
         try:
-            assert reached.wait(timeout=3)
+            assert reached_or_done.wait(w.remaining_seconds()), "binding did not reach bind_unused"
+            if binding.done():
+                outcome = binding.result()
+                status = outcome if isinstance(outcome, tuple) else "bound"
+                pytest.fail(f"binding ended before the competing insert: {status}")
             database_connection.execute("SET LOCAL lock_timeout='2s'")
             database_connection.execute("SET LOCAL statement_timeout='3s'")
             epoch = uuid4() if different_epoch else UUID(body["journal_epoch"])
@@ -232,7 +239,7 @@ def test_actual_unique_race_has_bounded_exact_readback_not_blind_success(
             database_connection.commit()
         finally:
             release.set()
-        result = w.futures[0].result(timeout=8)
+        result = binding.result(timeout=w.remaining_seconds())
         assert (
             result == ("DEVICE_RESET_REQUIRED", 409)
             if different_epoch
