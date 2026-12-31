@@ -52,23 +52,29 @@ def create_resource_policy_web_router(
             request.query_params.get("lang"), request.headers.get("accept-language")
         )
 
-    def base(request: Request) -> dict[str, object]:
+    def editor_path(target: UUID | None) -> str:
+        return f"/admin/quotas/accounts/{target}" if target is not None else "/admin/quotas"
+
+    def base(request: Request, target: UUID | None, *, authorized: bool) -> dict[str, object]:
+        russian = locale(request) == "ru"
         return {
-            "authenticated": True,
+            "authenticated": authorized,
             "development_mode": not cookies.secure,
-            "page_title": "Resource limits",
+            "page_title": "Лимиты ресурсов" if russian else "Resource limits",
             "flash": None,
             "navigation": navigation(
                 "quotas",
                 quotas_enabled=True,
+                maintenance_enabled=authorized,
+                users_enabled=authorized,
                 passkeys_enabled=passkeys_enabled,
                 discovery_enabled=discovery_enabled,
                 discovery_automation_enabled=discovery_automation_enabled,
             ),
-            "language_url": f"{request.url.path}?lang={'en' if locale(request) == 'ru' else 'ru'}",
+            "language_url": f"{editor_path(target)}?lang={'en' if russian else 'ru'}",
         }
 
-    def problem(request: Request, error: Exception) -> Response:
+    def problem(request: Request, error: Exception, target: UUID | None = None) -> Response:
         key, status = "quota_error_values", 400
         if isinstance(error, (WebAdminError, WebRequestRejected)):
             key, status = "quota_error_authority", 403
@@ -83,12 +89,20 @@ def create_resource_policy_web_router(
             "resource_budget_exceeded",
         }:
             key, status = "quota_error_conflict", 409
+        # A fresh GET keeps the account context without replaying a failed mutation.
+        if status not in {400, 409}:
+            target = None
         response = apply_admin_security_headers(
             HTMLResponse(
                 renderer.render(
                     "quota_error.html",
                     locale=locale(request),
-                    context={**base(request), "error_key": key},
+                    context={
+                        **base(request, target, authorized=False),
+                        "error_key": key,
+                        "editor_path": editor_path(target),
+                        "account_editor": target is not None,
+                    },
                 ),
                 status_code=status,
             )
@@ -130,7 +144,7 @@ def create_resource_policy_web_router(
                         "quotas.html",
                         locale=locale(request),
                         context={
-                            **base(request),
+                            **base(request, target, authorized=True),
                             "view": view,
                             "accounts": accounts,
                             "csrf_token": encode_request_integrity_token(authenticated.csrf),
@@ -207,10 +221,9 @@ def create_resource_policy_web_router(
                     else None,
                 ),
             )
-            path = f"/admin/quotas/accounts/{target}" if target else "/admin/quotas"
             return apply_admin_security_headers(
                 RedirectResponse(
-                    f"{path}?lang={locale(request)}",
+                    f"{editor_path(target)}?lang={locale(request)}",
                     status_code=303,
                 )
             )
@@ -222,7 +235,7 @@ def create_resource_policy_web_router(
             DBAPIError,
             PoolTimeout,
         ) as error:
-            return problem(request, error)
+            return problem(request, error, target)
 
     async def post(request: Request, action: str, target: UUID | None = None) -> Response:
         try:
@@ -254,7 +267,7 @@ def create_resource_policy_web_router(
                 raise ValueError("missing fields")
             return await run_in_threadpool(apply, request, fields, action, target)
         except ValueError as error:
-            return problem(request, error)
+            return problem(request, error, target)
 
     @router.post("/defaults")
     async def defaults(request: Request) -> Response:

@@ -34,7 +34,6 @@ from autplay.adapters.postgresql.models.profile_pairing import (
 from autplay.adapters.postgresql.models.vault import (
     UploadSessionRow,
     VaultObjectRow,
-    VaultReplicaRow,
 )
 from autplay.adapters.postgresql.models.web_admin import WebSessionRow
 from autplay.adapters.postgresql.models.worker_health import WorkerHealthRow
@@ -60,7 +59,7 @@ from autplay.domain.auth import AccountRole
 from autplay.domain.web_admin import WebActor, WebAdminError
 
 from .admin_jobs import jobs_page
-from .admin_vault_issues import vault_issue_groups
+from .admin_vault_issues import vault_issue_groups, vault_replica_findings
 
 
 class PostgreSqlAdminViews:
@@ -159,7 +158,7 @@ class PostgreSqlAdminViews:
             queued=counts.queued,
             retry_wait=counts.retry_wait,
             resource_wait=counts.resource_wait,
-            oldest_jobs=self._waiting_job_items([(row[0], row[1]) for row in rows]),
+            oldest_jobs=self._waiting_job_items(actor, [(row[0], row[1]) for row in rows]),
         )
 
     def waiting_jobs(self, actor: WebActor, *, limit: int, after: str | None = None) -> AdminPage:
@@ -177,14 +176,16 @@ class PostgreSqlAdminViews:
             query.order_by(JobRow.created_at, JobRow.job_id).limit(limit + 1)
         ).all()
         return AdminPage(
-            self._waiting_job_items([(row[0], row[1]) for row in rows[:limit]]),
+            self._waiting_job_items(actor, [(row[0], row[1]) for row in rows[:limit]]),
             str(rows[limit - 1][0].job_id) if len(rows) > limit else None,
         )
 
     def _waiting_job_items(
-        self, rows: Sequence[tuple[JobRow, str | None]]
+        self, actor: WebActor, rows: Sequence[tuple[JobRow, str | None]]
     ) -> tuple[AdminWaitingJob, ...]:
-        references = {row.job_id: _track_ref(ref) for row, ref in rows if ref}
+        references = {
+            row.job_id: _track_ref(ref) for row, ref in rows if ref and row.user_id == actor.user_id
+        }
         reference_ids = {ref for ref in references.values() if ref is not None}
         tracks: dict[tuple[UUID | None, UUID | None], str] = {}
         if reference_ids:
@@ -199,13 +200,14 @@ class PostgreSqlAdminViews:
                         UserTrackRefRow.raw_artist,
                         UserTrackRefRow.raw_title,
                     ).where(
+                        UserTrackRefRow.user_id == actor.user_id,
                         UserTrackRefRow.user_track_ref_id.in_(reference_ids),
                         UserTrackRefRow.deleted_at.is_(None),
                     )
                 )
             }
         return tuple(
-            _waiting_job(row, tracks.get((row.user_id, references.get(row.job_id))))
+            _waiting_job(row, actor.user_id, tracks.get((row.user_id, references.get(row.job_id))))
             for row, _ in rows
         )
 
@@ -217,9 +219,11 @@ class PostgreSqlAdminViews:
                 _waiting_jobs(actor).where(JobRow.job_id == target_id)
             ).one_or_none()
             if row is not None:
-                job = self._waiting_job_items([(row[0], row[1])])[0]
+                job = self._waiting_job_items(actor, [(row[0], row[1])])[0]
                 if job.can_cancel:
-                    return AdminConfirmationTarget(job.job_id, "JOB", job.kind, job.track)
+                    return AdminConfirmationTarget(
+                        job.job_id, "JOB", job.kind, job.track, job_version=row[0].row_version
+                    )
             raise WebAdminError("forbidden")
         if action == "logout-current" and target_id == actor.web_session_id:
             return AdminConfirmationTarget(target_id, "CURRENT_BROWSER_SESSION")
@@ -303,13 +307,35 @@ class PostgreSqlAdminViews:
         )
         return AdminPage(items, str(rows[limit - 1].invitation_id) if len(rows) > limit else None)
 
-    def audit(self, actor: WebActor, *, limit: int, after: str | None = None) -> AdminPage:
-        query = select(AuditEventRow).where(
-            or_(
-                AuditEventRow.actor_user_id == actor.user_id,
-                AuditEventRow.target_id == actor.user_id,
+    def audit(
+        self, actor: WebActor, *, limit: int, after: str | None = None, search: str = ""
+    ) -> AdminPage:
+        query = (
+            select(AuditEventRow)
+            .options(
+                load_only(
+                    AuditEventRow.audit_event_id,
+                    AuditEventRow.occurred_at,
+                    AuditEventRow.action,
+                    AuditEventRow.target_type,
+                    AuditEventRow.reason_code,
+                )
+            )
+            .where(
+                or_(
+                    AuditEventRow.actor_user_id == actor.user_id,
+                    AuditEventRow.target_id == actor.user_id,
+                )
             )
         )
+        if search:
+            query = query.where(
+                or_(
+                    AuditEventRow.action.icontains(search, autoescape=True),
+                    AuditEventRow.target_type.icontains(search, autoescape=True),
+                    AuditEventRow.reason_code.icontains(search, autoescape=True),
+                )
+            )
         if after is not None:
             query = query.where(AuditEventRow.audit_event_id < _cursor(after))
         rows = self._session.scalars(
@@ -394,7 +420,7 @@ class PostgreSqlAdminViews:
     ) -> AdminPage:
         return jobs_page(
             self._session,
-            actor.user_id,
+            actor,
             limit,
             _cursor(after) if after is not None else None,
             hide_completed,
@@ -461,19 +487,16 @@ class PostgreSqlAdminViews:
                 ).select_from(VaultObjectRow)
             ).one()
         )
-        available_replicas, unhealthy_replicas, missing, corrupt, quarantined_replicas = (
-            self._session.execute(
-                select(
-                    func.count().filter(VaultReplicaRow.replica_status == "AVAILABLE"),
-                    func.count().filter(
-                        VaultReplicaRow.replica_status.in_(("MISSING", "CORRUPT", "QUARANTINED"))
-                    ),
-                    func.count().filter(VaultReplicaRow.replica_status == "MISSING"),
-                    func.count().filter(VaultReplicaRow.replica_status == "CORRUPT"),
-                    func.count().filter(VaultReplicaRow.replica_status == "QUARANTINED"),
-                ).select_from(VaultReplicaRow)
-            ).one()
-        )
+        findings = vault_replica_findings()
+        status = findings.c.effective_status
+        counts = {
+            state: int(count)
+            for state, count in self._session.execute(select(status, func.count()).group_by(status))
+        }
+        missing = counts.get("MISSING", 0)
+        corrupt = counts.get("CORRUPT", 0)
+        quarantined_replicas = counts.get("QUARANTINED", 0)
+        reindex_required = counts.get("REINDEX_REQUIRED", 0)
         open_count = (
             self._session.scalar(
                 select(func.count())
@@ -507,16 +530,17 @@ class PostgreSqlAdminViews:
             int(object_count),
             int(committed_bytes),
             int(quarantined_objects),
-            int(available_replicas),
-            int(unhealthy_replicas),
+            counts.get("AVAILABLE", 0),
+            missing + corrupt + quarantined_replicas + reindex_required,
             open_count,
             quarantined,
             last_verified_at,
             False,
-            int(missing),
-            int(corrupt),
-            int(quarantined_replicas),
+            missing,
+            corrupt,
+            quarantined_replicas,
             int(failed),
+            reindex_required=reindex_required,
         )
 
     def recovery(self, actor: WebActor) -> AdminUnavailable:
@@ -545,6 +569,8 @@ def _waiting_jobs(actor: WebActor) -> Select[tuple[JobRow, str | None]]:
                 JobRow.attempt_count,
                 JobRow.resource_waiting,
                 JobRow.user_id,
+                JobRow.row_version,
+                JobRow.cancel_requested_at,
             )
         )
         .where(JobRow.state.in_(("QUEUED", "RETRY_WAIT")))
@@ -561,7 +587,7 @@ def _track_ref(raw: str) -> UUID | None:
         return None
 
 
-def _waiting_job(row: JobRow, track: str | None) -> AdminWaitingJob:
+def _waiting_job(row: JobRow, owner: UUID, track: str | None) -> AdminWaitingJob:
     return AdminWaitingJob(
         row.job_id,
         row.job_type,
@@ -570,7 +596,10 @@ def _waiting_job(row: JobRow, track: str | None) -> AdminWaitingJob:
         row.scheduled_at,
         row.attempt_count,
         row.resource_waiting,
-        row.schema_version == 1 and row.job_type in QUEUE_CANCELLABLE_TYPES,
+        row.user_id == owner
+        and row.schema_version == 1
+        and row.job_type in QUEUE_CANCELLABLE_TYPES
+        and row.cancel_requested_at is None,
         track or None,
     )
 

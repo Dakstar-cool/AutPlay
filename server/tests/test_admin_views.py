@@ -31,7 +31,13 @@ class _Views:
         del actor, limit, after
         return AdminPage((), None)
 
-    devices = invitations = jobs = waiting_jobs = imports = review = diagnostics = audit = _page
+    devices = invitations = jobs = waiting_jobs = imports = review = diagnostics = _page
+
+    def audit(
+        self, actor: WebActor, *, limit: int, after: str | None = None, search: str = ""
+    ) -> AdminPage:
+        self.search = search
+        return self._page(actor, limit=limit, after=after)
 
     def sessions(
         self,
@@ -78,6 +84,18 @@ def test_admin_views_routes_only_known_bounded_surfaces(surface: str) -> None:
 def test_admin_views_reject_unknown_surface() -> None:
     with pytest.raises(WebAdminError, match="admin_surface_unavailable"):
         AdminViewService(_Views()).page(_actor(), "shell")
+
+
+def test_admin_audit_search_is_bounded_and_scoped() -> None:
+    views = _Views()
+    service = AdminViewService(views)
+    service.page(_actor(), "audit", audit_search="web.login")
+    assert views.search == "web.login"
+    with pytest.raises(ValueError):
+        service.page(_actor(), "audit", audit_search="a" * 65)
+    with pytest.raises(WebAdminError, match="forbidden"):
+        service.page(_actor(AccountRole.USER), "audit", audit_search="admin")
+    assert views.search == "web.login"
 
 
 def test_session_filters_are_passed_to_the_query_port() -> None:

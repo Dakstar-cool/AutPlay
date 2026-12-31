@@ -464,3 +464,38 @@ async def _send_streamed_body(app: FastAPI, chunks: tuple[bytes, ...]) -> list[M
 
     await app(scope, receive, send)
     return response_messages
+
+
+def test_admin_routes_accept_only_the_current_host_even_during_preview() -> None:
+    settings = _admin_settings().model_copy(
+        update={
+            "admin_passkeys_enabled": True,
+            "admin_web_next_origin": "https://next.example.test",
+        }
+    )
+    app = create_app(
+        settings, readiness_probe=StaticProbe(ReadinessResult(ready=True, component="postgresql"))
+    )
+    with TestClient(app, base_url="https://next.example.test", follow_redirects=False) as client:
+        for host in ("next.example.test", "admin.test:443", "other.test"):
+            response = client.get(
+                "/admin/login", headers={"Host": host, "X-Forwarded-Host": "admin.test"}
+            )
+            assert response.status_code == 421
+            assert not response.content and "set-cookie" not in response.headers
+            assert response.headers["cache-control"] == "no-store"
+        assert (
+            client.get(
+                "/admin/passkeys", headers=[("Host", "admin.test"), ("Host", "other.test")]
+            ).status_code
+            == 421
+        )
+        assert (
+            client.post(
+                "/admin/login/passkey/options", headers={"Origin": "https://admin.test"}
+            ).status_code
+            == 421
+        )
+        assert client.get("/admin/passkeys", headers={"Host": "admin.test"}).status_code == 303
+        assert client.get("/health/ready").status_code == 200
+        assert client.get("/admin/static/admin-v2.css").status_code == 200

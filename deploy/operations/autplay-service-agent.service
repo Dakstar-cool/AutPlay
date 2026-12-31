@@ -1,0 +1,35 @@
+[Unit]
+Description=Sona private AdminWeb service agent
+After=systemd-tmpfiles-setup.service autplay-service-broker.socket
+Wants=autplay-service-broker.socket
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=autplay-control
+Group=autplay-control
+SupplementaryGroups=autplay-web-control
+ExecStart=/opt/autplay-control/bin/python -I -m autplay.entrypoints.service_agent
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=180
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/run/autplay-control/web /var/lib/autplay-control
+InaccessiblePaths=/run/autplay-control/rescue -/run/docker.sock
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

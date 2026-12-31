@@ -12,6 +12,7 @@ from autplay.application.vault_name_jobs import VaultNameJobs
 from autplay.application.web_admin import LoginChallenge
 from autplay.domain.admin_commands import AdminCommand
 from autplay.domain.admin_views import (
+    AdminAuditItem,
     AdminConfirmationTarget,
     AdminDashboard,
     AdminDeviceItem,
@@ -211,9 +212,17 @@ class _Views:
         limit: int = 100,
         after: str | None = None,
         session_filters: AdminSessionFilters | None = None,
+        audit_search: str = "",
         hide_completed: bool = False,
     ) -> AdminPage:
-        del actor, limit, after
+        del actor, limit
+        if surface == "audit":
+            item = AdminAuditItem(
+                datetime(2026, 12, 1, 0, 0, 17, tzinfo=UTC), "web.login", "SESSION", None
+            )
+            if audit_search not in {"", "web.login"}:
+                return AdminPage((), None)
+            return AdminPage((item,), None if after else str(uuid4()))
         if surface == "sessions":
             self.session_filters = session_filters or AdminSessionFilters()
             return AdminPage((), None)
@@ -243,6 +252,9 @@ class _Commands:
 
     cancel_waiting_job = cancel_enrollment_invitation
     job_selection = cancel_enrollment_invitation
+
+    def job_operation(self, actor: WebActor, operation_id: UUID) -> None:
+        return None
 
     def revoke_android_device(self, command: AdminCommand) -> dict[str, object]:
         self.calls.append(command)
@@ -390,12 +402,19 @@ def _form(text: str) -> dict[str, str]:
     return dict(re.findall(r'name="([^\"]+)" value="([^\"]*)"', text))
 
 
-def test_operations_launch_from_dashboard_and_check_role_and_csrf() -> None:
+def test_music_operations_launch_from_music_and_check_role_and_csrf() -> None:
     jobs = Mock(spec=VaultNameJobs)
     jobs.latest.return_value = None
     client, web = _client(AdminTemplateRenderer(), name_jobs=jobs, acquisition_enabled=True)
     client.cookies.set("__Host-autplay_admin", "session")
-    page = client.get("/admin/?lang=ru")
+    overview = client.get("/admin/?lang=ru")
+    assert "/admin/operations/normalize-names" not in overview.text
+    assert "/admin/acquisition/track" not in overview.text
+    assert "/admin/audit?lang=ru" in overview.text
+    assert "/admin/jobs?lang=ru" in overview.text
+    assert "/admin/connection-history" not in overview.text
+    jobs.latest.assert_not_called()
+    page = client.get("/admin/music?lang=ru")
     assert page.status_code == 200
     form = re.search(
         r'<form method="post" action="/admin/operations/normalize-names[^"]*">(.*?)</form>',
@@ -403,7 +422,7 @@ def test_operations_launch_from_dashboard_and_check_role_and_csrf() -> None:
         re.S,
     )
     assert form and "Запустить нормализацию" in form[1]
-    assert "/admin/acquisition/track?lang=ru" in page.text
+    assert "/admin/acquisition?lang=ru" in page.text
     data = _form(form[1])
     url = "/admin/operations/normalize-names?lang=ru"
     headers = {"Origin": "https://admin.test"}
@@ -411,12 +430,16 @@ def test_operations_launch_from_dashboard_and_check_role_and_csrf() -> None:
     assert client.post(url, data={**data, "csrf_token": "bad"}, headers=headers).status_code == 403
     jobs.request.assert_not_called()
     result = client.post(url, data=data, headers=headers, follow_redirects=False)
-    assert result.status_code == 303 and result.headers["Location"].endswith("#music-operations")
+    assert result.status_code == 303 and result.headers["Location"].endswith(
+        "/music?lang=ru#music-operations"
+    )
     jobs.request.assert_called_once_with(web.actor, UUID(data["operation_id"]))
     jobs.latest.return_value = {"state": "RUNNING", "progress_current": 7, "progress_total": 12}
-    assert "7 / 12" in client.get("/admin/?lang=ru").text
+    assert "7 / 12" in client.get("/admin/music?lang=ru").text
     web.actor = replace(web.actor, role=AccountRole.ADMIN)
-    assert "Запустить нормализацию" not in client.get("/admin/?lang=ru").text
+    admin_page = client.get("/admin/music?lang=ru")
+    assert "Запустить нормализацию" not in admin_page.text
+    assert "/admin/acquisition?" not in admin_page.text
     assert client.post(url, data=data, headers=headers, follow_redirects=False).status_code == 403
     assert jobs.request.call_count == 1
 
@@ -506,24 +529,26 @@ def test_connection_request_uses_body_only_locator_and_session_scoped_review() -
     missing_origin = client.post("/admin/connection-requests/resolve", data=form)
     assert missing_origin.status_code == 403 and not admission.calls
     resolved = client.post(
-        "/admin/connection-requests/resolve",
+        "/admin/connection-requests/resolve?lang=ru&unknown=drop",
         data=form,
         headers={"Origin": "https://admin.test"},
         follow_redirects=False,
     )
-    assert resolved.status_code == 303 and "locator-secret" not in resolved.headers["location"]
-    reviewed = client.get("/admin/connection-requests/review")
+    assert resolved.status_code == 303
+    assert resolved.headers["location"] == "/admin/connection-requests/review?lang=ru"
+    reviewed = client.get(resolved.headers["location"])
     assert reviewed.status_code == 200 and "&lt;script&gt;" in reviewed.text
     assert "0123" in reviewed.text and "4567" in reviewed.text and "8901" in reviewed.text
     assert "locator-secret" not in reviewed.text and "review_binding" not in reviewed.text
     decision = _form(reviewed.text)
     applied = client.post(
-        "/admin/connection-requests/decision/approve-once",
+        "/admin/connection-requests/decision/approve-once?lang=ru",
         data=decision,
         headers={"Origin": "https://admin.test"},
         follow_redirects=False,
     )
     assert applied.status_code == 303 and admission.calls[-1][0] == "APPROVE_ONCE"
+    assert applied.headers["location"] == "/admin/connection-requests?lang=ru"
     assert admission.calls[-1][1] == web.actor.user_id
 
 
@@ -569,10 +594,11 @@ def test_trusted_device_actions_are_exact_and_consequence_specific() -> None:
     client.cookies.set("__Host-autplay_admin", "session")
     page = client.get("/admin/trusted-devices")
     assert page.status_code == 200
-    assert ">Delete</button>" in page.text and ">Block</button>" in page.text
-    assert f'/admin/trusted-devices/{admission.key_reference}/remove-trust"' not in page.text
-    assert f'/admin/trusted-devices/{admission.key_reference}/revoke-access"' not in page.text
-    assert f'/admin/trusted-devices/{admission.key_reference}/unblock"' not in page.text
+    assert ">Delete</summary>" in page.text and ">Block</button>" in page.text
+    assert ">Revoke access and remove trust</button>" in page.text
+    assert f"/admin/trusted-devices/{admission.key_reference}/remove-trust" not in page.text
+    assert f"/admin/trusted-devices/{admission.key_reference}/revoke-access" not in page.text
+    assert f"/admin/trusted-devices/{admission.key_reference}/unblock" not in page.text
     form = _form(page.text)
     response = client.post(
         f"/admin/trusted-devices/{admission.key_reference}/revoke-and-remove",
@@ -653,6 +679,28 @@ def test_trusted_devices_sort_real_dates_and_case_insensitive_names(
     assert '<time datetime="2026-01-02T00:00:00+00:00" data-local-time>' in response.text
     assert '<time datetime="2025-12-20T00:00:00+00:00" data-local-time>' in response.text
     assert not admission.calls
+
+
+def test_audit_search_preserves_language_cursor_and_explicit_empty_state() -> None:
+    client, _ = _client(AdminTemplateRenderer())
+    path = "/admin/audit?lang=ru&q=web.login"
+    assert client.get(path, follow_redirects=False).status_code == 303
+    client.cookies.set("__Host-autplay_admin", "session")
+    first = client.get(path)
+    assert first.status_code == 200 and 'name="q"' in first.text
+    assert "00:00:17 UTC" in first.text and "SESSION" in first.text
+    assert "/admin/audit?lang=en&amp;q=web.login" in first.text
+    match = re.search(r"/admin/audit\?after=([a-f0-9-]+)&amp;lang=ru&amp;q=web.login", first.text)
+    assert match
+    last = client.get(path + "&after=" + match[1])
+    assert f"/admin/audit?lang=en&amp;q=web.login&amp;after={match[1]}" in last.text
+    assert "/admin/audit?lang=ru&amp;q=web.login" in last.text
+    assert "последним событиям" in last.text
+    empty = client.get("/admin/audit", params={"q": "<test>"})
+    assert "No matching events" in empty.text and "&lt;test&gt;" in empty.text
+    assert "<test>" not in empty.text and "SESSION" not in empty.text
+    for invalid in ("x" * 65, "a%00b", "one&q=two"):
+        assert client.get("/admin/audit?q=" + invalid).status_code == 400
 
 
 def test_diagnostics_redirects_to_single_audit_page_with_current_authority() -> None:
@@ -830,7 +878,7 @@ def test_section_hubs_require_current_browser_authority(section: str) -> None:
     assert response.headers["location"] == "/admin/login"
 
 
-def test_dashboard_navigation_discovers_enabled_automation() -> None:
+def test_music_navigation_discovers_enabled_automation() -> None:
     client, _ = _client(
         AdminTemplateRenderer(),
         discovery_enabled=True,
@@ -838,7 +886,7 @@ def test_dashboard_navigation_discovers_enabled_automation() -> None:
     )
     client.cookies.set("__Host-autplay_admin", "session")
 
-    page = client.get("/admin/?lang=ru")
+    page = client.get("/admin/music?lang=ru")
 
     assert page.status_code == 200
     assert "Автопоиск музыки" in page.text
@@ -947,7 +995,9 @@ def test_diagnostic_history_protects_filters_rotates_and_refreshes_alerts() -> N
         response = client.get(page)
         assert "data-diagnostic-alerts" in response.text and "1.1.10" in response.text
         assert "/admin/connection-history?" in response.text
-    assert client.get("/admin/static/diagnostics-v1.css?v=1").status_code == 200
+    assert client.get("/admin/static/diagnostics-v1.css?v=2").status_code == 200
+    users_css = client.get("/admin/static/users-v1.css?v=1")
+    assert users_css.status_code == 200 and ".user-meta" in users_css.text
     web.rotate = True
     response = client.get(path)
     assert "rotated" in response.headers["set-cookie"]
@@ -1030,9 +1080,11 @@ def test_health_fragment_has_identical_authentication_and_cookie_rotation() -> N
     web.rotate = True
     fragment = client.get("/admin/?lang=ru&fragment=health")
     assert fragment.status_code == 200
-    assert fragment.text.count('data-component="') == 6
+    assert fragment.text.count('data-component="') == 5
     assert 'data-component="component_job_queue"' in fragment.text
-    assert 'data-component="component_backup"' in fragment.text
+    assert 'data-component="component_backup"' not in fragment.text
+    for url in ("/admin/", "/admin/server", "/admin/vault"):
+        assert "/admin/recovery" not in client.get(url).text
     assert "<html" not in fragment.text
     assert "rotated" in fragment.headers["set-cookie"]
     assert fragment.headers["cache-control"] == "no-store"
@@ -1045,3 +1097,27 @@ def test_health_fragment_has_identical_authentication_and_cookie_rotation() -> N
     assert admin.status_code == 200
     assert 'data-component="component_job_queue"' in admin.text
     assert 'data-component="component_backup"' not in admin.text
+
+
+def test_recovery_failure_has_safe_next_steps_and_no_secret_echo() -> None:
+    client, web = _client(AdminTemplateRenderer())
+    client.get("/admin/login")
+    web.login_receipt = True
+    failed = client.post(
+        "/admin/login?lang=ru",
+        data={
+            "preauth_nonce": "nonce",
+            "challenge_id": str(web.challenge.challenge_id),
+            "operation_id": str(web.challenge.login_operation_id),
+            "browser_invitation": "SENSITIVE_TEST_INVITATION",
+        },
+        headers={"Origin": "https://admin.test"},
+    )
+    assert failed.status_code == 403
+    assert "вводите приглашение повторно" in failed.text
+    assert "SENSITIVE_TEST_INVITATION" not in failed.text
+    assert 'href="/admin/login?lang=ru"' in failed.text
+    web.challenge_rate_limited = True
+    limited = client.get("/admin/login?lang=en")
+    assert limited.status_code == 429 and "Wait 15 minutes" in limited.text
+    assert limited.headers["retry-after"] == "900"

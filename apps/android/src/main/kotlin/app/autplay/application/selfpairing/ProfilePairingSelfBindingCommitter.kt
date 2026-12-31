@@ -26,7 +26,9 @@ class ProfilePairingSelfBindingCommitter(
     override suspend fun isDurable(intent: SelfPairingBindingIntent): Boolean = BindingAuthorityWriteGate.serialized {
         val current = settings.settings.first()
         val binding = current.m5Binding ?: return@serialized false
-        if (current.activeServerProfileId?.value != intent.identity.serverInstanceId ||
+        if (current.accountSignedOut || current.serverBaseUrl != intent.identity.apiOrigin ||
+            current.streamBaseUrl != intent.identity.streamOrigin ||
+            current.activeServerProfileId?.value != intent.identity.serverInstanceId ||
             current.activeUserId?.value != intent.confirmedAccountId || current.deviceId == null ||
             binding.bindingCommitId != intent.bindingCommitId || binding.deviceKeyAlias != intent.keyAlias ||
             binding.serverInstanceId != intent.identity.serverInstanceId || binding.identityEpoch != intent.identity.epoch ||
@@ -37,7 +39,7 @@ class ProfilePairingSelfBindingCommitter(
             val envelope = SessionCredentialEnvelopeCodec.decode(encrypted)
             envelope.bindingCommitId == intent.bindingCommitId && envelope.sessionId == binding.sessionId &&
                 envelope.sessionFamilyId == binding.sessionFamilyId && envelope.sessionGeneration == binding.sessionGeneration &&
-                envelope.refreshToken != null
+                !envelope.refreshToken.isNullOrEmpty()
         } finally { encrypted.fill(0) }
     }
 
@@ -45,6 +47,17 @@ class ProfilePairingSelfBindingCommitter(
         require(result.bindingCommitId == intent.bindingCommitId && result.userId == intent.confirmedAccountId && result.serverInstanceId == intent.identity.serverInstanceId)
         require(SelfPairingProof.hash(identitySpki) == intent.identity.thumbprint)
         require(keys.publicKeyThumbprintSha256(intent.keyAlias) == intent.keyThumbprint)
+        // A signed-out legacy session can have a public name and a completed revision
+        // without a portable identity. Publishing its new binding clears accountSignedOut.
+        // Keep Home closed until that binding has supplied its own confirmed public ID.
+        if (settings.settings.first().accountSignedOut) {
+            settings.mutate { current ->
+                require(current.accountSignedOut && current.m5Binding == null && current.portableAccountId == null) {
+                    "ACCOUNT_IDENTITY_CONFLICT"
+                }
+                current.copy(onboardingRevision = 0)
+            }
+        }
         val identity = intent.identity
         port.seedTrustedIdentity(TrustedServerIdentity(identity.serverInstanceId, identity.epoch, identity.thumbprint), identitySpki.copyOf())
         val snapshot = PairingFlowSnapshot(

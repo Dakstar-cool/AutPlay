@@ -33,16 +33,20 @@ class PortableAccountPort(
     private val client = client.newBuilder().cache(null).callTimeout(Duration.ofSeconds(30)).build().withAutPlayRedirectPolicy()
     private val sessions = RefreshingSessionCredentials(apiBaseUrl, credentials, this.client, m5Rotation = rotation)
 
-    suspend fun request(path: String, body: JsonObject?, profile: ServerProfileId? = null): JsonObject = withContext(Dispatchers.IO) {
+    suspend fun request(path: String, body: JsonObject?, profile: ServerProfileId? = null,
+        checkBinding: suspend () -> Unit = {}): JsonObject = withContext(Dispatchers.IO) {
         require(path.startsWith("/portable-accounts/") && path.length < 150)
         if (profile == null) return@withContext fetch(path, body, null).let { (code, result) -> checked(code, result) }
         var access = sessions.access(profile)
         try {
+            checkBinding()
             var response = fetch(path, body, access.token)
             if (response.first == 401) {
+                checkBinding()
                 val generation = access.generation
                 access.close()
                 access = sessions.refreshAfterRejection(profile, generation)
+                checkBinding()
                 response = fetch(path, body, access.token)
             }
             checked(response.first, response.second)
@@ -69,6 +73,11 @@ class PortableAccountPort(
             request.post(bytes.toRequestBody("application/json".toMediaType()))
         }
         return client.newCall(request.build()).readCancellable { response ->
+            // Current-profile reads only need the status on failure. Empty gateway replies must
+            // preserve the HTTP classification and the normal 401 session refresh.
+            if (path == "/portable-accounts/current" && !response.isSuccessful) {
+                return@readCancellable response.code to JsonObject(emptyMap())
+            }
             // A gateway can return HTML or an empty body when the old server is down.
             if (path == "/portable-accounts/reauth-challenge" && response.code.isUnavailableStatus()) {
                 throw PortableAccountServerException(response.code, "server_unavailable")

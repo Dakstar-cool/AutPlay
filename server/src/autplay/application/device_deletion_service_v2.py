@@ -486,6 +486,7 @@ class DeviceDeletionServiceV2:
             if row is not None and (
                 credential.generation != row.code_generation
                 or account.authority_generation != row.authority_generation
+                or row.code_verifier_sha256 is None
                 or not hmac.compare_digest(credential.verifier_sha256, row.code_verifier_sha256)
             ):
                 raise AccountDeletionError("deletion_generation_conflict")
@@ -545,6 +546,7 @@ class DeviceDeletionServiceV2:
             self._key(session, parsed, account)
             if (
                 row is None
+                or row.contract_version == "admin-v1"
                 or row.user_id != account.user_id
                 or row.server_instance_id != identity.server_instance_id
                 or parent == operation
@@ -637,6 +639,7 @@ class DeviceDeletionServiceV2:
                 credential.generation != doc["expected_code_generation"]
                 or credential.generation != row.code_generation
                 or account.authority_generation != row.authority_generation
+                or row.code_verifier_sha256 is None
                 or not hmac.compare_digest(credential.verifier_sha256, row.code_verifier_sha256)
             ):
                 raise AccountDeletionError("deletion_generation_conflict")

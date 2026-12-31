@@ -141,7 +141,9 @@ def test_popular_releases_use_an_owner_scoped_lane_and_pause_before_claiming(
     assert workers[PLAYLIST_TRACK][0] is not release_worker
 
 
-def test_personal_watch_requires_owner_settings_and_separates_metadata(tmp_path):
+def test_personal_watch_requires_owner_settings_and_separates_metadata(tmp_path, monkeypatch):
+    switch = "AUTPLAY_PERSONAL_RELEASES_LOCAL_VAULT"
+    monkeypatch.delenv(switch, raising=False)
     backend = SimpleNamespace(
         sessions=MagicMock(), owner=uuid4(), authorize=Mock(), agent=None,
         personal_releases_enabled=False, release_jamendo_id=None, release_yandex_enabled=False,
@@ -155,6 +157,13 @@ def test_personal_watch_requires_owner_settings_and_separates_metadata(tmp_path)
     backend.agent = Mock()
     metadata = bridge.personal_release_watcher(backend, tmp_path, "metadata")
     assert metadata.agent is None
+    assert not metadata.local_vault
+    monkeypatch.setenv(switch, "true")
+    local = bridge.personal_release_watcher(backend, tmp_path, "metadata")
+    assert local.local_vault and local.agent is None
+    with pytest.raises(ValueError, match="requires_no_external_agent"):
+        bridge.personal_release_watcher(backend, tmp_path, "vault")
+    monkeypatch.delenv(switch)
     watcher = bridge.personal_release_watcher(backend, tmp_path, "vault")
     assert watcher.queue.owner == backend.owner
     assert watcher.agent is backend.agent

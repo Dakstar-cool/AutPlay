@@ -1,16 +1,45 @@
 {% extends "base.html" %}
 {% block content %}
-<header class="page-heading"><div><h1>{{ t('nav_users') }}</h1><p class="page-summary">{{ t('users_intro') }}</p></div></header>
+<header class="page-heading"><div><h1>{{ t('nav_users') }}</h1><p class="page-summary" id="user-search-help">{{ t('users_intro') }}</p></div></header>
+{% set filtered = identity or role or selected_status %}
+<nav class="dashboard-tools user-status-counts" aria-label="{{ t('users_all') }}">
+  <a href="{{ clear_search_url }}"{% if not filtered %} aria-current="true"{% endif %}>{{ t('users_all') }} <strong>{{ format_count(total) }}</strong></a>
+  {% for state in statuses %}
+  <a href="{{ status_urls[state] }}"{% if state == selected_status and not role and not identity %} aria-current="true"{% endif %}>
+    {{ t('users_' ~ state|lower) }} <strong>{{ format_count(totals.get(state, 0)) }}</strong>
+  </a>
+  {% endfor %}
+</nav>
 <form class="session-filters" method="get" action="/admin/users" role="search">
   <input type="hidden" name="lang" value="{{ locale }}">
   {% if sort %}<input type="hidden" name="sort" value="{{ sort.value }}"><input type="hidden" name="order" value="{{ direction }}">{% endif %}
-  <div><label for="user-query">{{ t('users_identity') }}</label><input id="user-query" name="q" value="{{ identity }}" maxlength="36" autocomplete="off" spellcheck="false"></div>
+  <div><label for="user-query">{{ t('users_identity') }}</label><input id="user-query" name="q" type="search" value="{{ identity }}" maxlength="36" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="user-search-help"></div>
+  <div>
+    <label for="users-role">{{ t('role') }}</label>
+    <select name="role" id="users-role">
+      <option value="">{{ t('filter_all') }}</option>
+      {% for item in roles %}<option value="{{ item }}"{% if item == role %} selected{% endif %}>{{ t('role_' ~ item|lower) }}</option>{% endfor %}
+    </select>
+  </div>
+  <div>
+    <label for="users-status">{{ t('status') }}</label>
+    <select name="status" id="users-status">
+      <option value="">{{ t('filter_all') }}</option>
+      {% for item in statuses %}<option value="{{ item }}"{% if item == selected_status %} selected{% endif %}>{{ t('account_state_' ~ item|lower) }}</option>{% endfor %}
+    </select>
+  </div>
   <div class="session-filter-actions"><button type="submit">{{ t('users_find') }}</button>
-  {% if identity %}<a class="button secondary" href="{{ clear_search_url }}">{{ t('users_all') }}</a>{% endif %}</div>
+  {% if filtered or first_url %}<a class="button secondary" href="{{ clear_search_url }}">{{ t('reset_filters') }}</a>{% endif %}</div>
 </form>
+{% if filtered or accounts.matched > accounts.accounts|length %}
+<p class="page-summary" role="status">
+  {{ t('users_matched') }} <strong>{{ format_count(accounts.matched) }}</strong>
+  {% if accounts.matched > accounts.accounts|length %} · {{ t('users_on_page') }} <strong>{{ format_count(accounts.accounts|length) }}</strong>{% endif %}
+</p>
+{% endif %}
 {% if accounts.accounts %}
 {% macro sort_link(column, mobile=false) -%}
-  <a href="{{ column.href }}"{% if mobile and column.selected %} aria-current="true"{% endif %}>{{ t(column.label) }} <span aria-hidden="true">{{ ('↑' if direction == 'asc' else '↓') if column.selected else '↕' }}</span></a>
+  <a href="{{ column.href }}"{% if mobile and column.selected %} aria-current="true" aria-label="{{ t(column.label) }} · {{ t('sort_ascending' if direction == 'asc' else 'sort_descending') }}"{% endif %}>{{ t(column.label) }} <span aria-hidden="true">{{ ('↑' if direction == 'asc' else '↓') if column.selected else '↕' }}</span></a>
 {%- endmacro %}
 <nav class="user-sort-mobile" aria-label="{{ t('users_sort') }}">
   {% for column in columns %}{{ sort_link(column, mobile=true) }}{% endfor %}
@@ -20,7 +49,7 @@
     <thead><tr>{% for column in columns %}<th scope="col"{% if column.selected %} aria-sort="{{ 'ascending' if direction == 'asc' else 'descending' }}"{% endif %}>{{ sort_link(column) }}</th>{% endfor %}</tr></thead>
     <tbody>{% for account in accounts.accounts %}
       <tr>
-        <td data-label="{{ t('users_identity') }}"><a href="/admin/users/{{ account.user_id }}?lang={{ locale }}"><code>{{ account.label }}</code></a></td>
+        <td data-label="{{ t('users_identity') }}"><a href="/admin/users/{{ account.user_id }}?{{ account_query }}"><code>{{ account.label }}</code></a></td>
         <td data-label="{{ t('role') }}">{{ t('role_' ~ account.role|lower) }}</td>
         <td data-label="{{ t('status') }}"><span class="pill {% if account.status == 'ACTIVE' %}pill-good{% else %}pill-warn{% endif %}">{{ t('account_state_' ~ account.status|lower) }}</span></td>
         <td data-label="{{ t('created') }}">{{ local_time(account.created_at) }}</td>
@@ -28,6 +57,12 @@
     {% endfor %}</tbody>
   </table>
 </div>
-{% else %}<section class="empty"><h2>{{ t('users_no_match' if identity else 'empty_title') }}</h2></section>{% endif %}
-{% if next_url %}<nav class="pagination" aria-label="{{ t('nav_users') }}"><a href="{{ next_url }}">{{ t('next') }}</a></nav>{% endif %}
+{% else %}<section class="empty"><h2>{{ t('users_no_match' if filtered and not accounts.matched else 'empty_title') }}</h2></section>{% endif %}
+{% if first_url or next_url %}
+<nav class="pagination users-pagination" aria-label="{{ t('pagination') }}">
+  {% if previous_url %}<a href="{{ previous_url }}" rel="prev">{{ t('previous') }}</a>{% endif %}
+  {% if first_url %}<a href="{{ first_url }}">{{ t('users_first') }}</a>{% endif %}
+  {% if next_url %}<a href="{{ next_url }}" rel="next">{{ t('next') }}</a>{% endif %}
+</nav>
+{% endif %}
 {% endblock %}

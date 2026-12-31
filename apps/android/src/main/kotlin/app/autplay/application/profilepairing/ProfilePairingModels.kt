@@ -71,7 +71,11 @@ sealed interface PairingState {
     data class CheckingDiscovery(val snapshot: PairingFlowSnapshot) : PairingState
     data class AwaitingTrust(val snapshot: PairingFlowSnapshot) : PairingState
     data class AwaitingConfirmation(val snapshot: PairingFlowSnapshot) : PairingState
-    data class ExchangingInvitation(val snapshot: PairingFlowSnapshot) : PairingState
+    data class ExchangingInvitation(
+        val snapshot: PairingFlowSnapshot,
+        /** Checking a durable session must never offer to cancel the original enrollment. */
+        val recheckingBinding: Boolean = false,
+    ) : PairingState
     data class Connected(
         val snapshot: PairingFlowSnapshot,
         val capabilities: CapabilityState,

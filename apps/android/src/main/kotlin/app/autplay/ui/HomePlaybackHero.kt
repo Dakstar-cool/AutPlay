@@ -10,14 +10,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -87,7 +85,7 @@ public data class HomePlaybackHeroUiState(
     public val unfamiliarOnly: Boolean = false,
 ) {
     public val offersWaveReturn: Boolean
-        get() = waveGenre != null || albumWave != null || queueArtist != null
+        get() = unfamiliarOnly || waveGenre != null || albumWave != null || queueArtist != null
 }
 
 public fun buildHomePlaybackHeroUiState(
@@ -149,6 +147,7 @@ public fun HomePlaybackHero(
     waveTitle: String? = null,
     onReturnToMyWave: (() -> Unit)? = null,
     returnToMyWaveEnabled: Boolean = true,
+    onStartFromTitle: (() -> Unit)? = null,
 ) {
     val title = state.title?.takeIf(String::isNotBlank) ?: stringResource(R.string.track_untitled)
     val artist = state.artist?.takeIf(String::isNotBlank) ?: if (artists.isNotEmpty()) {
@@ -175,9 +174,8 @@ public fun HomePlaybackHero(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (waveTitle != null) {
-            Text(waveTitle, color = colors.onSurface, style = MaterialTheme.typography.titleMedium,
-                textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (waveTitle != null || onReturnToMyWave != null) {
+            WaveHeading(waveTitle.orEmpty(), large = false, returnToMyWaveEnabled, onReturnToMyWave, onStartFromTitle)
         }
         val artistAction = if (onOpenArtist == null) Modifier else Modifier.clickable(
             onClickLabel = stringResource(R.string.detail_open_artist), onClick = onOpenArtist,
@@ -232,7 +230,6 @@ public fun HomePlaybackHero(
                 onClick = { state.trackId?.let(onLike) },
             )
         }
-        if (onReturnToMyWave != null) ReturnToMyWaveButton(returnToMyWaveEnabled, onReturnToMyWave)
     }
 }
 
@@ -251,6 +248,7 @@ internal fun HomeWaveStartHero(
     returnToMyWaveEnabled: Boolean = waveAllowed,
     onOpenArtist: (() -> Unit)? = null,
     firstWaveHint: String? = null,
+    onStartFromTitle: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val play = if ((state.hasActivePlayback && state.playPauseEnabled) || (!state.hasActivePlayback && state.trackId != null)) {
@@ -268,7 +266,7 @@ internal fun HomeWaveStartHero(
             ))
             Column(Modifier.padding(vertical = 70.dp), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(24.dp)) {
-                WaveHeadline(waveTitle)
+                WaveHeading(waveTitle, large = true, returnToMyWaveEnabled, onReturnToMyWave, onStartFromTitle)
                 Surface(
                     onClick = onPlay, enabled = enabled, shape = CircleShape,
                     color = colors.onSurface.copy(alpha = if (enabled) .20f else .09f),
@@ -317,7 +315,6 @@ internal fun HomeWaveStartHero(
                 )
             }
         }
-        if (onReturnToMyWave != null) ReturnToMyWaveButton(returnToMyWaveEnabled, onReturnToMyWave)
         if (firstWaveHint != null) Text(firstWaveHint,
             textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
         if (!waveAllowed && !emptyLibrary && firstWaveHint == null) Text(stringResource(R.string.home_my_wave_locked),
@@ -326,19 +323,29 @@ internal fun HomeWaveStartHero(
 }
 
 @Composable
-private fun ReturnToMyWaveButton(enabled: Boolean, onReturn: () -> Unit) {
-    val label = stringResource(R.string.home_return_my_wave)
-    FilledTonalButton(
-        onClick = { if (enabled) onReturn() },
-        enabled = enabled,
-        modifier = Modifier.heightIn(min = 48.dp).testTag("home-return-my-wave")
-            .semantics { contentDescription = label },
-        shape = CircleShape,
-        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
-    ) {
-        AutPlayPlatformIcon(AutPlayIcon.Back, null, Modifier.size(20.dp))
-        Text(stringResource(R.string.home_my_wave), modifier = Modifier.padding(start = 8.dp),
-            style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.Center)
+private fun WaveHeading(
+    title: String, large: Boolean, enabled: Boolean, onReturn: (() -> Unit)?, onStart: (() -> Unit)?,
+) {
+    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("home-wave-heading"), contentAlignment = Alignment.Center) {
+        val action = when {
+            onReturn != null -> Modifier.padding(horizontal = 48.dp)
+            onStart != null -> Modifier.testTag(if (large) "home-start-new-wave" else "home-my-wave")
+                .clickable(enabled = enabled, role = Role.Button) { if (enabled) onStart() }
+                .heightIn(min = 48.dp).padding(horizontal = 12.dp)
+            else -> Modifier
+        }
+        Box(action, contentAlignment = Alignment.Center) {
+            if (large) WaveHeadline(title)
+            else Text(title, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.titleMedium,
+                textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        if (onReturn != null) {
+            AutPlayIconButton(
+                AutPlayIcon.Close, R.string.home_return_my_wave,
+                onClick = { if (enabled) onReturn() }, enabled = enabled,
+                modifier = Modifier.align(Alignment.CenterEnd).testTag("home-return-my-wave"),
+            )
+        }
     }
 }
 

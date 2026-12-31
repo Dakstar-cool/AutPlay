@@ -70,10 +70,17 @@ class CatalogRuntime:
             raise
 
     def check(self) -> ReadinessResult:
+        try:
+            _check_containment(self._tree_factory)
+        except ResourceAdmissionError:
+            return ReadinessResult(False, "music_catalog", "metadata_catalog_unavailable")
+        return self.read_status()
+
+    def read_status(self) -> ReadinessResult:
+        """Inspect expired executions without creating a process tree."""
         # Other healthy API replicas may own a live row. An expired unclosed row,
         # including PREPARED after ambiguous spawn, requires trusted offline drain.
         try:
-            _check_containment(self._tree_factory)
             with self._sessions() as session:
                 retained = session.scalar(
                     select(CatalogExecutionRow.execution_id)
@@ -86,7 +93,7 @@ class CatalogRuntime:
                     )
                     .limit(1)
                 )
-        except SQLAlchemyError, ResourceAdmissionError:
+        except SQLAlchemyError:
             return ReadinessResult(False, "music_catalog", "metadata_catalog_unavailable")
         return ReadinessResult(
             retained is None,

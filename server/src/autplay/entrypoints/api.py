@@ -32,10 +32,12 @@ from autplay.adapters.postgresql.readiness import (
 )
 from autplay.adapters.postgresql.resource_policy import SqlAlchemyResourcePolicyUnitOfWorkFactory
 from autplay.adapters.postgresql.runtime_database import create_runtime_engine
+from autplay.adapters.postgresql.service_control import ServiceAuthorizations
 from autplay.adapters.postgresql.sync_binding_v2 import BindingDatabaseRuntime
 from autplay.adapters.postgresql.wave_answers import WaveAnswers
 from autplay.adapters.public_music_search import MusicBrainzDiscoveryProvider
 from autplay.application.acquisition_control import AcquisitionControlService
+from autplay.application.admin_deletion import AdminDeletionService
 from autplay.application.artist_release_index import ArtistReleaseIndex
 from autplay.application.artist_subscriptions import ArtistSubscriptions
 from autplay.application.auth import AuthService
@@ -60,6 +62,8 @@ from autplay.application.shared_acquisition import SharedAcquisition
 from autplay.application.sona_collection import SonaCollectionService
 from autplay.application.track_metadata import TrackMetadataService
 from autplay.application.training_consent import TrainingConsentService
+from autplay.application.vault_integrity import VaultIntegrityService
+from autplay.application.vault_integrity_jobs import VaultIntegrityJobs
 from autplay.application.vault_name_jobs import VaultNameJobs
 from autplay.application.web_admin import WebAdminService
 from autplay.domain.auth import Principal
@@ -356,6 +360,26 @@ def create_app(
             catalogue_context = catalogue_context or CatalogueContextService(
                 catalog_sessions, catalogue_http_factory, page_cache
             )
+
+    def readiness_check(*, active_probe: bool = False) -> ReadinessResult:
+        """Only /health/ready exercises OS containment and publishes readiness gauges."""
+        result = probe.check()
+        evidence_ready = deletion_evidence.evidence_ready()
+        if active_probe:
+            runtime_metrics.set_readiness(result.component, ready=result.ready)
+            runtime_metrics.set_readiness("privacy_deletion", ready=evidence_ready)
+        if not result.ready:
+            return result
+        if not evidence_ready:
+            return ReadinessResult(False, "privacy_deletion", "deletion_evidence_unavailable")
+        if resolved_settings.internet_music_enabled:
+            if catalog_unavailable is not None:
+                result = catalog_unavailable
+            elif catalog is not None:
+                result = catalog.check() if active_probe else catalog.read_status()
+            if active_probe:
+                runtime_metrics.set_readiness(result.component, ready=result.ready)
+        return result
 
     dispatch = (
         DispatchMonitor(
@@ -801,7 +825,7 @@ def create_app(
         )
     app.include_router(api_router)
     if resolved_settings.admin_web_enabled:
-        app.add_middleware(AdminWebSecurityMiddleware)
+        app.add_middleware(AdminWebSecurityMiddleware, origin=resolved_settings.admin_web_origin)
         web = admin_web_service or build_web_admin_service(resolved_settings, engine)
         if web is None:
             raise RuntimeError("admin Web service configuration is unavailable")
@@ -838,6 +862,14 @@ def create_app(
                 create_web_passkey_router(
                     web=web,
                     passkeys=passkeys,
+                    users_enabled=True,
+                    admission_enabled=pairing is not None,
+                    history_enabled=diagnostic_store is not None,
+                    quotas_enabled=resource_io is not None,
+                    acquisition_enabled=acquisition_control_service is not None
+                    or resolved_settings.admin_acquisition_control_root is not None,
+                    artist_releases_enabled=resolved_settings.artist_subscriptions_enabled
+                    and resolved_settings.internet_music_enabled,
                     renderer=admin_renderer or AdminTemplateRenderer(),
                     origin=origin,
                     source_secret=source_secret.get_secret_value().encode("utf-8"),
@@ -888,11 +920,19 @@ def create_app(
                 )
             )
         admin_sessions = sessionmaker(engine, expire_on_commit=False)
+        deletion_evidence.configure(admin_sessions)
         admin_commands = build_admin_command_service(engine)
         app.include_router(
             create_admin_users_router(
                 web=web,
                 directory=SqlAlchemyAdminUsers(admin_sessions),
+                deletion=AdminDeletionService(
+                    admin_sessions,
+                    deletion_evidence.ledger,
+                    accept_requests=resolved_settings.account_deletion_enabled,
+                )
+                if resolved_settings.privacy_ledger_path is not None
+                else None,
                 commands=admin_commands,
                 renderer=admin_renderer or AdminTemplateRenderer(),
                 origin=origin,
@@ -944,16 +984,27 @@ def create_app(
                 else None,
                 sona_collection=SonaCollectionService(sessionmaker(engine, expire_on_commit=False)),
                 name_jobs=VaultNameJobs(sessionmaker(engine, expire_on_commit=False)),
+                service_authorizations=ServiceAuthorizations(admin_sessions),
+                service_socket=resolved_settings.admin_service_socket,
+                integrity_jobs=VaultIntegrityJobs(
+                    admin_sessions,
+                    VaultIntegrityService(
+                        admin_sessions,
+                        resolved_settings.vault_root,
+                        replica_configured=resolved_settings.vault_replica_root is not None,
+                        controlled=True,
+                    ),
+                ),
                 device_admission=(
                     DeviceAdmissionWebAdapter(pairing) if pairing is not None else None
                 ),
                 passkeys_enabled=passkeys is not None,
                 users_enabled=True,
                 quotas_enabled=resource_io is not None,
-                backups=backups,
                 vault_low_disk_bytes=resolved_settings.vault_low_disk_bytes,
                 metrics=runtime_metrics,
                 diagnostic_store=diagnostic_store,
+                readiness_check=readiness_check,
                 metrics_peers=(
                     ApiMetricsPeers.from_config(
                         resolved_settings.admin_api_metrics_peers, metrics_secret
@@ -976,17 +1027,7 @@ def create_app(
 
     @app.get("/health/ready", include_in_schema=False)
     async def health_ready(request: Request) -> Response:
-        result = await run_in_threadpool(probe.check)
-        runtime_metrics.set_readiness(result.component, ready=result.ready)
-        if result.ready and not deletion_evidence.evidence_ready():
-            result = ReadinessResult(False, "privacy_deletion", "deletion_evidence_unavailable")
-        runtime_metrics.set_readiness("privacy_deletion", ready=deletion_evidence.evidence_ready())
-        if result.ready and resolved_settings.internet_music_enabled:
-            if catalog_unavailable is not None:
-                result = catalog_unavailable
-            elif catalog is not None:
-                result = await run_in_threadpool(catalog.check)
-            runtime_metrics.set_readiness(result.component, ready=result.ready)
+        result = await run_in_threadpool(readiness_check, active_probe=True)
         if not result.ready:
             return error_response(
                 request_id=str(request.state.request_id),

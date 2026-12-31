@@ -4,6 +4,18 @@
   const grid = document.querySelector("[data-health-refresh]");
   if (!grid) return;
   const staleNotice = grid.parentElement.querySelector("[data-health-stale]");
+  const refreshed = document.querySelector("[data-refresh-time]");
+  const clock = new Intl.DateTimeFormat(document.documentElement.lang || undefined, {
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  });
+  function markUpdated() {
+    if (!refreshed) return;
+    const time = refreshed.querySelector("time");
+    const now = new Date();
+    time.dateTime = now.toISOString();
+    time.textContent = clock.format(now);
+    refreshed.hidden = false;
+  }
   let stopped = false;
   let lastSuccess = performance.now();
   let expiration = null;
@@ -23,7 +35,8 @@
     badge.textContent = grid.dataset.staleLabel;
     badge.className = "pill pill-warn";
     card.dataset.tone = "warn";
-    card.querySelector(".health-detail").textContent = grid.dataset.staleDetail;
+    const detail = card.querySelector(".health-detail");
+    if (detail) detail.textContent = grid.dataset.staleDetail;
     card.querySelector(".health-metrics")?.remove();
   }
   async function refresh() {
@@ -78,6 +91,7 @@
       }
       staleNotice.hidden = true;
       lastSuccess = performance.now();
+      markUpdated();
       scheduleExpiry();
     } catch (_) {
       if (performance.now() - lastSuccess >= 30000) {
@@ -93,6 +107,7 @@
     if (!document.hidden && expiresAt !== null && performance.now() >= expiresAt) expire();
   });
   window.addEventListener("pagehide", () => { stopped = true; clearTimeout(expiration); });
+  markUpdated();
   scheduleExpiry();
   setTimeout(refresh, 10000);
 })();

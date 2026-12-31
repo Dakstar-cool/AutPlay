@@ -99,6 +99,33 @@ code. All responses are no-store. Schemas and shared test-only proof vectors liv
 `contracts/openapi/v1/autplay-account-deletion.openapi.json` and
 `tests/fixtures/account-deletion/v1/proof-vectors.json`.
 
+## Administrative deletion
+
+In builds using schema `0101_admin_deletion`, the sole active server OWNER can
+schedule deletion of an ACTIVE, SUSPENDED or DISABLED non-OWNER from
+`/admin/users`. The usual deletion feature switch and independent ledger must be
+configured. Verify the selected account, type the exact displayed login including
+`@` or the displayed UUID, then submit the confirmation form. A missing, changed
+or already pending account cannot accept a new request.
+
+The private `admin-v1` variant requires a fresh authenticated web session,
+exact Origin, CSRF, an operation ID and the selected account version. PostgreSQL
+checks the matching owner's terminal receipt in the same transaction. The
+request binds the previous state and leaves all device proof and recovery
+credential fields empty. The transaction revokes access and pending authority,
+records a sanitized audit decision and writes the independent request evidence
+before commit. Device-signed requests retain their v1/v2 proof requirements.
+
+The owner may cancel this particular administrative request strictly before
+the server deadline. This remains available if new requests have been disabled
+while the ledger stays configured. Cancellation requires the current account
+version and request ID and restores the previous state. No old credentials,
+sessions or device trust are reactivated. A later administrative veto is final.
+Neither device recovery nor an administrative decision can cancel a request
+made through the other channel. After 720 hours the existing worker applies
+the purge and restore rules below. A hold or unfinished cleanup can delay
+the purge without extending the cancellation window.
+
 ## Final purge and restore requirements
 
 PENDING may become noncancellable PURGING only at/after the deadline. Final purge

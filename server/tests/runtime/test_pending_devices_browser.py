@@ -10,7 +10,7 @@ import uvicorn
 from autplay.domain.web_admin import WebActor
 from autplay.entrypoints.admin_web_http import PendingDeviceAdmission
 from autplay.web.renderer import AdminTemplateRenderer
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Route, expect, sync_playwright
 
 from .test_admin_web_http import _Admission, _client
 from .test_backup_control_browser import _free_loopback_port, _wait_until_started
@@ -97,14 +97,62 @@ def test_pending_requests_refresh_preserve_names_and_submit_under_csp(tmp_path: 
                 page.screenshot(path=evidence / f"pending-devices-ru-{width}.png", full_page=True)
             assert pending_url not in requests
             assert admission.reads == before_edit
+
+            # With the original name and no focused field, polling must still
+            # leave an outstanding decision alone, even on a lost response.
+            name.evaluate("input => { input.value = input.defaultValue; }")
+            prefix = f"{origin}/admin/connection-requests/pending"
+            post_url = f"{prefix}/{admission.request_id}/trust?lang=ru"
+            held: list[Route] = []
+            page.route(post_url, lambda route: held.append(route))
+            trust = page.locator(".pending-device button").first
+            with page.expect_request(post_url):
+                trust.press("Enter")
+            page.evaluate("document.activeElement.blur()")
+            page.clock.run_for(5_500)
+            assert pending_url not in requests and len(held) == 1
+            assert trust.is_disabled()
+            status = page.locator(".pending-device [data-form-status]")
+            body = page.locator("body")
+            assert status.text_content() == body.get_attribute("data-action-pending")
+            held[0].abort()
+            page.unroute(post_url)
+            expect(trust).to_be_enabled()
+            assert status.text_content() == body.get_attribute("data-action-error")
+            assert not admission.calls
+            name.fill("Kitchen phone")
             page.clock.resume()
             with page.expect_response(lambda response: response.request.method == "POST") as posted:
                 page.locator('.pending-device button[type="submit"]').first.click()
             assert posted.value.status == 303, (page.url, posted.value.status, admission.calls)
-            page.wait_for_url(f"{origin}/admin/connection-requests")
+            expect(page.locator(".pending-device")).to_have_count(0)
+            assert page.url == pending_url
             assert admission.calls[-1][0] == "TRUST_DEVICE"
             assert admission.calls[-1][-1] == "Kitchen phone"
-            assert page.locator(".pending-device").count() == 0
+
+            # The form defaults to permanent trust. Each alternative must submit its
+            # own endpoint and only the two approval actions require a device name.
+            for action, expected, entered in (
+                ("approve-once", "APPROVE_ONCE", "Study"),
+                ("reject", "REJECT", ""),
+                ("block", "BLOCK_DEVICE", ""),
+            ):
+                admission.visible = True
+                page.goto(pending_url)
+                name.fill(entered)
+                button = page.locator(f'button[formaction*="/{action}?"]')
+                before = len(admission.calls)
+                with page.expect_response(
+                    lambda response: response.request.method == "POST"
+                ) as decision:
+                    button.press("Enter")
+                assert decision.value.status == 303
+                assert decision.value.url.endswith(f"/{action}?lang=ru")
+                expect(page.locator(".pending-device")).to_have_count(0)
+                assert page.url == pending_url
+                assert len(admission.calls) == before + 1
+                assert admission.calls[-1][0] == expected
+                assert admission.calls[-1][-1] == (entered or None)
             assert not errors
             browser.close()
     finally:

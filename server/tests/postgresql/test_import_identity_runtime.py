@@ -22,6 +22,7 @@ from autplay.adapters.postgresql.import_runtime import (
 )
 from autplay.adapters.postgresql.jobs_uow import SqlAlchemyJobUnitOfWorkFactory
 from autplay.adapters.postgresql.models import (
+    ArtistCreditNameRow,
     AuditEventRow,
     CatalogChangeSetRow,
     ImportEntryRow,
@@ -1061,3 +1062,44 @@ def _uuid(
     if not isinstance(value, UUID):
         raise AssertionError("expected UUID from fixture insert")
     return value
+
+
+def test_verified_import_creates_separate_collaboration_credits(database_url: str) -> None:
+    engine, sessions, actor = _runtime(database_url)
+    try:
+        service = ImportService(sessions)
+        receipt = service.start(
+            actor,
+            payload=(
+                b'[{"title":"Trap Requiem (Original Mix)","artist":"Apashe x Tha Trickaz",'
+                b'"external_id":"acquisition:collaboration"}]'
+            ),
+            format_name="JSON",
+            schema_version="1",
+            mode="LIBRARY_ONLY",
+        )
+        assert _run_import_worker(sessions) is WorkerOutcome.COMPLETED
+        (entry,) = service.report(actor, receipt.import_job_id).entries
+        assert entry.decision_id is not None
+        reviewed = service.review(
+            actor,
+            receipt.import_job_id,
+            entry.import_entry_id,
+            predecessor_decision_id=entry.decision_id,
+            action="CREATE_RECORDING",
+            selected_rank=None,
+            idempotency_key="test-receipt:collaboration",
+        )
+        assert reviewed.recording_id is not None
+        with sessions() as session:
+            recording = session.get(RecordingRow, reviewed.recording_id)
+            assert recording is not None
+            assert recording.title == "Trap Requiem (Original Mix)"
+            names = session.scalars(
+                select(ArtistCreditNameRow.credited_name)
+                .where(ArtistCreditNameRow.artist_credit_id == recording.artist_credit_id)
+                .order_by(ArtistCreditNameRow.position)
+            ).all()
+            assert list(names) == ["Apashe", "Tha Trickaz"]
+    finally:
+        engine.dispose()

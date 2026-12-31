@@ -271,6 +271,8 @@ class AccountDeletionService:
                 or row.server_instance_id != identity.server_instance_id
                 or row.identity_epoch != identity.identity_epoch
                 or row.identity_thumbprint_sha256 != identity.identity_thumbprint_sha256
+                or row.contract_version == "admin-v1"
+                or row.code_verifier_sha256 is None
                 or row.actor_public_key_spki != key
                 or not hmac.compare_digest(row.request_sha256.hex(), request["request_sha256"])
             ):
@@ -320,6 +322,8 @@ class AccountDeletionService:
                     or row.server_instance_id != identity.server_instance_id
                     or row.identity_epoch != identity.identity_epoch
                     or row.identity_thumbprint_sha256 != identity.identity_thumbprint_sha256
+                    or row.contract_version == "admin-v1"
+                    or row.code_verifier_sha256 is None
                     or row.actor_public_key_spki != key
                     or not hmac.compare_digest(row.request_sha256.hex(), request["request_sha256"])
                 ):
@@ -432,7 +436,12 @@ class AccountDeletionService:
                 )
                 .with_for_update()
             )
-            if row is None or account.status != "DELETION_PENDING" or now >= row.cancel_before:
+            if (
+                row is None
+                or row.contract_version == "admin-v1"
+                or account.status != "DELETION_PENDING"
+                or now >= row.cancel_before
+            ):
                 raise AccountDeletionError()
             return {
                 **self._result(row, replayed=False),
@@ -463,6 +472,7 @@ class AccountDeletionService:
             )
             if (
                 row is None
+                or row.contract_version == "admin-v1"
                 or row.user_id != account.user_id
                 or row.server_instance_id != identity.server_instance_id
             ):
@@ -584,6 +594,7 @@ class AccountDeletionService:
             )
             if (
                 row is None
+                or row.contract_version == "admin-v1"
                 or row.user_id != account.user_id
                 or row.server_instance_id != identity.server_instance_id
                 or row.state != "CANCELLED"

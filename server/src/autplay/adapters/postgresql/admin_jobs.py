@@ -13,17 +13,25 @@ from sqlalchemy.orm import Session, aliased, defer
 
 from autplay.adapters.postgresql.dispatch_limits import JOB_CLASS_SQL
 from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
+from autplay.adapters.postgresql.models import AuditEventRow
 from autplay.adapters.postgresql.models.discovery import (
     AcquisitionAttemptRow,
     DiscoveryCandidateRow,
 )
-from autplay.adapters.postgresql.models.jobs import JobDependencyRow, JobRow
+from autplay.adapters.postgresql.models.jobs import JobAttemptRow, JobDependencyRow, JobRow
+from autplay.adapters.postgresql.models.metadata_execution import MetadataExecutionRow
 from autplay.adapters.postgresql.models.resource_admission import ResourceAdmissionRow
+from autplay.adapters.postgresql.models.web_admin import WebTerminalReceiptRow
+from autplay.adapters.postgresql.models.worker_health import WorkerHealthRow
 from autplay.application.acquisition_progress import receipt
-from autplay.domain.admin_commands import QUEUE_CANCELLABLE_TYPES, JobSelection
-from autplay.domain.admin_views import AdminJobItem, AdminPage
+from autplay.domain.admin_commands import (
+    QUEUE_CANCELLABLE_TYPES,
+    WAITING_JOB_CANCELLED,
+    JobSelection,
+)
+from autplay.domain.admin_views import AdminJobItem, AdminJobOperation, AdminPage
 from autplay.domain.jobs import CancelRequestResult
-from autplay.domain.web_admin import WebAdminError
+from autplay.domain.web_admin import WebActor, WebAdminError
 
 _PENDING = ("QUEUED", "RETRY_WAIT", "PAUSED", "RUNNING")
 _STAGES = {"DOWNLOADING", "UPLOADING", "PROCESSING", "RESOURCE_WAIT"}
@@ -38,6 +46,7 @@ _ERRORS = {
     "source_unavailable": "provider",
     "resource_unavailable": "resource",
     "lease_expired": "lease",
+    "job.lease_expired": "lease",
     "access_denied": "authority",
     "authorization_revoked": "authority",
     "not_found": "missing",
@@ -91,12 +100,49 @@ def _dependencies(session: Session, ids: list[UUID]) -> tuple[set[UUID], set[UUI
     return required, waiting
 
 
-def _action(job: JobRow, required: set[UUID], waiting: set[UUID]) -> str | None:
+def _worker_signal(session: Session, actor: WebActor, now: datetime) -> str:
+    observation = session.get(WorkerHealthRow, actor.server_instance_id)
+    if observation is None:
+        return "unknown"
+    if observation.running and 0 <= (now - observation.observed_at).total_seconds() <= 30:
+        return "fresh"
+    return "stale"
+
+
+def unclosed_jobs(session: Session, ids: list[UUID]) -> set[UUID]:
+    """A closed lease does not establish that the previous process exited."""
+    if not ids:
+        return set()
+    attempt = JobAttemptRow
+    execution = MetadataExecutionRow
+    return set(
+        session.scalars(
+            select(attempt.job_id)
+            .where(attempt.job_id.in_(ids), attempt.finished_at.is_(None))
+            .union(
+                select(execution.job_id).where(
+                    execution.job_id.in_(ids), execution.closed_at.is_(None)
+                )
+            )
+        )
+    )
+
+
+def _action(
+    job: JobRow, required: set[UUID], waiting: set[UUID], unclosed: set[UUID], now: datetime
+) -> str | None:
     # Operations with their own lifecycle must go through their domain command.
     if job.schema_version != 1 or job.job_type not in QUEUE_CANCELLABLE_TYPES:
         return None
     if job.cancel_requested_at is not None:
         return None
+    if job.state == "RUNNING":
+        # A live job can only receive a cooperative cancellation request.
+        # Expired leases belong to the worker's fenced recovery path.
+        if not job.lease_owner or not job.lease_deadline or job.lease_deadline <= now:
+            return None
+    elif job.job_id in unclosed or job.lease_owner or job.lease_deadline or job.heartbeat_at:
+        return "blocked"
     if job.state == "FAILED":
         return "dependency" if job.job_id in waiting else "retry"
     if job.state in _PENDING:
@@ -142,6 +188,8 @@ def _details(
     rate: float | None,
     required: set[UUID],
     waiting: set[UUID],
+    unclosed: set[UUID],
+    worker_signal: str,
 ) -> AdminJobItem:
     data = receipt(job, now)
     state = job.state
@@ -182,9 +230,9 @@ def _details(
         status = "active"
         check = job.lease_deadline
         if data["state"] == "CANCELLING":
-            reason = "cancelling"
+            status, reason = "cancelling", "cancelling"
         elif data["state"] == "RECOVERY_PENDING":
-            reason = "lease"
+            status, reason = "deferred", "lease"
         elif data.get("review"):
             reason = "stalled"
         elif total and current is not None and total > current and rate and job.schema_version == 1:
@@ -230,14 +278,24 @@ def _details(
         check_at=check,
         reason=reason,
         eta_seconds=eta,
-        command=_action(job, required, waiting),
+        command=_action(job, required, waiting, unclosed, now),
+        worker_signal=worker_signal
+        if state in ("RUNNING", "FAILED", "RETRY_WAIT", "QUEUED")
+        else None,
     )
 
 
 def jobs_page(
-    session: Session, owner: UUID, limit: int, after: UUID | None, hide_completed: bool
+    session: Session,
+    actor: WebActor,
+    limit: int,
+    after: UUID | None,
+    hide_completed: bool,
+    *,
+    targets: tuple[UUID, ...] | None = None,
 ) -> AdminPage:
-    now = session.scalar(select(func.now()))
+    owner = actor.user_id
+    now = session.scalar(select(func.clock_timestamp()))
     if now is None:
         raise WebAdminError("admin_surface_unavailable")
     j = aliased(JobRow, name="j")
@@ -248,12 +306,23 @@ def jobs_page(
     )
     if after is not None:
         query = query.where(j.job_id < after)
+    if targets is not None:
+        query = query.where(j.job_id.in_(targets))
     if hide_completed:
         query = query.where(j.state.not_in(("CANCELLED", "COMPLETED")))
     rows = session.execute(query.order_by(j.job_id.desc()).limit(limit + 1)).all()
     page = rows[:limit]
     ids = [job.job_id for job, _ in page]
     required, waiting = _dependencies(session, ids)
+    unclosed = unclosed_jobs(
+        session,
+        [
+            job.job_id
+            for job, _ in page
+            if job.state == "FAILED" and job.job_type in QUEUE_CANCELLABLE_TYPES
+        ],
+    )
+    signal = _worker_signal(session, actor, now)
     rates = _rates(
         session,
         owner,
@@ -271,7 +340,7 @@ def jobs_page(
         )
     }
     items: list[AdminJobItem] = []
-    if after is None:
+    if after is None and targets is None:
         p = ResourceAdmissionRow
         permits = session.scalars(
             select(p)
@@ -307,7 +376,11 @@ def jobs_page(
             )
     for job, tier in page:
         source = _source(job.job_type, tier, origins.get(job.job_id))
-        items.append(_details(job, tier, source, now, rates.get(job.job_type), required, waiting))
+        items.append(
+            _details(
+                job, tier, source, now, rates.get(job.job_type), required, waiting, unclosed, signal
+            )
+        )
     return AdminPage(tuple(items), str(page[-1][0].job_id) if len(rows) > limit else None)
 
 
@@ -326,13 +399,31 @@ def select_jobs(
     if len(jobs) != len(selection.ids):
         raise WebAdminError("forbidden")
     required, waiting = _dependencies(session, [j.job_id for j in jobs])
-    actions = [_action(j, required, waiting) for j in jobs]
+    unclosed = unclosed_jobs(
+        session,
+        [j.job_id for j in jobs if j.state != "RUNNING" and j.job_type in QUEUE_CANCELLABLE_TYPES],
+    )
+    checked_at = session.scalar(select(func.clock_timestamp()))
+    if checked_at is None:
+        raise WebAdminError("admin_surface_unavailable")
+    actions = [_action(j, required, waiting, unclosed, checked_at) for j in jobs]
     snapshot = [
-        (j.job_id, j.state, j.attempt_count, j.scheduled_at, j.completed_at, action)
+        # Heartbeats renew a running lease without changing the targeted attempt.
+        (
+            j.job_id,
+            j.job_type,
+            j.state,
+            j.attempt_count,
+            j.scheduled_at,
+            j.completed_at,
+            j.lease_owner if j.state == "RUNNING" else j.row_version,
+            action,
+        )
         for j, action in zip(jobs, actions, strict=True)
     ]
     digest = hashlib.sha256(str((owner, selection.mode, snapshot)).encode()).hexdigest()
     count = actions.count(selection.mode)
+    eligible = [j for j, action in zip(jobs, actions, strict=True) if action == selection.mode]
     dependencies = actions.count("dependency")
     if selection.digest is None:
         return {
@@ -340,14 +431,13 @@ def select_jobs(
             "dependencies": dependencies,
             "skipped": len(jobs) - count - dependencies,
             "digest": digest,
+            "targets": [(j.job_type, str(j.job_id)[-8:]) for j in eligible],
         }
     if not count or digest != selection.digest:
         raise WebAdminError("operation_conflict")
     repo = PostgresJobRepository(session)
-    for job, action in zip(jobs, actions, strict=True):
-        if action != selection.mode:
-            continue
-        if action == "cancel":
+    for job in eligible:
+        if selection.mode == "cancel":
             if repo.request_cancel_for_owner(job_id=job.job_id, owner_user_id=owner) not in (
                 CancelRequestResult.REQUESTED,
                 CancelRequestResult.CANCELLED,
@@ -363,4 +453,82 @@ def select_jobs(
             job.error_detail = None
             job.resource_waiting = False
             job.resource_wake_until = None
-    return {"selected": len(jobs), "applied": count, "dependencies": dependencies}
+    return {
+        "selected": len(jobs),
+        "applied": count,
+        "dependencies": dependencies,
+        "job_ids": [str(j.job_id) for j in eligible],
+    }
+
+
+def job_operation(
+    session: Session, actor: WebActor, operation_id: UUID
+) -> AdminJobOperation | None:
+    """Read the session's receipt, then check only the affected jobs in its account."""
+    r = WebTerminalReceiptRow
+    result = session.execute(
+        select(r.action, r.target_type, r.target_id, r.terminal_at, func.clock_timestamp()).where(
+            r.operation_id == operation_id,
+            r.server_instance_id == actor.server_instance_id,
+            r.user_id == actor.user_id,
+            r.web_session_id == actor.web_session_id,
+            r.token_generation <= actor.token_generation,
+            r.receipt_expires_at > func.clock_timestamp(),
+            r.outcome == "APPLIED",
+        )
+    ).one_or_none()
+    if result is None:
+        return None
+    action, target_type, target_id, accepted_at, checked_at = result
+    ids: tuple[UUID, ...]
+    if action == WAITING_JOB_CANCELLED and target_type == "JOB":
+        mode = "cancel"
+        ids = (target_id,)
+        selected = 1
+    elif (
+        action in ("web.jobs_retry", "web.jobs_cancel")
+        and target_type == "JOB_SELECTION"
+        and target_id == operation_id
+    ):
+        mode = action.removeprefix("web.jobs_")
+        # Audit records supply only bounded target IDs. They never authorize the
+        # read or constitute evidence that the command was committed.
+        event = AuditEventRow
+        details = session.scalar(
+            select(event.metadata_sanitized)
+            .where(
+                event.target_type == target_type,
+                event.target_id == operation_id,
+                event.request_id == operation_id,
+                event.actor_type == "ADMIN",
+                event.actor_user_id == actor.user_id,
+                event.action == action,
+            )
+            .limit(1)
+        )
+        if not isinstance(details, dict):
+            return None
+        raw_ids, count = details.get("job_ids"), details.get("selected")
+        if not (
+            isinstance(raw_ids, list)
+            and type(count) is int
+            and 1 <= len(raw_ids) <= count <= 20
+            and len(raw_ids) == details.get("applied")
+        ):
+            return None
+        try:
+            ids = tuple(UUID(str(key)) for key in raw_ids)
+        except ValueError:
+            return None
+        selected = count
+    else:
+        return None
+    page = jobs_page(session, actor, len(ids), None, False, targets=ids)
+    return AdminJobOperation(
+        mode,
+        accepted_at,
+        checked_at,
+        selected,
+        len(ids),
+        tuple(job for job in page.items if isinstance(job, AdminJobItem)),
+    )

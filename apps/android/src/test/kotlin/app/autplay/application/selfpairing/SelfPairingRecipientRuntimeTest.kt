@@ -7,7 +7,11 @@ import app.autplay.application.profilebinding.M5LocalIntentMaterializer
 import app.autplay.application.profilebinding.PendingLocalIntentSummary
 import app.autplay.application.profilepairing.*
 import app.autplay.application.publicaccess.ActiveProfileGate
+import app.autplay.application.social.SocialResult
 import app.autplay.application.sync.ClientEventBinding
+import app.autplay.completePhoneOnboarding
+import app.autplay.hasCompletedOnboarding
+import app.autplay.ONBOARDING_REVISION
 import app.autplay.data.security.CredentialJournalSlots
 import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.M5DeviceKeyStore
@@ -33,6 +37,167 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SelfPairingRecipientRuntimeTest {
+    @Test fun previousLegacyNameCannotCompleteNewBindingWhileItsIdIsUnconfirmed() = runBlocking {
+        val h = Harness(bindingScope = this)
+        h.settings.update(NonSecretSettings(accountSignedOut = true,
+            onboardingRevision = ONBOARDING_REVISION, pendingPublicId = "previous_id"))
+        var id: String? = null
+        h.onDurableBinding = { target ->
+            completePhoneOnboarding(h.settings, target) { SocialResult.Success(id) }
+        }
+        val runtime = h.ready()
+        runtime.confirmAccount(USER)
+        assertEquals(SelfPairingRecipientState.Blocked("SELF_PAIRING_ID_REQUIRED", true), runtime.state.value)
+        assertFalse(hasCompletedOnboarding(h.settings.settings.value))
+        assertEquals("previous_id", h.settings.settings.value.pendingPublicId)
+        id = "verified_user"
+        h.restart().resume()
+        assertTrue(hasCompletedOnboarding(h.settings.settings.value))
+        assertEquals(id, h.settings.settings.value.pendingPublicId)
+        assertEquals(1, h.exchanges.size)
+    }
+
+    @Test fun cleanPhoneCompletesSetupAfterExactSessionAndAuthenticatedPublicIdSurviveRestart() = runBlocking {
+        val h = Harness(bindingScope = this)
+        var online = false
+        h.onDurableBinding = { target ->
+            completePhoneOnboarding(h.settings, target) { profile ->
+                val checkpoint = requireNotNull(h.settings.settings.value.m5Binding)
+                val envelope = SessionCredentialEnvelopeCodec.decode(h.store.values.getValue(profile))
+                assertEquals(target.bindingCommitId, checkpoint.bindingCommitId)
+                assertEquals(checkpoint.bindingCommitId, envelope.bindingCommitId)
+                assertEquals(USER, h.settings.settings.value.activeUserId?.value)
+                assertEquals(SESSION, envelope.sessionId)
+                assertTrue(h.store.hasSelfDevicePairingPendingRecipient())
+                if (online) SocialResult.Success("confirmed_id") else SocialResult.Failure("server_unavailable")
+            }
+        }
+        val runtime = h.ready()
+        assertNull(h.settings.settings.value.m5Binding)
+        runtime.confirmAccount(USER)
+        assertEquals(SelfPairingRecipientState.Blocked("SELF_PAIRING_ID_PENDING", true), runtime.state.value)
+        assertFalse(hasCompletedOnboarding(h.settings.settings.value))
+        assertNull(h.settings.settings.value.pendingPublicId)
+        val session = h.store.values.getValue(ServerProfileId(SERVER)).copyOf()
+        online = true
+        val resumed = h.restart()
+        resumed.resume()
+        assertEquals(SelfPairingRecipientState.Connected, resumed.state.value)
+        assertTrue(hasCompletedOnboarding(h.settings.settings.value))
+        assertEquals("confirmed_id", h.settings.settings.value.pendingPublicId)
+        assertNull(h.settings.settings.value.portableAccountId)
+        assertArrayEquals(session, h.store.values[ServerProfileId(SERVER)])
+        assertEquals(1, h.exchanges.size)
+        assertFalse(h.store.hasSelfDevicePairingPendingRecipient())
+    }
+
+    @Test fun expiredQrAndServerQrNeverReachDiscoveryOrKeepTheFirstBindReservation() = runBlocking {
+        val h = Harness()
+        val runtime = h.runtime()
+        h.clock = h.expiry
+        runtime.inspectQr(h.qr())
+        assertEquals(SelfPairingRecipientState.Blocked("SELF_PAIRING_QR_EXPIRED", false), runtime.state.value)
+        runtime.dismiss()
+        runtime.inspectQr(h.identity.apiOrigin.toByteArray())
+        assertEquals(SelfPairingRecipientState.Blocked("SELF_PAIRING_SERVER_QR", false), runtime.state.value)
+        assertEquals(0, h.discoveryCalls)
+        assertEquals(0, h.keys.created)
+        assertFalse(h.store.hasSelfDevicePairingPendingRecipient())
+        assertTrue(h.gate.reserve(FirstBindCeremonyOwner.PORTABLE_ACCOUNT))
+    }
+
+    @Test fun pendingRecoveryPreventsStartingAndContinuingAClaim() = runBlocking {
+        val h = Harness()
+        val recovery = AccountRecoveryPendingStore(h.store)
+        val saved = JsonObject(mapOf("stage" to JsonPrimitive("SAVED")))
+        recovery.write(AccountRecoverySlot.RECIPIENT, saved)
+        val runtime = h.runtime()
+        runtime.inspectQr(h.qr())
+        assertEquals(0, h.discoveryCalls)
+        runtime.dismiss()
+        recovery.clear(AccountRecoverySlot.RECIPIENT)
+        runtime.inspectQr(h.qr())
+        assertTrue(runtime.state.value is SelfPairingRecipientState.AwaitingTrust)
+        recovery.write(AccountRecoverySlot.RECIPIENT, saved)
+        runtime.confirmTrust()
+        assertEquals(saved, recovery.read(AccountRecoverySlot.RECIPIENT))
+        assertEquals(0, h.calls)
+        assertEquals(0, h.keys.created)
+        assertFalse(h.store.hasSelfDevicePairingPendingRecipient())
+    }
+
+    @Test fun interruptionBeforeTrustRequiresANewScanAndNeverConfirmsTheOldProposal() = runBlocking {
+        val h = Harness()
+        h.runtime().inspectQr(h.qr())
+        val restarted = h.restart()
+        restarted.resume()
+        restarted.confirmTrust()
+        assertEquals(SelfPairingRecipientState.Idle, restarted.state.value)
+        assertEquals(0, h.calls)
+        assertFalse(h.store.hasSelfDevicePairingPendingRecipient())
+        restarted.inspectQr(h.qr())
+        h.clock = h.expiry
+        restarted.confirmTrust()
+        assertEquals(SelfPairingRecipientState.Blocked("SELF_PAIRING_EXPIRED", false), restarted.state.value)
+        assertTrue(h.gate.reserve(FirstBindCeremonyOwner.PORTABLE_ACCOUNT))
+    }
+
+    @Test fun restartAtApprovalStillRequiresExplicitAccountConfirmationAndHonorsExpiry() = runBlocking {
+        val h = Harness()
+        h.ready()
+        val restarted = h.restart()
+        restarted.resume()
+        assertTrue(restarted.state.value is SelfPairingRecipientState.AwaitingAccountConfirmation)
+        assertTrue(h.exchanges.isEmpty())
+        h.clock = h.expiry
+        restarted.confirmAccount(USER)
+        assertEquals(SelfPairingRecipientState.Finished("EXPIRED"), restarted.state.value)
+        assertTrue(h.exchanges.isEmpty())
+        assertFalse(h.bound)
+        restarted.dismiss()
+        assertFalse(h.store.hasSelfDevicePairingPendingRecipient())
+    }
+
+    @Test fun rejectedRequestCanBeClosedBeforePasswordSignInWithoutExchanging() = runBlocking {
+        val h = Harness()
+        val runtime = h.runtime()
+        runtime.inspectQr(h.qr())
+        runtime.confirmTrust()
+        h.terminal = "REJECTED"
+        runtime.poll()
+        assertEquals(SelfPairingRecipientState.Finished("REJECTED"), runtime.state.value)
+        assertTrue(h.exchanges.isEmpty())
+        runtime.dismiss()
+        assertTrue(h.gate.reserve(FirstBindCeremonyOwner.PORTABLE_ACCOUNT))
+        assertFalse(h.store.hasSelfDevicePairingPendingRecipient())
+    }
+
+    @Test fun failurePublishingIdResumesOnlyTheVerifiedBindingAfterRestart() = runBlocking {
+        val h = Harness()
+        var attempts = 0
+        h.onDurableBinding = { intent ->
+            assertTrue(h.bound)
+            assertEquals(h.committedIntent, intent)
+            assertTrue(h.store.hasSelfDevicePairingPendingRecipient())
+            if (++attempts == 1) error("SELF_PAIRING_ID_PENDING")
+        }
+        val runtime = h.ready()
+        assertEquals(0, attempts)
+        runtime.confirmAccount(USER)
+        assertEquals(SelfPairingRecipientState.Blocked("SELF_PAIRING_ID_PENDING", true), runtime.state.value)
+        val calls = h.calls
+        runtime.dismiss()
+        assertTrue(h.store.hasSelfDevicePairingPendingRecipient())
+        h.clock = h.expiry.plusSeconds(60)
+        val restarted = h.restart()
+        restarted.resume()
+        assertEquals(2, attempts)
+        assertEquals(calls, h.calls)
+        assertEquals(1, h.exchanges.size)
+        assertEquals(SelfPairingRecipientState.Connected, restarted.state.value)
+        assertFalse(h.store.hasSelfDevicePairingPendingRecipient())
+    }
+
     @Test fun portablePendingBlocksQrDiscoveryAndRootConflictBlocksExchangeWithJournalIntact() = runBlocking {
         val h = Harness()
         val pending = "opaque-portable-pending".toByteArray()
@@ -297,6 +462,7 @@ class SelfPairingRecipientRuntimeTest {
         var terminal: String? = null
         var committedIntent: SelfPairingBindingIntent? = null
         var journalBeforeCommit: ByteArray? = null
+        var onDurableBinding: suspend (SelfPairingBindingIntent) -> Unit = {}
         val claims = mutableListOf<String>()
         val exchanges = mutableListOf<String>()
         var claimed: JsonObject? = null
@@ -304,7 +470,8 @@ class SelfPairingRecipientRuntimeTest {
         fun runtime(hasPreviousSignIn: suspend (SelfPairingIdentity) -> Boolean = { false }) =
             SelfPairingRecipientRuntime(store, keys, transport, discovery, binding(),
                 ActiveProfileGate { bound || activeForeign || settings.settings.value.activeServerProfileId != null },
-                gate, "New phone", "fixture-1", { clock }, hasPreviousSignIn = hasPreviousSignIn)
+                gate, "New phone", "fixture-1", { clock }, hasPreviousSignIn = hasPreviousSignIn,
+                onDurableBinding = onDurableBinding)
         fun restart(): SelfPairingRecipientRuntime { gate = FirstBindCeremonyGate(); return runtime() }
         suspend fun ready(): SelfPairingRecipientRuntime = runtime().also {
             it.inspectQr(qr()); it.confirmTrust(); approved = true; it.poll()
@@ -348,6 +515,9 @@ class SelfPairingRecipientRuntimeTest {
             return ProfilePairingSelfBindingCommitter(pairing, discovery, settings, store, keys)
         }
         private val discovery = object : UnsupportedDiscoveryPort() {
+            override suspend fun capabilities(profileId: ServerProfileId, snapshot: PairingFlowSnapshot) =
+                PairingNetworkResult.Failure("server_unavailable")
+
             override suspend fun discovery(apiOrigin: String): PairingNetworkResult<DiscoveryDocument> {
                 discoveryCalls++
                 check(!offline)

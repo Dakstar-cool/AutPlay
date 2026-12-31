@@ -99,6 +99,11 @@ def create_acquisition_control_router(
             request.query_params.get("lang"), request.headers.get("accept-language")
         )
 
+    def queued(request: Request, *, action: bool = False) -> Response:
+        notice = "action" if action else "submitted"
+        target = f"/admin/acquisition?{notice}=1&lang={locale(request)}"
+        return apply_admin_security_headers(RedirectResponse(target, status_code=303))
+
     def page_response(
         request: Request,
         authenticated: AuthenticatedWebSession,
@@ -128,7 +133,7 @@ def create_acquisition_control_router(
             "acquisition_control.html",
             locale=selected,
             context={
-                "page_title": "Acquisition",
+                "page_title": "Управление загрузкой" if selected == "ru" else "Acquisition",
                 "authenticated": True,
                 "navigation": navigation(
                     "acquisition", acquisition_enabled=True, discovery_enabled=discovery_enabled
@@ -193,13 +198,14 @@ def create_acquisition_control_router(
 
     def problem(request: Request, code: str, status: int = 400) -> Response:
         selected = locale(request)
+        title = "Загрузка недоступна" if selected == "ru" else "Acquisition unavailable"
         return apply_admin_security_headers(
             HTMLResponse(
                 renderer.render(
                     "error.html",
                     locale=selected,
                     context={
-                        "page_title": "Acquisition",
+                        "page_title": title,
                         "authenticated": False,
                         "navigation": (),
                         "flash": None,
@@ -207,10 +213,15 @@ def create_acquisition_control_router(
                         "language_url": (
                             f"/admin/acquisition?lang={'ru' if selected == 'en' else 'en'}"
                         ),
-                        "title": "Acquisition unavailable",
-                        "message": "The acquisition request could not be completed.",
+                        "title": title,
+                        "message": (
+                            "Ошибка запроса. Проверьте очередь перед повтором."
+                            if selected == "ru"
+                            else "The request failed. Check the queue before trying again."
+                        ),
                         "error_code": code,
-                        "retry_url": None,
+                        "retry_url": "/admin/acquisition" if status != 403 else "/admin/",
+                        "retry_label": "nav_acquisition" if status != 403 else "nav_dashboard",
                     },
                 ),
                 status_code=status,
@@ -234,7 +245,7 @@ def create_acquisition_control_router(
         except WebAdminError as error:
             if error.code == "authentication_required":
                 return apply_admin_security_headers(
-                    RedirectResponse("/admin/login", status_code=303)
+                    RedirectResponse(f"/admin/login?lang={locale(request)}", status_code=303)
                 )
             return problem(request, error.code, 403)
 
@@ -292,7 +303,9 @@ def create_acquisition_control_router(
             with preservation_sessions.begin() as session:
                 request_run(session, actor.user_id, UUID(form["operation_id"]))
             return apply_admin_security_headers(
-                RedirectResponse("/admin/acquisition#preservation", status_code=303)
+                RedirectResponse(
+                    f"/admin/acquisition?lang={locale(request)}#preservation", status_code=303
+                )
             )
         except ValueError, KeyError, WebAdminError:
             return problem(request, "preservation_scan_rejected", 403)
@@ -337,9 +350,7 @@ def create_acquisition_control_router(
                 yt_dlp_concurrency=int(raw_youtube),
                 soundcloud_concurrency=int(raw_soundcloud),
             )
-            return apply_admin_security_headers(
-                RedirectResponse("/admin/acquisition?submitted=1", status_code=303)
-            )
+            return queued(request)
         except ValueError, TypeError, KeyError, WebAdminError:
             return problem(request, "acquisition_input_invalid")
         finally:
@@ -374,10 +385,7 @@ def create_acquisition_control_router(
                 yt_dlp_concurrency=int(form["yt_dlp_concurrency"]),
                 soundcloud_concurrency=int(form["soundcloud_concurrency"]),
             )
-            target = "/admin/acquisition?submitted=1"
-            if "lang" in request.query_params:
-                target += f"&lang={locale(request)}"
-            return apply_admin_security_headers(RedirectResponse(target, status_code=303))
+            return queued(request)
         except ValueError, TypeError, KeyError, WebAdminError:
             return problem(request, "acquisition_input_invalid")
 
@@ -409,9 +417,7 @@ def create_acquisition_control_router(
                 yt_dlp_concurrency=int(form["yt_dlp_concurrency"]),
                 soundcloud_concurrency=int(form["soundcloud_concurrency"]),
             )
-            return apply_admin_security_headers(
-                RedirectResponse("/admin/acquisition?submitted=1", status_code=303)
-            )
+            return queued(request)
         except ValueError, TypeError, KeyError, WebAdminError:
             return problem(request, "acquisition_input_invalid")
 
@@ -512,9 +518,7 @@ def create_acquisition_control_router(
                 yt_dlp_concurrency=int(str(form["yt_dlp_concurrency"])),
                 soundcloud_concurrency=int(str(form["soundcloud_concurrency"])),
             )
-            return apply_admin_security_headers(
-                RedirectResponse("/admin/acquisition?submitted=1", status_code=303)
-            )
+            return queued(request)
         except ValueError, KeyError, WebAdminError:
             return problem(request, "acquisition_input_invalid")
 
@@ -543,9 +547,7 @@ def create_acquisition_control_router(
                 yt_dlp_concurrency=int(form["yt_dlp_concurrency"]),
                 soundcloud_concurrency=int(form["soundcloud_concurrency"]),
             )
-            return apply_admin_security_headers(
-                RedirectResponse("/admin/acquisition?action=1", status_code=303)
-            )
+            return queued(request, action=True)
         except ValueError, TypeError, KeyError, WebAdminError:
             return problem(request, "acquisition_action_invalid")
 
@@ -559,9 +561,7 @@ def create_acquisition_control_router(
             )
             authenticated = authorized(request, form["csrf_token"], form["operation_id"])
             acquisition.action(authenticated.actor, UUID(form["operation_id"]), queue_id, action)
-            return apply_admin_security_headers(
-                RedirectResponse("/admin/acquisition?action=1", status_code=303)
-            )
+            return queued(request, action=True)
         except ValueError, TypeError, KeyError, WebAdminError:
             return problem(request, "acquisition_action_invalid")
 

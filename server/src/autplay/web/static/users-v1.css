@@ -1,0 +1,43 @@
+/* Owner directory and user details. */
+.user-back { display: inline-flex; align-items: center; min-height: 2.75rem; margin-bottom: .35rem; font-size: .85rem; }
+.user-heading { margin-bottom: .9rem; }
+.user-heading .button { flex-shrink: 0; }
+.user-meta, .user-section-head, .user-danger, .user-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .45rem .9rem;
+}
+.user-meta { margin-top: .5rem; color: var(--muted); font-size: .82rem; }
+.user-identity summary { margin: 0; font-size: .8rem; }
+.user-identity code, .user-confirm code { overflow-wrap: anywhere; }
+.user-section-head { justify-content: space-between; min-height: 2.8rem; margin-bottom: .5rem; }
+.user-section-head h2, .user-section-head .button, .user-deletion h2, .user-danger .button { margin: 0; }
+.user-section-head a { display: inline-flex; align-items: center; min-height: 2.8rem; font-size: .82rem; }
+.user-deletion p { margin: .4rem 0 0; }
+.user-limits.section-card { padding: .8rem 1.15rem; }
+.user-overview { margin: 0; }
+.user-overview dd { font-size: 1.15rem; font-weight: 600; }
+.user-list .table-scroll { margin-top: 0; }
+.user-list small { display: block; margin-top: .2rem; color: var(--muted); font-size: .76rem; }
+.user-list .actions .button { min-height: 2.75rem; margin: 0; }
+.user-list .pill, .users-table .pill { white-space: normal; max-width: 100%; }
+.user-events { margin: 0; padding: 0; list-style: none; }
+.user-events li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem 1rem; padding: .6rem 0; border-top: 1px solid var(--border); font-size: .86rem; }
+.user-events time { color: var(--muted); font-size: .8rem; font-variant-numeric: tabular-nums; }
+.user-danger { padding-top: 1.2rem; border-top: 1px solid var(--border); }
+.user-confirm.auth-card { width: min(36rem, 100%); margin-top: 1.25rem; padding: clamp(1rem, 3vw, 1.8rem); }
+.user-confirm h1 { margin-bottom: .65rem; font-size: 1.45rem; }
+.user-confirm .facts div { padding: .55rem 0; }
+.user-confirm #change-effect { font-size: .9rem; line-height: 1.6; }
+.user-confirm-actions { margin-top: 1rem; }
+.user-confirm-actions :is(.button, button) { margin-top: 0; }
+@media (max-width: 52rem) {
+  .user-list td { padding: .65rem .85rem; align-items: center; }
+  .user-list .actions .button { width: 100%; }
+  .user-overview { grid-template-columns: 1fr; gap: .35rem; }
+  .user-overview > div { display: flex; align-items: baseline; justify-content: space-between; gap: .6rem; }
+  .user-overview dd { font-size: .93rem; }
+  .user-confirm .facts div { padding: .4rem 0; }
+  .user-danger > .button, .user-confirm-actions > * { flex: 1 1 auto; }
+}

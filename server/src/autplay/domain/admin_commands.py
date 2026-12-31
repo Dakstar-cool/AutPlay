@@ -19,6 +19,9 @@ QUEUE_CANCELLABLE_TYPES = frozenset(
     }
 )
 MANAGED_DEVICE_REVOKED = "web.managed_device_revoked"
+MANAGED_SESSION_REVOKED = "web.managed_session_revoked"
+MANAGED_BROWSER_SESSION_REVOKED = "web.managed_browser_session_revoked"
+MANAGED_SESSIONS_REVOKED = "web.managed_sessions_revoked"
 MANAGED_ACCOUNT_DISABLED = "web.managed_account_disabled"
 MANAGED_ACCOUNT_SUSPENDED = "web.managed_account_suspended"
 MANAGED_ACCOUNT_RESTORED = "web.managed_account_restored"
@@ -51,14 +54,21 @@ class AdminCommand:
     managed_user_id: UUID | None = None
     expected_account_version: int | None = None
     selection: JobSelection | None = None
+    expected_job_version: int | None = None
 
     def __post_init__(self) -> None:
         if len(self.request_sha256) != 32:
             raise ValueError("request_sha256 must contain 32 bytes")
         if self.reason_code is not None and not 1 <= len(self.reason_code) <= 64:
             raise ValueError("reason_code must contain 1..64 characters")
-        if self.expected_account_version is not None and self.expected_account_version < 1:
+        if self.expected_account_version is not None and (
+            type(self.expected_account_version) is not int or self.expected_account_version < 1
+        ):
             raise ValueError("expected_account_version must be positive")
+        if self.expected_job_version is not None and (
+            type(self.expected_job_version) is not int or self.expected_job_version < 1
+        ):
+            raise ValueError("expected_job_version must be positive")
 
 
 __all__ = ("AdminCommand",)

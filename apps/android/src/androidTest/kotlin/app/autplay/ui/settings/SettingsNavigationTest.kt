@@ -20,6 +20,8 @@ import androidx.compose.ui.unit.dp
 import app.autplay.CheckForAndroidUpdate
 import app.autplay.LocalCheckForAndroidUpdate
 import app.autplay.R
+import app.autplay.application.storage.StorageResult
+import app.autplay.application.storage.StorageUsage
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.ui.AutPlayTheme
 import app.autplay.ui.AutPlayNavigationState
@@ -121,33 +123,66 @@ class SettingsNavigationTest {
     @Test fun diagnosticsChecksAccountAccessAndOffersAccountSetupInLocalMode() {
         val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
         val bound = mutableStateOf(false)
+        val settings = NonSecretSettings(
+            serverBaseUrl = "https://api.example.test",
+            streamBaseUrl = "https://stream.example.test",
+            m5TrustEvidence = app.autplay.data.settings.M5TrustEvidence("a".repeat(32), "Test server"),
+        )
         var page: UiDestination? = null
         var probes = 0
         compose.setContent {
             AutPlayTheme {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    SettingsProductScreen(NonSecretSettings(), {}, {}, {}, {}, {}, {},
+                    SettingsProductScreen(settings, {}, {}, {}, {}, {}, {},
                         onNavigate = { page = it }, page = UiDestination.SettingsDiagnostics,
+                        lastSyncAtMs = 1_000L,
                         checkConnection = if (bound.value) ({
                             probes++
                             if (probes == 2) throw java.io.IOException("offline")
                             if (probes == 3) throw app.autplay.application.server.ServerFeatureHttpException.from(503, null)
+                            if (probes == 4) throw app.autplay.application.server.ServerFeatureHttpException.from(401, null)
+                            if (probes == 5) throw app.autplay.application.server.ServerFeatureHttpException.from(403, null)
+                            if (probes == 6) throw javax.net.ssl.SSLHandshakeException("fixture")
                         }) else null)
                 }
             }
         }
         fun label(res: Int) = compose.onNodeWithText(context.getString(res))
+        val server = compose.onNodeWithText(context.getString(app.autplay.R.string.profile_server_named, "Test server"))
+        val stream = compose.onNodeWithText(context.getString(app.autplay.R.string.server_change_stream, settings.streamBaseUrl))
+        val details = label(app.autplay.R.string.account_sync_details)
         label(app.autplay.R.string.settings_account_devices).performClick()
+        server.assertDoesNotExist()
+        stream.assertDoesNotExist()
+        details.assertDoesNotExist()
         label(app.autplay.R.string.settings_developer_refresh).assertDoesNotExist()
         compose.runOnIdle { assertEquals(UiDestination.SettingsAccount, page); bound.value = true }
+        server.performScrollTo().assertIsDisplayed()
+        stream.performScrollTo().assertIsDisplayed()
+        val completed = compose.onNodeWithText(context.getString(
+            app.autplay.R.string.sync_last_success,
+            java.text.DateFormat.getDateTimeInstance().format(java.util.Date(1_000L)),
+        ))
+        completed.performScrollTo().assertIsDisplayed()
         label(app.autplay.R.string.server_check_connection).performClick()
         label(app.autplay.R.string.settings_account_reachable).assertIsDisplayed()
         label(app.autplay.R.string.server_check_connection).performClick()
         label(app.autplay.R.string.settings_account_check_network).assertIsDisplayed()
         label(app.autplay.R.string.server_check_connection).performClick()
         label(app.autplay.R.string.settings_account_service_unavailable).assertIsDisplayed()
+        label(app.autplay.R.string.server_check_connection).performClick()
+        label(app.autplay.R.string.settings_account_sign_in_again).assertIsDisplayed()
+        label(app.autplay.R.string.server_check_connection).performClick()
+        label(app.autplay.R.string.account_sync_denied).assertIsDisplayed()
+        label(app.autplay.R.string.server_check_connection).performClick()
+        label(app.autplay.R.string.account_sync_trust_error).assertIsDisplayed()
         label(app.autplay.R.string.nav_server_features).assertDoesNotExist()
-        compose.runOnIdle { assertEquals(3, probes) }
+        completed.performScrollTo().assertIsDisplayed()
+        details.performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(6, probes)
+            assertEquals(UiDestination.SyncStatus, page)
+        }
     }
 
     @Test fun recommendationsExpandInPlaceAndRespectAvailableActions() {
@@ -214,7 +249,42 @@ class SettingsNavigationTest {
         compose.onNodeWithTag("settings-row-settings-diagnostics").performScrollTo().assertIsDisplayed()
     }
 
-    @Test fun profileAndSixSectionsNavigateAndLocalAudioActionIsDirect() {
+    @Test fun storageConfirmsOnceReportsActualResultAndSupportsLargeText() {
+        val before = StorageUsage(4000, 100, 200, 300, 0, 1000, 0, 200, 10, 0)
+        val finished = CompletableDeferred<StorageResult>()
+        var clears = 0
+        compose.setContent {
+            AutPlayTheme {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                    Column(Modifier.width(320.dp).verticalScroll(rememberScrollState())) {
+                        StoragePage { clear ->
+                            if (!clear) StorageResult(before) else {
+                                clears++
+                                finished.await()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val clear = compose.onNodeWithTag("storage-clear")
+        clear.performScrollTo().assertIsEnabled().performClick()
+        compose.onNodeWithTag("storage-cancel").performClick()
+        compose.runOnIdle { assertEquals(0, clears) }
+        clear.performClick()
+        compose.onNodeWithTag("storage-confirm").performClick()
+        clear.assertIsNotEnabled()
+        compose.onNodeWithTag("storage-refresh").assertIsNotEnabled()
+        compose.runOnIdle {
+            assertEquals(1, clears)
+            finished.complete(StorageResult(before.copy(streams = 0, covers = 0), freed = 210L))
+        }
+        compose.onNodeWithTag("storage-status").performScrollTo().assertIsDisplayed()
+        clear.assertIsNotEnabled()
+        compose.onNodeWithTag("storage-refresh").assertIsEnabled()
+    }
+
+    @Test fun profileAndSevenSectionsNavigateAndLocalAudioActionIsDirect() {
         val page = mutableStateOf<UiDestination>(UiDestination.Settings)
         var audioRequests = 0
         compose.setContent {
@@ -228,7 +298,8 @@ class SettingsNavigationTest {
         compose.onNodeWithTag("settings-row-settings-downloads").assertDoesNotExist()
         compose.onNodeWithTag("settings-row-profile").performClick()
         compose.runOnIdle { assertEquals(UiDestination.Profile, page.value) }
-        assertEquals(6, UiDestination.settingsNavigation.size)
+        assertEquals(7, UiDestination.settingsNavigation.size)
+        assertEquals(UiDestination.SettingsStorage, UiDestination.fromRoute("settings-storage"))
         UiDestination.settingsNavigation.forEach { destination ->
             compose.runOnIdle { page.value = UiDestination.Settings }
             compose.onNodeWithTag("settings-row-${destination.route}").performScrollTo().performClick()

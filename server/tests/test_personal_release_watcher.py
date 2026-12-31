@@ -10,8 +10,10 @@ from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
+import httpx2
 import pytest
 from autplay.adapters.postgresql.personal_release_queue import PersonalReleaseQueue
+from autplay.adapters.release_source_http import PublicReleaseHttp, ReleaseSourceError
 from autplay.application.acquisition_control import AcquisitionControlService, CatalogueAgentStatus
 from autplay.application.job_worker import JobResourceWait
 from autplay.application.personal_release_audience import ReleaseAudienceMember
@@ -32,6 +34,8 @@ from autplay.application.shared_acquisition import (
 )
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.jobs import JobLease, LeaseFence, RetryableJobError, TerminalJobError
+from autplay.ports.track_metadata import MetadataProviderError
+from sqlalchemy.exc import SQLAlchemyError
 
 NOW = datetime(2026, 12, 29, 11, 5, tzinfo=UTC)
 OWNER = uuid4()
@@ -380,8 +384,6 @@ def test_worker_rechecks_owner_rights_audience_vault_and_receipt(tmp_path: Path,
 def test_bridge_refreshes_d01_then_hands_only_verified_metadata_to_queue(
     transport: Mock, tmp_path: Path, condition: str
 ) -> None:
-    from autplay.adapters.release_source_http import ReleaseSourceError
-
     watcher, queue, _ = make_watcher(tmp_path)
     queue.cache.saved.return_value = None
     queue.cache.update.side_effect = lambda key, refresh, **kw: refresh(None)
@@ -408,6 +410,7 @@ def test_bridge_refreshes_d01_then_hands_only_verified_metadata_to_queue(
     report = json.loads(watcher.report.read_text())
     if condition == "offline":
         assert report["errors"] == 1
+        assert report["error_codes"] == {"network_unavailable": 1}
         assert report["next_scan_at"] == (NOW + timedelta(minutes=15)).isoformat()
     if condition == "published":
         [selected] = queue.enqueue.call_args.args[0]
@@ -417,6 +420,171 @@ def test_bridge_refreshes_d01_then_hands_only_verified_metadata_to_queue(
         assert watcher.catalog.index.supplement.call_count == 1
     else:
         queue.enqueue.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_http_response_is_counted_once_and_host_cooldowns_separately(
+    tmp_path: Path, status: int
+) -> None:
+    watcher, queue, _ = make_watcher(tmp_path)
+    queue.audience.return_value = tuple(
+        ReleaseAudienceMember(uuid4(), uuid4(), NOW, False) for _ in range(3)
+    )
+    queue.cache.saved.return_value = None
+    stop = Mock(spec_set=Event)
+    stop.is_set.return_value = stop.wait.return_value = False
+    handle = Mock(return_value=httpx2.Response(status, headers={"Retry-After": "90"}))
+    client = PublicReleaseHttp(
+        client=httpx2.Client(transport=httpx2.MockTransport(handle)),
+        clock=lambda: 0.0,
+        sleep=lambda _: None,
+    )
+    with patch(
+        "autplay.application.personal_release_watcher.PublicReleaseHttp", return_value=client
+    ):
+        assert watcher.scan(stop) == 0
+    handle.assert_called_once()
+    report = json.loads(watcher.report.read_text())
+    assert report["error_codes"] == {f"http_{status}": 1, f"host_cooldown_{status}": 2}
+    assert report["errors"] == 3 and report["checked"] == 0
+    assert report["next_scan_at"] == (NOW + timedelta(minutes=15)).isoformat()
+    queue.enqueue.assert_not_called()
+
+
+@patch("autplay.application.personal_release_watcher.PublicReleaseHttp")
+def test_artist_cooldown_never_calls_transport(transport: Mock, tmp_path: Path) -> None:
+    watcher, queue, _ = make_watcher(tmp_path)
+    retry = NOW + timedelta(minutes=1)
+    queue.cache.saved.return_value = ({"retry_at": retry.isoformat()}, NOW)
+    assert watcher.scan(Event()) == 0
+    transport.return_value.json.assert_not_called()
+    assert json.loads(watcher.report.read_text())["error_codes"] == {
+        "personal_catalogue_cooldown": 1
+    }
+
+
+@patch("autplay.application.personal_release_watcher.PublicReleaseHttp")
+def test_cooldown_expires_during_scan_without_moving_schedule(
+    transport: Mock, tmp_path: Path
+) -> None:
+    watcher, queue, _ = make_watcher(tmp_path)
+    queue.audience.return_value = (MEMBER, ReleaseAudienceMember(uuid4(), uuid4(), NOW, False))
+    retry = NOW + timedelta(seconds=5)
+    queue.cache.saved.return_value = ({"retry_at": retry.isoformat()}, NOW)
+    stop = Mock(spec_set=Event)
+    stop.is_set.return_value = False
+    clock = [NOW]
+    watcher.clock = lambda: clock[0]
+
+    def wait(_: float) -> bool:
+        clock[0] += timedelta(seconds=3)
+        return False
+
+    stop.wait.side_effect = wait
+    transport.return_value.json.side_effect = ReleaseSourceError("network_unavailable")
+    assert watcher.scan(stop) == 0
+    transport.return_value.json.assert_called_once()
+    report = json.loads(watcher.report.read_text())
+    assert report["error_codes"] == {"personal_catalogue_cooldown": 1, "network_unavailable": 1}
+    assert report["scanned_at"] == NOW.isoformat()
+    assert report["next_scan_at"] == (NOW + timedelta(minutes=15)).isoformat()
+    queue.enqueue.assert_not_called()
+
+
+@patch("autplay.application.personal_release_watcher.PublicReleaseHttp")
+def test_report_never_serializes_untrusted_codes_or_details(
+    transport: Mock, tmp_path: Path
+) -> None:
+    watcher, queue, _ = make_watcher(tmp_path)
+    secret = f"https://catalogue.invalid/{MEMBER.artist_mbid}?key=private"
+    outcomes = [
+        MetadataProviderError(secret),
+        MetadataProviderError("metadata_response_invalid"),
+        ReleaseSourceError(secret),
+        SQLAlchemyError(secret),
+        OSError(secret),
+        KeyError(secret),
+        TypeError(secret),
+        ValueError(secret),
+        None,
+    ]
+    watcher.catalog = Mock()
+    watcher.catalog.check.side_effect = outcomes
+    queue.audience.return_value = (MEMBER,) * len(outcomes)
+    stop = Mock(spec_set=Event)
+    stop.is_set.return_value = stop.wait.return_value = False
+    assert watcher.scan(stop) == 0
+    raw = watcher.report.read_text()
+    assert len(raw) < 4096 and "private" not in raw and str(MEMBER.artist_mbid) not in raw
+    report = json.loads(raw)
+    assert report["error_codes"] == {
+        "metadata_error": 1,
+        "metadata_response_invalid": 1,
+        "source_error": 1,
+        "database_error": 1,
+        "io_error": 1,
+        "invalid_data": 3,
+    }
+    assert report["errors"] == sum(report["error_codes"].values()) == 8
+    assert report["checked"] == 1 and report["next_scan_at"] == (NOW + INTERVAL).isoformat()
+    assert "weekly_error" not in report
+    transport.return_value.close.assert_called_once()
+
+
+@patch("autplay.application.personal_release_watcher.PublicReleaseHttp")
+@patch("autplay.application.personal_release_watcher.cache_weekly_releases")
+@pytest.mark.parametrize("outcome", ["weekly", "offline", "stopped"])
+def test_metadata_scan_uses_configured_route_and_never_queues_weekly_cards(
+    fallback: Mock, transport: Mock, tmp_path: Path, outcome: str
+) -> None:
+    watcher, queue, agent = make_watcher(tmp_path)
+    watcher.agent = None
+    watcher.catalog = Mock()
+    stop = Event()
+    if outcome == "stopped":
+        watcher.catalog.check.side_effect = lambda *_: stop.set()
+    elif outcome == "weekly":
+        watcher.catalog.check.side_effect = ReleaseSourceError("temporarily_unavailable")
+        fallback.return_value = 2
+    else:
+        fallback.side_effect = ReleaseSourceError("network_unavailable")
+    assert watcher.scan(stop) == (None if outcome == "stopped" else 0)
+    assert transport.call_args.kwargs["use_metadata_proxy"] is True
+    transport.return_value.close.assert_called_once()
+    queue.enqueue.assert_not_called()
+    agent.available.assert_not_called()
+    assert watcher.catalog.check.call_args.args[3] is None
+    if outcome == "stopped":
+        fallback.assert_not_called()
+        assert not watcher.report.exists()
+        return
+    fallback.assert_called_once_with(queue.cache, transport.return_value, (MEMBER,), NOW)
+    report = json.loads(watcher.report.read_text())
+    assert report["weekly_cards"] == (2 if outcome == "weekly" else 0)
+    assert report["checked"] == int(outcome == "offline")
+    if outcome == "offline":
+        assert report["weekly_error"] == "network_unavailable"
+        assert report["error_codes"] == {} and report["errors"] == 0
+        assert report["next_scan_at"] == (NOW + INTERVAL).isoformat()
+    else:
+        assert "weekly_error" not in report
+        assert report["error_codes"] == {"http_503": 1}
+    assert report["queued"] == 0 and not report["vault"]
+
+
+@patch("autplay.adapters.release_source_http.httpx2.Client")
+@patch("autplay.adapters.release_source_http.load_api_settings")
+def test_proxy_only_applies_to_the_personal_metadata_client(settings: Mock, client: Mock) -> None:
+    route = "http://catalogue.test:8080"
+    settings.return_value.metadata_proxy.get_secret_value.return_value = route
+    PublicReleaseHttp().close()
+    settings.assert_not_called()
+    assert client.call_args.kwargs["proxy"] is None
+    PublicReleaseHttp(use_metadata_proxy=True).close()
+    settings.assert_called_once_with()
+    assert client.call_args.kwargs["proxy"] == route
+    assert client.call_args.kwargs["trust_env"] is False
+    assert client.call_args.kwargs["follow_redirects"] is False
 
 
 def test_read_recent_editions_beyond_the_visible_strip() -> None:

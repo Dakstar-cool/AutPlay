@@ -32,6 +32,36 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SonaNetworkTest {
+    @Test fun timingUsesAFixedVocabularyAndNeverLogsTheRequestOrQuery() {
+        fun operation(path: String) = okhttp3.Request.Builder().url("https://example.test/api/v1/$path")
+            .header("Authorization", "Bearer fixture").build().timingOperation()
+        assertEquals("profile", operation("portable-accounts/current?test=ignored"))
+        assertEquals("download", operation("portable-accounts/records?scope=ignored"))
+        assertEquals("pull", operation("sync/pull?current=ignored"))
+        assertEquals(null, operation("account/sessions/ignored"))
+    }
+
+    @Test fun separateSyncAndProfileQueuesReuseTheSameSocketWithoutCarryingCredentials() {
+        val clients = listOf(ServerHttpClients.profile, ServerHttpClients.capabilities,
+            ServerHttpClients.sync, ServerHttpClients.accountData)
+        assertEquals(4, clients.map { it.dispatcher }.distinct().size)
+        assertEquals(listOf(30_000, 20_000, 30_000, 20_000), clients.map { it.callTimeoutMillis })
+        MockWebServer().use { server ->
+            clients.forEachIndexed { index, client ->
+                assertEquals(10_000, client.connectTimeoutMillis)
+                assertEquals(10_000, client.readTimeoutMillis)
+                assertEquals(10_000, client.writeTimeoutMillis)
+                server.enqueue(MockResponse().setBody("ok"))
+                val request = okhttp3.Request.Builder().url(server.url("/api/v1/sync/pull"))
+                if (index == 0) request.header("Authorization", "Bearer fixture")
+                client.withAutPlayRedirectPolicy().newCall(request.build()).execute().use { it.body.string() }
+                val recorded = server.takeRequest()
+                assertEquals(index, recorded.sequenceNumber)
+                if (index > 0) assertEquals(null, recorded.getHeader("Authorization"))
+            }
+        }
+    }
+
     private var persisted: String? = null
     private var minute = 31_000_000L
     private fun queue() = SonaFailureQueue({ persisted }, { persisted = it }, { minute })

@@ -2,9 +2,9 @@
     <string name="self_pairing_add_summary">Показать QR-код и сверить цифры на двух телефонах</string>
     <string name="self_pairing_scan_summary">С экрана телефона, где вы уже вошли в аккаунт</string>
     <string name="profile_device_invite_summary">Вход в ваш аккаунт без сверки кодов</string>
-    <string name="qr_phone_title">Подключение телефона</string>
-    <string name="qr_phone_help">На другом телефоне откройте «Аккаунт и устройства» и выберите «Подключить свой телефон».</string>
-    <string name="qr_server_title">Адрес сервера</string>
+    <string name="qr_phone_title">QR-код другого телефона</string>
+    <string name="qr_phone_help">На первом телефоне откройте «Аккаунт и устройства» и выберите «Подключить свой телефон». Если такого пункта нет, вернитесь и войдите на Sona по паролю.</string>
+    <string name="qr_server_title">QR-код сервера Sona</string>
     <string name="qr_server_help">Наведите камеру на QR-код с адресом сервера от администратора.</string>
     <string name="qr_invite_title">Приглашение в AutPlay</string>
     <string name="qr_invite_help">Сканируйте приглашение от владельца сервера для создания своего аккаунта.</string>

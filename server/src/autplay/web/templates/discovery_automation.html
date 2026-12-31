@@ -1,34 +1,168 @@
 {% extends "base.html" %}
+{% set base = "/admin/discovery/automation" %}
+
+{% macro headers(keys) -%}
+<thead><tr>{% for key in keys %}<th scope="col">{{ t(key) }}</th>{% endfor %}</tr></thead>
+{%- endmacro %}
+
+{% macro integrity(operation_id) -%}
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="operation_id" value="{{ operation_id }}">
+{%- endmacro %}
+
+{% macro state_label(state) -%}
+{% if state in ("QUEUED", "RUNNING", "RETRY_WAIT", "COMPLETED", "CANCELLED") -%}
+  {{ t("job_state_" ~ state|lower) }}
+{%- elif state == "FAILED_TERMINAL" -%}{{ t("job_state_failed") }}
+{%- elif state == "READY" -%}{{ t("ready") }}
+{%- elif state == "UNAVAILABLE" -%}{{ t("status_unavailable") }}
+{%- elif state in ("PARTIAL", "SELECTABLE", "SELECTED", "ALREADY_IN_LIBRARY", "IDENTITY_REVIEW_REQUIRED", "IGNORED", "NOT_REQUESTED", "ACQUIRING", "INGESTING", "MATERIALIZING") -%}
+  {{ t("automation_" ~ state|lower) }}
+{%- else -%}{{ t("status_unknown") }}
+{%- endif %}
+{%- endmacro %}
+
 {% block content %}
-<header class="page-heading"><div><p class="eyebrow">A1C</p><h1>Discovery automation</h1><p>Owner-scoped scheduled release checks. Confirmed provider artist IDs are shown; credentials, raw URLs and payloads are never displayed.</p></div></header>
-{% if notice %}<p class="notice" role="status" aria-live="polite">{{ notice }}</p>{% endif %}
-<section class="panel" aria-labelledby="policy-title">
-  <h2 id="policy-title">Set artist policy</h2>
-  <form method="post" action="/admin/discovery/automation/set-policy" class="auth-form">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <input type="hidden" name="operation_id" value="{{ policy_operation_id }}">
-    <label>Canonical artist ID <input name="canonical_artist_id" required maxlength="36" autocomplete="off"></label>
-    <label>Confirmed provider artist ID <input name="provider_artist_id" required maxlength="20" autocomplete="off"></label>
-    <label>Discovery mode <select name="discovery_mode"><option value="DISABLED">Disabled</option><option value="MANUAL_ONLY">Manual only</option><option value="SCHEDULED">Scheduled</option></select></label>
-    <label>Import mode <select name="import_mode"><option value="REVIEW_REQUIRED">Review required</option><option value="AUTO_IMPORT">Automatic import</option></select></label>
-    <label>Automation enabled <select name="automation_enabled"><option value="false">No</option><option value="true">Yes</option></select></label>
-    <label>Expected revision (optional) <input name="expected_revision" inputmode="numeric" maxlength="10" autocomplete="off"></label>
-    <label>Automatic import confirmation <input name="confirmation_code" maxlength="128" autocomplete="off" placeholder="Required only for AUTO_IMPORT"></label>
-    <p class="notice" role="note">Exact AUTO_IMPORT confirmation: <code>{{ auto_import_confirmation }}</code></p>
-    <button type="submit">Save policy</button>
+<header class="page-heading">
+  <div><h1>{{ t("nav_discovery_automation") }}</h1><p class="page-summary">{{ t("automation_intro") }}</p></div>
+  {% if selected_run_id or editing %}<a class="button secondary" href="{{ base }}?lang={{ locale }}">{{ t("automation_back") }}</a>{% endif %}
+</header>
+{% if notice %}<p class="notice" role="status">{{ t(notice) }}</p>{% endif %}
+{% if run_state %}<p class="notice" role="status">{{ t("automation_check") }} · {{ state_label(run_state) }}</p>{% endif %}
+
+{% if selected_run_id %}
+<section aria-labelledby="candidates-title">
+  <h2 id="candidates-title">{{ t("automation_candidates") }}</h2>
+  {% if candidates %}
+  <div class="table-scroll" tabindex="0" role="region" aria-labelledby="candidates-title">
+    <table>
+      {{ headers(("name", "artist", "album", "automation_released", "status", "automation_download", "action")) }}
+      <tbody>{% for candidate in candidates %}
+        <tr>
+          <td data-label="{{ t('name') }}">{{ candidate.title }}</td>
+          <td data-label="{{ t('artist') }}">{{ candidate.artist }}</td>
+          <td data-label="{{ t('album') }}">{{ candidate.album or "—" }}</td>
+          <td data-label="{{ t('automation_released') }}">{{ format_datetime(candidate.released_at) }}</td>
+          <td data-label="{{ t('status') }}">{{ state_label(candidate.disposition) }}</td>
+          <td data-label="{{ t('automation_download') }}">{{ state_label(candidate.acquisition_state) }}</td>
+          <td data-label="{{ t('action') }}">
+            <div>
+              {% for action, operation_id in candidate_operation_ids[candidate.candidate_id|string].items() %}
+              <form method="post" action="{{ base }}/candidates/{{ action }}?lang={{ locale }}">
+                {{ integrity(operation_id) }}
+                <input type="hidden" name="candidate_id" value="{{ candidate.candidate_id }}">
+                <input type="hidden" name="run_id" value="{{ selected_run_id }}">
+                <button type="submit"{% if action == "ignore" %} class="secondary"{% endif %}>{{ t("automation_" ~ action) }}</button>
+              </form>
+              {% else %}—{% endfor %}
+            </div>
+          </td>
+        </tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% else %}<p class="empty">{{ t("automation_empty_candidates") }}</p>{% endif %}
+</section>
+{% endif %}
+
+<details class="panel queue-details"{% if editing or not policies %} open{% endif %}>
+  <summary>{{ t("automation_editing" if editing else "automation_setup") }}</summary>
+  <form method="post" action="{{ base }}/set-policy?lang={{ locale }}" class="auth-form">
+    {{ integrity(policy_operation_id) }}
+    <input type="hidden" name="automation_enabled" value="from_mode">
+    <input type="hidden" name="expected_revision" value="{{ editing.revision if editing else '' }}">
+    {% if editing %}
+    <input type="hidden" name="canonical_artist_id" value="{{ editing.canonical_artist_id }}">
+    <input type="hidden" name="provider_artist_id" value="{{ editing.provider_artist_id }}">
+    <dl class="facts">
+      <div><dt>{{ t("automation_canonical") }}</dt><dd><code>{{ editing.canonical_artist_id }}</code></dd></div>
+      <div><dt>{{ t("automation_provider") }}</dt><dd>{{ editing.provider_artist_id }}</dd></div>
+    </dl>
+    {% endif %}
+    <div class="section-grid">
+      {% if not editing %}
+      <label>{{ t("automation_canonical") }}
+        <input name="canonical_artist_id" required maxlength="36" autocomplete="off">
+      </label>
+      <label>{{ t("automation_provider") }}
+        <input name="provider_artist_id" required inputmode="numeric" pattern="[0-9]{1,20}" maxlength="20" autocomplete="off">
+      </label>
+      {% endif %}
+      <label>{{ t("automation_mode") }}
+        <select name="discovery_mode">
+          {% for mode in ("DISABLED", "MANUAL_ONLY", "SCHEDULED") %}
+          <option value="{{ mode }}"{% if editing and editing.discovery_mode == mode %} selected{% endif %}>{{ t("automation_" ~ mode|lower) }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>{{ t("automation_import") }}
+        <select name="import_mode">
+          {% for mode in ("REVIEW_REQUIRED", "AUTO_IMPORT") %}
+          <option value="{{ mode }}"{% if editing and editing.import_mode == mode %} selected{% endif %}>{{ t("automation_" ~ mode|lower) }}</option>
+          {% endfor %}
+        </select>
+      </label>
+    </div>
+    <label for="automation-confirm">{{ t("automation_confirm") }}</label>
+    <p class="field-help" id="automation-hint">{{ t("automation_confirm_hint") }}<br><code>{{ auto_import_confirmation }}</code></p>
+    <input id="automation-confirm" name="confirmation_code" maxlength="128" autocomplete="off" aria-describedby="automation-hint">
+    <button type="submit">{{ t("automation_save") }}</button>
   </form>
+</details>
+
+<section aria-labelledby="policies-title">
+  <h2 id="policies-title">{{ t("automation_policies") }}</h2>
+  {% if policies %}
+  <div class="table-scroll" tabindex="0" role="region" aria-labelledby="policies-title">
+    <table>
+      {{ headers(("automation_canonical", "automation_provider", "automation_mode", "automation_import", "automation_revision", "automation_next", "action")) }}
+      <tbody>{% for policy in policies %}
+        <tr>
+          <td data-label="{{ t('automation_canonical') }}"><code>{{ policy.canonical_artist_id }}</code></td>
+          <td data-label="{{ t('automation_provider') }}">{{ policy.provider_artist_id }}</td>
+          <td data-label="{{ t('automation_mode') }}">{{ t("automation_" ~ policy.discovery_mode|lower) }}</td>
+          <td data-label="{{ t('automation_import') }}">{{ t("automation_" ~ policy.import_mode|lower) }}</td>
+          <td data-label="{{ t('automation_revision') }}">{{ format_count(policy.revision) }}</td>
+          <td data-label="{{ t('automation_next') }}">{{ format_datetime(policy.next_eligible_at) }}</td>
+          <td data-label="{{ t('action') }}">
+            <div>
+              <a href="{{ base }}?lang={{ locale }}&amp;edit={{ policy.policy_id }}">{{ t("automation_edit") }}</a>
+              {% if policy.policy_id|string in run_operation_ids %}
+              <form method="post" action="{{ base }}/run-now?lang={{ locale }}">
+                {{ integrity(run_operation_ids[policy.policy_id|string]) }}
+                <input type="hidden" name="policy_id" value="{{ policy.policy_id }}">
+                <button type="submit">{{ t("automation_run") }}</button>
+              </form>
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% else %}<p class="empty">{{ t("automation_none") }}</p>{% endif %}
 </section>
-<section class="panel" aria-labelledby="policies-title">
-  <h2 id="policies-title">Policies</h2>
-  <div class="table-scroll" tabindex="0" role="region" aria-label="Policies"><table><thead><tr><th scope="col">Canonical artist</th><th scope="col">Provider artist</th><th scope="col">Mode</th><th scope="col">Revision</th><th scope="col">Next eligible</th><th scope="col">Action</th></tr></thead><tbody>
-  {% for policy in policies %}<tr><td>{{ policy.canonical_artist_id }}</td><td>{{ policy.provider_artist_id }}</td><td>{{ policy.discovery_mode }} / {{ policy.import_mode }}</td><td>{{ policy.revision }}</td><td>{{ format_datetime(policy.next_eligible_at) }}</td><td><form method="post" action="/admin/discovery/automation/run-now"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ run_operation_ids[policy.policy_id|string] }}"><input type="hidden" name="policy_id" value="{{ policy.policy_id }}"><button type="submit">Run now</button></form></td></tr>{% else %}<tr><td colspan="6">No policies.</td></tr>{% endfor %}
-  </tbody></table></div>
+
+<section aria-labelledby="runs-title">
+  <h2 id="runs-title">{{ t("automation_runs") }}</h2>
+  {% if runs %}
+  <div class="table-scroll" tabindex="0" role="region" aria-labelledby="runs-title">
+    <table>
+      {{ headers(("created", "automation_provider", "status", "automation_observed", "job_selected", "automation_candidates")) }}
+      <tbody>{% for run in runs %}
+        <tr>
+          <td data-label="{{ t('created') }}">{{ format_datetime(run.created_at) }}</td>
+          <td data-label="{{ t('automation_provider') }}">{{ provider_ids.get(run.policy_id, "—") }}</td>
+          <td data-label="{{ t('status') }}">
+            <div>{{ state_label(run.state) }}{% if run.error_code %}<br><code>{{ normalize_run_error_code(run.error_code) }}</code>{% endif %}</div>
+          </td>
+          <td data-label="{{ t('automation_observed') }}">{{ format_count(run.observed_count) }}</td>
+          <td data-label="{{ t('job_selected') }}">{{ format_count(run.selected_count) }}</td>
+          <td data-label="{{ t('automation_candidates') }}"><a href="{{ base }}/runs/{{ run.run_id }}?lang={{ locale }}"{% if run.run_id|string == selected_run_id %} aria-current="page"{% endif %}>{{ t("automation_open") }}</a></td>
+        </tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% else %}<p class="empty">{{ t("automation_empty_runs") }}</p>{% endif %}
 </section>
-<section class="panel" aria-labelledby="runs-title">
-  <h2 id="runs-title">Runs</h2>
-  <div class="table-scroll" tabindex="0" role="region" aria-label="Runs"><table><thead><tr><th scope="col">State</th><th scope="col">Observed</th><th scope="col">Selected</th><th scope="col">Pages</th><th scope="col">Created</th><th scope="col">Candidates</th></tr></thead><tbody>
-  {% for run in runs %}<tr><td>{{ run.state }}</td><td>{{ run.observed_count }}</td><td>{{ run.selected_count }}</td><td>{{ run.page_count }}</td><td>{{ format_datetime(run.created_at) }}</td><td><a href="/admin/discovery/automation/runs/{{ run.run_id }}?lang={{ locale }}">View</a></td></tr>{% else %}<tr><td colspan="6">No runs.</td></tr>{% endfor %}
-  </tbody></table></div>
-</section>
-{% if selected_run_id %}<section class="panel" aria-labelledby="candidates-title"><h2 id="candidates-title">Candidates</h2><div class="table-scroll" tabindex="0" role="region" aria-label="Candidates"><table><thead><tr><th scope="col">Title</th><th scope="col">Artist</th><th scope="col">Album</th><th scope="col">Release date</th><th scope="col">Disposition</th><th scope="col">Acquisition</th><th scope="col">Actions</th></tr></thead><tbody>{% for candidate in candidates %}<tr><td>{{ candidate.title }}</td><td>{{ candidate.artist }}</td><td>{{ candidate.album or "—" }}</td><td>{{ format_datetime(candidate.released_at) }}</td><td>{{ candidate.disposition }}</td><td>{{ candidate.acquisition_state }}</td><td>{% for action in ("select", "retry", "ignore") %}<form method="post" action="/admin/discovery/automation/candidates/{{ action }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ candidate_operation_ids[candidate.candidate_id|string][action] }}"><input type="hidden" name="candidate_id" value="{{ candidate.candidate_id }}"><input type="hidden" name="run_id" value="{{ selected_run_id }}"><button type="submit">{{ action|capitalize }}</button></form>{% endfor %}</td></tr>{% else %}<tr><td colspan="7">No candidates.</td></tr>{% endfor %}</tbody></table></div></section>{% endif %}
 {% endblock %}

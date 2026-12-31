@@ -23,6 +23,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import uvicorn
+from autplay.adapters.filesystem.deletion_ledger import FilesystemDeletionLedger
 from autplay.adapters.postgresql.admin_commands import SqlAlchemyAdminCommandRepository
 from autplay.adapters.postgresql.admin_users import SqlAlchemyAdminUsers
 from autplay.adapters.postgresql.admin_views_runtime import SqlAlchemyAdminViewService
@@ -35,9 +36,13 @@ from autplay.adapters.postgresql.models import (
 from autplay.adapters.postgresql.models.jobs import JobRow
 from autplay.adapters.postgresql.models.library import UserTrackRefRow
 from autplay.adapters.postgresql.models.public_id import PublicIdRegistrationRow
+from autplay.adapters.postgresql.readiness import PostgreSQLReadinessProbe
+from autplay.adapters.postgresql.retained_deletion_reservations import (
+    configure_retained_deletion_reservations,
+)
 from autplay.adapters.postgresql.web_admin_uow import SqlAlchemyWebAdminUnitOfWorkFactory
 from autplay.application.admin_commands import AdminCommandService
-from autplay.application.backup_control import BackupControlService, BackupTarget
+from autplay.application.admin_deletion import AdminDeletionService
 from autplay.application.web_admin import WebAdminService
 from autplay.entrypoints.admin_users_http import create_admin_users_router
 from autplay.entrypoints.admin_web_http import create_admin_web_router
@@ -197,15 +202,16 @@ def test_admin_ssr_browser_qualification_real_postgresql(
         threading.Event().wait(0.02)
         return Response(status_code=503 if fail else 204)
 
+    ledger = FilesystemDeletionLedger(tmp_path / "admin.sqlite3", b"w" * 32, "m6-web")
+    ledger.initialize(coverage_started_at=now - timedelta(days=2))
+    configure_retained_deletion_reservations(sessions, ledger=ledger, evidence_ready=lambda: True)
     commands = AdminCommandService(SqlAlchemyAdminCommandRepository(sessions))
     renderer = AdminTemplateRenderer()
-    backups = BackupControlService(
-        tmp_path / "backup-control", (BackupTarget("usb", "USB", "mounted"),)
-    )
     app.include_router(
         create_admin_users_router(
             web=web,
             directory=SqlAlchemyAdminUsers(sessions),
+            deletion=AdminDeletionService(sessions, ledger),
             commands=commands,
             renderer=renderer,
             origin=base_url,
@@ -220,8 +226,8 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             origin=base_url,
             source_secret=b"m6-browser-qualification-source-secret-long",
             users_enabled=True,
-            backups=backups,
             vault_low_disk_bytes=shutil.disk_usage(tmp_path).total + 1,
+            readiness_check=PostgreSQLReadinessProbe(engine).check,
             metrics=metrics,
         )
     )
@@ -268,7 +274,7 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             backup = page.locator('[data-component="component_backup"]')
             vault = page.locator('[data-component="component_vault"]')
             assert queue.get_by_text("Empty", exact=True).is_visible()
-            assert backup.get_by_text("No successful backup has been reported yet.").is_visible()
+            expect(backup).to_have_count(0)
             assert page.get_by_text("No requests have been recorded in this window.").is_visible()
             assert page.request.get(f"{base_url}/api/v1/test-traffic").status == 204
             metric_clock += 5 * 60
@@ -344,11 +350,6 @@ def test_admin_ssr_browser_qualification_real_postgresql(
                         for _ in range(3)
                     ]
                 )
-            successful_at = now - timedelta(hours=5)
-            (backups.root / "last-success.json").write_text(
-                json.dumps({"schema_version": 1, "completed_at": successful_at.isoformat()}),
-                encoding="utf-8",
-            )
             summary = queue.locator("summary")
             _refresh_health(page, base_url)
             expect(summary).to_have_text("Oldest jobs")
@@ -375,7 +376,7 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             page.clock.resume()
             expect(queue.locator("details")).to_have_attribute("open", "")
             expect(summary).to_be_focused()
-            expect(backup.locator("time")).to_have_attribute("datetime", successful_at.isoformat())
+            expect(backup).to_have_count(0)
             expect(vault.locator(".health-warning")).to_contain_text("below the configured reserve")
             expect(vault).to_have_attribute("data-tone", "warn")
             expect(page.locator("[data-api-errors]")).to_have_text("1")
@@ -389,7 +390,8 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             row.get_by_role("link", name="Remove from queue").click()
             expect(page.locator("main")).to_contain_text("Fixture Artist · Queue Song")
             page.get_by_role("button", name="Remove from queue").click()
-            page.wait_for_url("**/admin/job-queue?lang=en")
+            page.wait_for_url("**/admin/job-queue?lang=en&operation=*")
+            expect(page.locator("main").get_by_role("status")).to_contain_text("have stopped")
             expect(row).to_have_count(0)
             with sessions() as session:
                 cancelled = session.get(JobRow, queued_job)
@@ -399,13 +401,35 @@ def test_admin_ssr_browser_qualification_real_postgresql(
                 )
                 assert recorded is not None and recorded.action == "web.waiting_job_cancelled"
             page.goto(f"{base_url}/admin/?lang=ru")
-            assert backup.get_by_text("Последний успешный бэкап").is_visible()
+            expect(page.locator('a[href^="/admin/recovery"]')).to_have_count(0)
             screenshots.append(_screenshot(page, "desktop-dashboard-ru.png"))
             page.set_viewport_size({"width": 390, "height": 844})
             queue.get_by_text("Старейшие задачи", exact=True).click()
             assert queue.evaluate("(card) => card.offsetWidth === card.parentElement.clientWidth")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             screenshots.append(_screenshot(page, "mobile-dashboard-ru.png"))
+            page.locator('main a[href="/admin/maintenance?lang=ru"]').click()
+            expect(page.locator('[data-check="postgresql"]')).to_have_attribute("data-tone", "good")
+            expect(page.locator('[data-check="disk"]')).to_have_attribute("data-tone", "warn")
+            _assert_semantics(page, require_table=False)
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            with page.expect_download() as downloading:
+                page.locator("[data-maintenance-report]").click()
+            report = downloading.value.path().read_text(encoding="utf-8")
+            checks = json.loads(report)["checks"]
+            assert checks["postgresql"]["code"] == "database_ready"
+            assert checks["disk"]["code"] == "disk_low"
+            assert checks["job_queue"]["counts"]["resource_wait"] == 1
+            for private in (
+                str(user_id),
+                str(example_id),
+                "private queue payload",
+                "Queue Song",
+                "M6 browser qualification",
+                invitation.bearer.decode(),
+                str(tmp_path),
+            ):
+                assert private not in report
             page.set_viewport_size({"width": 1440, "height": 1000})
             page.goto(f"{base_url}/admin/?lang=en")
 
@@ -417,9 +441,10 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             assert theme.get_attribute("aria-pressed") == "true"
             page.get_by_label("Login / ID").fill("@Nightwave")
             page.get_by_role("button", name="Find account").click()
-            page.wait_for_url("**/admin/users?lang=en&q=%40Nightwave")
+            page.wait_for_url("**/admin/users?lang=en&q=%40Nightwave*")
             page.get_by_role("link", name="@nightwave").click()
             assert page.get_by_role("heading", name="@nightwave").is_visible()
+            expect(page.locator(".user-meta")).to_have_css("display", "flex")
             assert page.get_by_role("region", name="Devices").get_by_text("Pixel 9").is_visible()
             assert page.get_by_role("region", name="Sessions").get_by_text("Pixel 9").is_visible()
             assert page.get_by_text("1 / 5", exact=True).is_visible()
@@ -432,6 +457,19 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             screenshots.append(_screenshot(page, "mobile-user-ru.png"))
             page.set_viewport_size({"width": 1440, "height": 1000})
             page.goto(f"{base_url}/admin/users/{example_id}?lang=en")
+            page.get_by_role("link", name="End session", exact=True).click()
+            page.get_by_role("button", name="Confirm change").click()
+            expect(page.get_by_role("link", name="End session", exact=True)).to_have_count(0)
+            page.get_by_role("link", name="Unlink device").click()
+            page.get_by_role("button", name="Confirm change").click()
+            expect(page.get_by_role("link", name="Unlink device")).to_have_count(0)
+            page.get_by_role("link", name="Delete account").click()
+            page.locator("#confirm-label").fill("@nightwave")
+            page.get_by_role("button", name="Schedule deletion").click()
+            expect(page.get_by_role("link", name="Cancel deletion")).to_be_visible()
+            page.get_by_role("link", name="Cancel deletion").click()
+            page.get_by_role("button", name="Cancel deletion").click()
+            expect(page.get_by_role("link", name="Delete account")).to_be_visible()
             page.get_by_role("link", name="Suspend account").click()
             page.get_by_role("button", name="Confirm").click()
             page.wait_for_url(f"{base_url}/admin/users/{example_id}?lang=en")
@@ -487,7 +525,8 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             "keyboard_focus_200_percent_zoom_reduced_motion_light_dark",
             "security_headers_and_secret_non_leakage",
             "owner_user_directory_limits_theme_and_disable_confirmation",
-            "live_backup_vault_and_oldest_queued_job",
+            "live_vault_and_oldest_queued_job",
+            "owner_maintenance_download_without_personal_data",
             "live_api_histograms_and_reversible_account_suspension",
         ]
         (_EVIDENCE / "qualification.json").write_text(

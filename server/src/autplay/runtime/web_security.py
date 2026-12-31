@@ -51,8 +51,9 @@ class WebRequestRejected(ValueError):
 class AdminWebSecurityMiddleware:
     """Apply the accepted browser headers even to framework 404/405/422 responses."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, *, origin: str | None = None) -> None:
         self._app = app
+        self._authority = urlsplit(origin).netloc.encode("ascii") if origin else None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = str(scope.get("path", ""))
@@ -60,6 +61,15 @@ class AdminWebSecurityMiddleware:
             await self._app(scope, receive, send)
             return
         static = path.startswith("/admin/static/")
+        # Bundled public assets are also used by the loopback boot probe.
+        # Forwarded headers never authorize a different browser-facing host.
+        if self._authority is not None and not static:
+            hosts = [v for k, v in scope.get("headers", []) if k.lower() == b"host"]
+            if hosts != [self._authority]:
+                await Response(status_code=421, headers=ADMIN_SECURITY_HEADERS)(
+                    scope, receive, send
+                )
+                return
 
         async def send_secured(message: Message) -> None:
             if message["type"] == "http.response.start":

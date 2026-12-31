@@ -77,7 +77,9 @@ internal fun HomeReleaseSection(
     // The sheet has its own Android window. Format its dates in the same language as Home.
     val locale = LocalConfiguration.current.locales[0]
     val tiles = remember(releases) {
-        releases.filterNot { it.catalogueOnly }.sortedByDescending { it.dateText }
+        releases.filterNot { it.catalogueOnly }.sortedWith(
+            compareBy<HomeReleaseUiItem> { it.artistRank }.thenByDescending { it.dateText },
+        )
     }
     val empty = tiles.isEmpty()
     if (empty && message == null) {

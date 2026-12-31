@@ -49,6 +49,53 @@ class OkHttpSyncTransportRefreshTest {
         }
     }
 
+    @Test fun forbiddenSyncDoesNotRefreshOrInvalidateTheSession() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(403))
+            server.start()
+            val store = MutableCredentialStore(SessionCredentialEnvelopeCodec.encode(
+                SessionCredentialEnvelope("valid-access", "valid-refresh", 0),
+            ))
+            val transport = OkHttpSyncTransport(server.url("/api/v1").toString(), store)
+            assertEquals("SYNC_HTTP_403", runCatching { transport.pull(BINDING, "before") }.exceptionOrNull()?.message)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun bindingRetiredWhileWaitingCannotPublishItsPage() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"next_cursor":"late","has_more":false,"events":[]}"""))
+            server.start()
+            val store = MutableCredentialStore(SessionCredentialEnvelopeCodec.encode(
+                SessionCredentialEnvelope("valid-access", "valid-refresh", 0),
+            ))
+            val transport = OkHttpSyncTransport(server.url("/api/v1").toString(), store,
+                beforeRequest = { check(server.requestCount == 0) { "SYNC_PROFILE_NOT_ACTIVE" } },
+            )
+            assertEquals("SYNC_PROFILE_NOT_ACTIVE", runCatching { transport.pull(BINDING, "before") }.exceptionOrNull()?.message)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun bindingChangeDuringRefreshBlocksTheRejectedRequestReplay() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(401))
+            server.enqueue(MockResponse().setBody("""{"access_token":"fresh-access","refresh_token":"fresh-refresh"}"""))
+            server.enqueue(MockResponse().setBody("""{"next_cursor":"late","has_more":false,"events":[]}"""))
+            server.start()
+            val store = MutableCredentialStore(SessionCredentialEnvelopeCodec.encode(
+                SessionCredentialEnvelope("stale-access", "valid-refresh", 0),
+            ))
+            val transport = OkHttpSyncTransport(server.url("/api/v1").toString(), store,
+                beforeRequest = { check(server.requestCount < 2) { "SYNC_PROFILE_NOT_ACTIVE" } },
+            )
+            assertEquals("SYNC_PROFILE_NOT_ACTIVE", runCatching { transport.pull(BINDING, "before") }.exceptionOrNull()?.message)
+            assertEquals(2, server.requestCount)
+            server.takeRequest()
+            assertEquals("/api/v1/auth/refresh", server.takeRequest().path)
+        }
+    }
+
     @Test fun bindingChangeBlocksNextRequestWithoutReadingCredentialsOrSendingHttp() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody("{\"next_cursor\":\"next\",\"has_more\":false,\"events\":[]}"))

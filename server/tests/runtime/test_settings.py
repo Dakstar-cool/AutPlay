@@ -798,3 +798,90 @@ def test_device_v2_switch_defaults_off_and_uses_the_existing_api_env_prefix() ->
     assert not settings.account_recovery_enabled
     assert not settings.account_deletion_enabled
     assert "device_compatibility_v2_enabled" not in WorkerSettings.model_fields
+
+
+def test_vault_recovery_source_must_be_separate_and_absolute(tmp_path: Path) -> None:
+    root = tmp_path / "current"
+    replica = tmp_path / "snapshot"
+    env = {
+        "AUTPLAY_VAULT_ROOT": str(root),
+        "AUTPLAY_VAULT_REPLICA_ROOT": str(replica),
+        "AUTPLAY_DATABASE_URL": DATABASE_URL,
+    }
+    worker = load_worker_settings(environ=env)
+    api = load_api_settings(
+        environ=env,
+        overrides={
+            "auth_signing_secret": AUTH_SECRET,
+            "public_access_source_hmac_secret": PUBLIC_SOURCE_SECRET,
+        },
+    )
+    assert api.vault_replica_root == worker.vault_replica_root == replica
+    assert str(replica) not in repr(worker)
+    assert not replica.exists()
+    for path in (root, root / "nested", tmp_path, Path("relative"), replica / ".." / "other"):
+        with pytest.raises(SettingsLoadError):
+            load_worker_settings(environ={**env, "AUTPLAY_VAULT_REPLICA_ROOT": str(path)})
+
+
+def _admin_access_settings(**options: object) -> ApiSettings:
+    return load_api_settings(
+        overrides={
+            "database_url": DATABASE_URL,
+            "auth_signing_secret": AUTH_SECRET,
+            "public_access_source_hmac_secret": PUBLIC_SOURCE_SECRET,
+            "admin_web_enabled": True,
+            "admin_passkeys_enabled": True,
+            "admin_web_origin": "https://old.example.test",
+            "profile_api_origin": "https://mobile.example.test",
+            "profile_stream_origin": "https://audio.example.test",
+            "admin_web_source_hmac_secret": "b" * 32,
+            "admin_web_csrf_hmac_secret": "c" * 32,
+            **options,
+        },
+        environ={"AUTPLAY_ADMIN_WEB_NEXT_ORIGIN": "https://admin.example.test"},
+    )
+
+
+def test_staged_domain_never_changes_the_configured_origin() -> None:
+    candidate = _admin_access_settings()
+    assert candidate.admin_web_origin == "https://old.example.test"
+    assert candidate.admin_web_next_origin == "https://admin.example.test"
+    assert _admin_access_settings(admin_web_next_origin="https://old.example.test:8443")
+    with pytest.raises(SettingsLoadError):
+        _admin_access_settings(admin_passkeys_enabled=False)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://old.example.test",
+        "https://mobile.example.test:444",
+        "https://audio.example.test",
+        "https://localhost:0",
+        "http://127.0.0.1:8080",
+        "https://127.0.0.1",
+        "https://[::1]",
+        "https://admin.example.test/",
+        "https://admin.example.test?",
+        "https://admin.example.test#",
+        "https://admin.example.test:443",
+        "https://admin.example.test:0",
+        "https://*.example.test",
+        "https://admin.example.test.",
+        "https://a%2eb.test",
+        "https://a..test",
+        "https://a.test\n",
+        " https://a.test",
+        "HTTPS://a.test",
+        "https://a_test",
+        "https://a.test:08081",
+        "https://\u0430.test",
+        "https://elsewhere@a.test",
+        "https://a.test/admin",
+        "https://a.test,other",
+    ],
+)
+def test_admin_next_origin_rejects_ambiguous_names_and_mobile_hosts(address: str) -> None:
+    with pytest.raises(SettingsLoadError):
+        _admin_access_settings(admin_web_next_origin=address)

@@ -13,6 +13,10 @@ def provider_maintenance_child_launch() -> tuple[list[str], dict[str, str]]:
     return _python_child_launch("autplay.adapters.filesystem.provider_maintenance_child")
 
 
+def vault_integrity_child_launch() -> tuple[list[str], dict[str, str]]:
+    return _python_child_launch("autplay.adapters.filesystem.vault_integrity_child")
+
+
 def vault_inventory_child_launch() -> tuple[list[str], dict[str, str]]:
     return _python_child_launch("autplay.adapters.filesystem.vault_inventory_child")
 

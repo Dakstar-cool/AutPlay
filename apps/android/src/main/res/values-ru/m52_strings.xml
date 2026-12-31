@@ -4,7 +4,6 @@
     <string name="section_collapsed">Свёрнуто</string>
     <string name="profile_friends">Друзья</string>
     <string name="profile_friends_local">Подключите личный сервер, чтобы добавлять друзей и слушать вместе.</string>
-    <string name="profile_account_devices_summary">%1$s · %2$s</string>
     <string name="profile_connect_optional">Личный сервер</string>
     <string name="profile_connect_optional_summary">QR-код или адрес сервера</string>
     <string name="settings_about">О приложении</string>

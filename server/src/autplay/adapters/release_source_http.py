@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Callable, Mapping
@@ -15,6 +16,7 @@ from urllib.parse import urlsplit
 import httpx2
 
 from autplay.domain.web_artwork import release_lookup_url
+from autplay.runtime.settings import load_api_settings
 
 CHART_PAGES = {
     "zvyki": "https://zvyki.com/",
@@ -82,13 +84,21 @@ class PublicReleaseHttp:
         max_requests: int = 500,
         stop: Callable[[], bool] = lambda: False,
         artist_lookup: bool = False,
+        use_metadata_proxy: bool = False,
     ) -> None:
         # Last.fm supplies its key in the query, and request URLs can contain private labels.
         logging.getLogger("httpx2").setLevel(logging.WARNING)
         logging.getLogger("httpcore2").setLevel(logging.WARNING)
         self.artist_lookup = artist_lookup
+        # Only the owner's long-running metadata scan opts into the API
+        # configuration. Charts, provider grants and injected clients stay isolated.
+        route = (
+            load_api_settings().metadata_proxy if use_metadata_proxy and client is None else None
+        )
         self.client = client or httpx2.Client(
             timeout=httpx2.Timeout(4 if artist_lookup else 10),
+            proxy=route.get_secret_value() if route else None,
+            trust_env=route is None,
             follow_redirects=False,
             headers={
                 "User-Agent": "AutPlay/1.0 (https://github.com/Dakstar-cool/AutPlay)",
@@ -99,7 +109,7 @@ class PublicReleaseHttp:
         self.remaining = max_requests
         self.stop = stop
         self.next_at: dict[str, float] = {}
-        self.blocked: dict[str, ReleaseSourceError] = {}
+        self.blocked: dict[str, tuple[float, str]] = {}
         self.cache: dict[str, dict[str, Any]] = {}
 
     def chart(self, source: str) -> str:
@@ -182,7 +192,11 @@ class PublicReleaseHttp:
         if self.stop():
             raise ReleaseSourceError("stopping")
         if host in self.blocked:
-            raise self.blocked[host]
+            until, code = self.blocked[host]
+            remaining = until - self.clock()
+            if remaining > 0:
+                raise ReleaseSourceError(code, retry_after=math.ceil(remaining))
+            del self.blocked[host]
         if self.remaining <= 0:
             raise ReleaseSourceError("request_budget_exhausted")
         self.remaining -= 1
@@ -203,7 +217,7 @@ class PublicReleaseHttp:
                         else "temporarily_unavailable",
                         retry_after=retry_after(response.headers.get("Retry-After")),
                     )
-                    self.blocked[host] = error
+                    self.blocked[host] = (self.clock() + error.retry_after, error.code)
                     raise error
                 if response.status_code != 200:
                     raise ReleaseSourceError("endpoint_unavailable")

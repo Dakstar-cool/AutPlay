@@ -1060,6 +1060,145 @@ class ProfilePairingRuntimeTest {
         REFRESH_TOKEN.copyOf(),
     )
 
+    @Test fun temporaryRotationRefusalCanRecoverWithoutAuthorizingOfflineLogout() = runBlocking {
+        // Expiry triggers prepareSession, a rejected bearer triggers rotateRejectedSession.
+        for (status in listOf(429, 500)) MockWebServer().use { server ->
+            server.start()
+            server.enqueue(MockResponse().setResponseCode(status))
+            val expired = status == 429
+            val binding = M5BindingCheckpoint(BINDING_COMMIT_ID, SERVER_INSTANCE_ID, 1, IDENTITY_THUMBPRINT,
+                KEY_ALIAS, SESSION_ID, SESSION_FAMILY_ID, 0)
+            val fixture = Fixture(
+                port = FakePort(initialCapabilitiesFailure = if (expired) null else "authentication_required"),
+                initialSettings = NonSecretSettings(
+                    activeServerProfileId = PROFILE, activeUserId = USER, deviceId = DEVICE,
+                    serverBaseUrl = server.url("/").toString(), streamBaseUrl = STREAM_ORIGIN,
+                    m5Binding = binding, m5LocalDataDecision = "KEEP_LOCAL",
+                    m5TrustEvidence = M5TrustEvidence(Base64.getEncoder().encodeToString(IDENTITY_SPKI)),
+                ),
+            )
+            val initial = SessionCredentialEnvelope(
+                accessToken = if (expired) "e30.eyJleHAiOjF9.signature" else "rejected",
+                refreshToken = REFRESH_TOKEN.toString(StandardCharsets.US_ASCII),
+                generation = 0, bindingCommitId = BINDING_COMMIT_ID, sessionId = SESSION_ID,
+                sessionFamilyId = SESSION_FAMILY_ID, sessionGeneration = 0,
+            )
+            fixture.credentials.write(PROFILE, SessionCredentialEnvelopeCodec.encode(initial))
+            val runtime = fixture.runtime
+            runtime.recoverAndRefresh()
+            val blocked = runtime.state.value
+            assertEquals(PairingState.Blocked(PairingFailure.SERVER_UNAVAILABLE), blocked.pairing)
+            assertEquals(PairingConnectionFailure.HTTP, blocked.connectionIssue?.failure)
+            assertEquals(status, blocked.connectionIssue?.status)
+            assertNull(blocked.unreachableServerOrigin)
+            assertFalse(runtime.canDeferSignOut(fixture.settings.value))
+            assertNull(runtime.prepareServerChange("https://other.example"))
+            // A worker has now completed the same rotation. Recovery should only read capabilities.
+            fixture.credentials.write(PROFILE, SessionCredentialEnvelopeCodec.encode(initial.copy(
+                accessToken = "renewed", generation = 1, sessionId = SUCCESSOR_SESSION_ID, sessionGeneration = 1,
+            )))
+            fixture.settings.mutate { it.copy(m5Binding = binding.copy(sessionId = SUCCESSOR_SESSION_ID, sessionGeneration = 1)) }
+            runtime.recoverUnavailableBinding(BINDING_COMMIT_ID)
+            assertTrue(runtime.state.value.pairing is PairingState.Connected)
+            assertNull(runtime.state.value.connectionIssue)
+            assertEquals(1, server.requestCount)
+            assertEquals(0, fixture.port.exchangeCalls)
+        }
+    }
+
+    @Test fun rotationCertificateFailureNeverGrantsAnOfflineExitOrATransportRetry() {
+        val error = javax.net.ssl.SSLHandshakeException("fixture")
+        val issue = error.rotationIssue()
+        assertEquals(PairingConnectionFailure.TLS, issue.failure)
+        assertNull(issue.status)
+        assertFalse(error.isServerUnreachable())
+        assertFalse(issue.canRecheckBinding())
+    }
+
+    @Test fun reconnectChecksOnlyTheCurrentBindingAndNeverReplaysTheExchange() = runBlocking {
+        val port = FakePort(initialCapabilitiesFailure = "server_unavailable",
+            capabilityIssue = PairingConnectionIssue(PairingConnectionFailure.TIMEOUT, "probe"))
+        val fixture = Fixture(port)
+        val runtime = fixture.runtime
+        runtime.startDiscovery(API_ORIGIN).join()
+        runtime.confirmTrust()
+        runtime.exchangeInvitation(invitation()).join()
+        runtime.chooseLocalData(review = false).join()
+        assertEquals(PairingState.Blocked(PairingFailure.SERVER_UNAVAILABLE), runtime.state.value.pairing)
+        val bound = fixture.settings.value
+        val commit = requireNotNull(bound.m5Binding).bindingCommitId
+        runtime.recoverUnavailableBinding(OTHER_OPERATION_ID)
+        fixture.settings.update(bound.copy(m5PendingExchangeCheckpoint = pendingFixture().settings.m5PendingExchangeCheckpoint))
+        runtime.recoverUnavailableBinding(commit)
+        fixture.settings.update(bound.copy(activeUserId = UserId(OTHER_OPERATION_ID)))
+        runtime.recoverUnavailableBinding(commit)
+        assertEquals(1, port.capabilityCalls)
+        fixture.settings.update(bound)
+        val release = CompletableDeferred<Unit>()
+        port.capabilitiesGate = release
+        val recovery = async(start = CoroutineStart.UNDISPATCHED) { runtime.recoverUnavailableBinding(commit) }
+        try {
+            assertEquals(2, port.capabilityCalls)
+            assertTrue((runtime.state.value.pairing as PairingState.ExchangingInvitation).recheckingBinding)
+            runtime.cancel()
+            assertEquals(bound.m5Binding, fixture.settings.value.m5Binding)
+            runtime.recoverUnavailableBinding(commit)
+        } finally { release.complete(Unit) }
+        recovery.await()
+        runtime.recoverUnavailableBinding(commit)
+        assertTrue(runtime.state.value.pairing is PairingState.Connected)
+        assertEquals(2, port.capabilityCalls)
+        assertEquals(1, port.exchangeCalls)
+        assertEquals(bound.m5Binding, fixture.settings.value.m5Binding)
+    }
+
+    @Test fun lateCapabilitiesCannotPublishWriteOrRotateForAReplacementBinding() = runBlocking {
+        for (error in listOf(null, "authentication_required", "server_unavailable")) {
+            val release = CompletableDeferred<Unit>()
+            val port = FakePort(initialCapabilitiesFailure = error, capabilitiesGate = release)
+            val fixture = Fixture(port)
+            val runtime = fixture.runtime
+            runtime.startDiscovery(API_ORIGIN).join()
+            runtime.confirmTrust()
+            runtime.exchangeInvitation(invitation()).join()
+            val exchange = runtime.chooseLocalData(review = false)
+            port.capabilitiesStarted.await()
+            val original = fixture.settings.value
+            val before = runtime.state.value
+            val replacement = original.copy(
+                activeUserId = UserId(OTHER_OPERATION_ID),
+                m5Binding = requireNotNull(original.m5Binding).copy(bindingCommitId = OTHER_OPERATION_ID),
+            )
+            fixture.settings.update(replacement)
+            release.complete(Unit)
+            exchange.join()
+            assertEquals(replacement, fixture.settings.value)
+            assertEquals(before, runtime.state.value)
+            assertEquals(1, port.capabilityCalls)
+            assertEquals(0, port.rotateCalls)
+        }
+    }
+
+    @Test fun lateCapabilitiesRespectANewerRevisionSavedDuringTheProbe() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        val port = FakePort(capabilitiesGate = release)
+        val fixture = Fixture(port)
+        val runtime = fixture.runtime
+        runtime.startDiscovery(API_ORIGIN).join()
+        runtime.confirmTrust()
+        runtime.exchangeInvitation(invitation()).join()
+        val exchange = runtime.chooseLocalData(review = false)
+        port.capabilitiesStarted.await()
+        val prior = requireNotNull(fixture.settings.value.m5TrustEvidence).copy(
+            capabilitySignedPayloadB64 = "bmV3ZXI=", capabilityPayloadSha256 = "e".repeat(64), capabilityRevisionHighWater = 2,
+        )
+        fixture.settings.mutate { it.copy(m5TrustEvidence = prior) }
+        release.complete(Unit)
+        exchange.join()
+        assertEquals(PairingState.Blocked(PairingFailure.CAPABILITY_ROLLBACK_DETECTED), runtime.state.value.pairing)
+        assertEquals(prior, fixture.settings.value.m5TrustEvidence)
+    }
+
     @Test fun trustedStartupRecoversFromOneUnavailableCapabilityProbe() = runBlocking {
         val fixture = Fixture()
         fixture.runtime.startDiscovery(API_ORIGIN).join()
@@ -1208,7 +1347,7 @@ class ProfilePairingRuntimeTest {
         val devicesGate: CompletableDeferred<Unit>? = null,
         val capabilityIssue: PairingConnectionIssue? = null,
         private val discoveryGate: CompletableDeferred<Unit>? = null,
-        private val capabilitiesGate: CompletableDeferred<Unit>? = null,
+        var capabilitiesGate: CompletableDeferred<Unit>? = null,
         private val wipeSeedInput: Boolean = false,
         initialCapabilitiesFailure: String? = null,
         private val rotationSession: EnrollmentSession? = null,

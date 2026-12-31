@@ -1,111 +1,46 @@
 {% extends "base.html" %}
 {% from "icons.html" import icon %}
 {% block head %}
-<link rel="stylesheet" href="/admin/static/diagnostics-v1.css?v=1">
-<script src="/admin/static/dashboard-health-v1.js?v=6" defer></script>
+<link rel="stylesheet" href="/admin/static/diagnostics-v1.css?v=2">
+<script src="/admin/static/dashboard-health-v1.js?v=7" defer></script>
 {% endblock %}
 {% block content %}
-<header class="page-heading">
-  <div><h1>{{ t("dashboard_title") }}</h1><p class="page-summary">{{ t("dashboard_intro") }}</p></div>
-  {% if mobile_api_origin|default(none) %}<a class="button secondary" href="/admin/connection-requests?lang={{ locale }}#connection-setup-title">{{ t("connection_setup_title") }}</a>{% endif %}
+<header class="page-heading dashboard-heading">
+  <div>
+    <h1>{{ t("dashboard_title") }}</h1>
+    <p class="page-summary">{{ server_label }} · {{ t('role_' ~ role|lower) if role in ('OWNER', 'ADMIN') else role }}</p>
+  </div>
+  {% if mobile_api_origin|default(none) %}<a class="button secondary" href="/admin/connection-requests?lang={{ locale }}#connection-setup-title">{{ icon("nav_devices") }}{{ t("connection_setup_title") }}</a>{% endif %}
 </header>
-<dl class="identity dashboard-identity"><div><dt>{{ t("server_label") }}</dt><dd>{{ server_label }}</dd></div><div><dt>{{ t("current_account") }}</dt><dd>{{ t('role_' ~ account_label|lower) if account_label in ('OWNER', 'ADMIN') else account_label }}</dd></div><div><dt>{{ t("role") }}</dt><dd>{{ t('role_' ~ role|lower) if role in ('OWNER', 'ADMIN') else role }}</dd></div></dl>
+<div class="dashboard-tools">
+  {% if role == 'OWNER' %}<a href="/admin/maintenance?lang={{ locale }}">{{ icon('nav_maintenance') }}{{ t('nav_maintenance') }}</a>{% endif %}
+  <a href="/admin/audit?lang={{ locale }}">{{ icon('nav_audit') }}{{ t('audit_title') }}</a>
+  {% if diagnostic_alerts is defined %}<a href="/admin/connection-history?lang={{ locale }}">{{ icon('diag_history_title') }}{{ t('diag_history_title') }}</a>{% endif %}
+  <a href="/admin/jobs?lang={{ locale }}">{{ icon('nav_jobs') }}{{ t('nav_jobs') }}</a>
+</div>
 <section class="dashboard-services" aria-labelledby="health-title">
-  <div class="section-heading"><h2 id="health-title">{{ t("server_services") }}</h2><a href="/admin/vault?lang={{ locale }}">{{ t("vault_details") }}</a></div>
-  <p class="notice" role="status" data-health-stale hidden>{{ t('dashboard_refresh_stale') }}</p>
+  <div class="section-heading">
+    <h2 id="health-title">{{ t("server_services") }}</h2>
+    <span class="refresh-time" data-refresh-time hidden>{{ t("dashboard_updated") }} <time></time></span>
+  </div>
+  <p class="notice" role="status" data-health-stale hidden>{{ t('dashboard_refresh_stale') }} <a href="/admin/?lang={{ locale }}">{{ t('vault_refresh') }}</a></p>
   <div class="status-grid" data-health-refresh="/admin/?lang={{ locale }}&amp;fragment=health" data-stale-label="{{ t('worker_no_signal') }}" data-stale-detail="{{ t('worker_refresh_failed') }}">
     {% include "dashboard_health.html" %}
   </div>
 </section>
 {% include 'dashboard_api.html' %}
-<section id="music-operations" aria-labelledby="operations-title">
-  <h2 id="operations-title">{{ t("music_operations") }}</h2>
-  <div class="section-grid">
-    {% if can_normalize|default(false) or name_status|default(none) %}
-    <article class="section-card">
-      <h3>{{ t("normalize_names") }}</h3><p>{{ t("normalize_names_scope") }}</p>
-      {% if name_status %}
-      <p role="status">{{ t("normalization_last_run") }} ·
-        {{ t("status_unavailable" if name_status.state == "UNAVAILABLE" else "job_state_" ~ name_status.state|lower) }}
-        {% if name_status.progress_total is defined and name_status.progress_total is not none %}
-          · {{ name_status.progress_current|default(0, true) }} / {{ name_status.progress_total }}
-        {% endif %}
-      </p>
-      {% if name_status.state in ("QUEUED", "RUNNING", "RETRY_WAIT", "PAUSED") %}
-      <a href="/admin/jobs?lang={{ locale }}&amp;live=1">{{ t("watch_normalization") }}</a>
-      {% endif %}
-      {% endif %}
-      {% if can_normalize %}
-      <form method="post" action="/admin/operations/normalize-names?lang={{ locale }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="operation_id" value="{{ normalize_operation_id }}">
-        <button type="submit"{% if name_status and name_status.state in ("QUEUED", "RUNNING", "RETRY_WAIT", "PAUSED") %} disabled{% endif %}>{{ t("run_normalization") }}</button>
-      </form>
-      {% endif %}
-    </article>
-    {% endif %}
-    {% if can_download|default(false) %}
-    <article class="section-card">
-      <h3>{{ t("download_track_now") }}</h3>
-      <form method="post" action="/admin/acquisition/track?lang={{ locale }}" class="auth-form">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="operation_id" value="{{ download_operation_id }}">
-        <input type="hidden" name="workers" value="2">
-        <input type="hidden" name="yt_dlp_concurrency" value="1">
-        <input type="hidden" name="soundcloud_concurrency" value="1">
-        <label>{{ t("artist") }}<input name="artist" required maxlength="200"></label>
-        <label>{{ t("name") }}<input name="title" required maxlength="200"></label>
-        <button type="submit">{{ t("acquisition_enqueue") }}</button>
-      </form>
-      <ul>
-        <li><a href="/admin/acquisition?lang={{ locale }}#acquisition-upload-title">{{ t("acquisition_upload_title") }}</a></li>
-        <li><a href="/admin/acquisition?lang={{ locale }}#acquisition-group-title">{{ t("acquisition_group_title") }}</a></li>
-        {% if discovery_enabled|default(false) %}<li><a href="/admin/acquisition?lang={{ locale }}#acquisition-lookup-title">{{ t("acquisition_lookup_title") }}</a></li>{% endif %}
-        <li><a href="/admin/acquisition?lang={{ locale }}#acquisition-dashboard-title">{{ t("nav_acquisition") }}</a></li>
-      </ul>
-    </article>
-    {% endif %}
-    <article class="section-card">
-      <h3>{{ t("library_checks") }}</h3>
-      <ul>
-        <li><a href="/admin/jobs?lang={{ locale }}">{{ t("recent_jobs") }}</a></li>
-        <li><a href="/admin/imports?lang={{ locale }}">{{ t("imports_title") }}</a></li>
-        <li><a href="/admin/review?lang={{ locale }}">{{ t("nav_review") }}</a></li>
-        <li><a href="/admin/vault?lang={{ locale }}">{{ t("nav_vault") }}</a></li>
-        {% if can_download|default(false) %}<li><a href="/admin/acquisition?lang={{ locale }}#preservation">{{ t("mpw_scan") }}</a></li>{% endif %}
-      </ul>
-    </article>
-  </div>
-</section>
-<section aria-labelledby="next-action-title">
-  <h2 id="next-action-title">{{ t("next_action_title") }}</h2>
-  <div class="section-grid">
-  {% for section in navigation %}{% if section.children %}
-    <article class="section-card">
-      <div class="section-card-heading">{{ icon(section.label) }}<h3><a href="{{ section.href }}?lang={{ locale }}">{{ t(section.label) }}</a></h3></div>
-      <p>{{ t(section.href.rsplit('/', 1)[-1] ~ '_section_intro') }}</p>
-      <ul>{% for item in section.children %}<li><a href="{{ item.href }}?lang={{ locale }}">{{ t(item.label) }}{{ icon('arrow') }}</a></li>{% endfor %}</ul>
-    </article>
-  {% endif %}{% endfor %}
-  </div>
-</section>
-<div class="dashboard-panels">
-{% if mobile_api_origin is defined and mobile_api_origin %}
-<section class="section-card" aria-labelledby="server-addresses-title">
-  <h2 id="server-addresses-title">{{ t("server_addresses_title") }}</h2>
-  <p>{{ t("server_addresses_hint") }}</p>
+<details class="server-details">
+  <summary>{{ t("dashboard_details") }}</summary>
+  <dl class="facts">{% for item in facts %}<div><dt>{{ t(item.label) }}</dt><dd>{% if item.value is string and item.value.startswith('status_') %}{{ t(item.value) }}{% else %}{{ item.value }}{% endif %}</dd></div>{% endfor %}</dl>
+  {% if mobile_api_origin|default(none) %}
+  <h2>{{ t("server_addresses_title") }}</h2>
+  <p class="page-summary">{{ t("server_addresses_hint") }}</p>
   <dl class="facts">
     <div><dt>{{ t("server_address_web") }}</dt><dd><code>{{ web_origin }}</code></dd></div>
     <div><dt>{{ t("server_address_mobile") }}</dt><dd><code>{{ mobile_api_origin }}</code></dd></div>
   </dl>
-  <a class="button secondary" href="/admin/connection-requests?lang={{ locale }}">{{ t("connection_setup_title") }}</a>
-</section>
-{% endif %}
-<section class="section-card" aria-labelledby="capability-title">
-  <h2 id="capability-title">{{ t("details") }}</h2>
-  <dl class="facts">{% for item in facts %}<div><dt>{{ t(item.label) }}</dt><dd>{% if item.value is string and item.value.startswith('status_') %}{{ t(item.value) }}{% else %}{{ item.value }}{% endif %}</dd></div>{% endfor %}</dl>
-</section>
-</div>
+  {% endif %}
+</details>
 <section class="danger-zone" aria-label="{{ t('sign_out') }}">
   <a class="button secondary" href="{{ logout_current_url }}?lang={{ locale }}">{{ t("sign_out") }}</a>
   <a class="button secondary" href="{{ logout_all_url }}?lang={{ locale }}">{{ t("logout_all") }}</a>

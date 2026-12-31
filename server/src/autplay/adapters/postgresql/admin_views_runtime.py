@@ -58,6 +58,7 @@ class SqlAlchemyAdminViewService:
         limit: int = 100,
         after: str | None = None,
         session_filters: AdminSessionFilters | None = None,
+        audit_search: str = "",
         hide_completed: bool = False,
     ) -> AdminPage:
         with self._sessions() as session:
@@ -67,6 +68,7 @@ class SqlAlchemyAdminViewService:
                 limit=limit,
                 after=after,
                 session_filters=session_filters,
+                audit_search=audit_search,
                 hide_completed=hide_completed,
             )
 

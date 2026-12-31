@@ -276,9 +276,9 @@ def _client(
     return client, web, discovery, imports, bulk
 
 
-def _fields(html: str, action: str) -> dict[str, str]:
+def _fields(html: str, action: str, *, lang: str = "en") -> dict[str, str]:
     match = re.search(
-        rf'<form method="post" action="{re.escape(action)}"[^>]*>(.*?)</form>',
+        rf'<form method="post" action="{re.escape(action)}\?lang={lang}"[^>]*>(.*?)</form>',
         html,
         re.DOTALL,
     )
@@ -320,6 +320,22 @@ def test_authenticated_manual_search_and_acquisition_are_separate() -> None:
     assert status.status_code == 200
     assert "RUNNING" in status.text
     assert "Refresh operation status" in status.text
+
+
+def test_search_and_queue_keep_selected_language_and_mobile_labels() -> None:
+    client, _, _, _, bulk = _client(with_bulk=True)
+    headers = {"Accept-Language": "en", "Origin": "https://admin.test"}
+    page = client.get("/admin/discovery?lang=ru", headers=headers)
+    query = _fields(page.text, "/admin/discovery/search", lang="ru")
+    search = client.post(
+        "/admin/discovery/search?lang=ru", data=query | {"query": "Morning Light"}, headers=headers
+    )
+    assert search.status_code == 200 and '<html lang="ru">' in search.text
+    assert '<td data-label="Исполнитель">' in search.text and "<td>" not in search.text
+    acquire = _fields(search.text, "/admin/discovery/acquire", lang="ru")
+    queued = client.post("/admin/discovery/acquire?lang=ru", data=acquire, headers=headers)
+    assert queued.status_code == 200 and "поставлен в очередь" in queued.text
+    assert f'href="/admin/discovery/operations/{bulk.bulk_operation_id}?lang=ru"' in queued.text
 
 
 def test_provider_disable_prevents_search_and_acquisition_provider_io() -> None:
@@ -410,6 +426,7 @@ def test_txt_upload_is_bounded_authenticated_and_renders_sorted_artist_selection
     assert imports.payloads == [b"Open Artist - Song\n"]
     assert response.text.index("Open Artist") < response.text.index("Another Artist")
     assert 'name="artist" value="Open Artist"' in response.text
+    assert '<td data-label="Artist">' in response.text and "<td>" not in response.text
 
 
 def test_txt_upload_rejects_wrong_extension_before_import() -> None:
@@ -452,6 +469,7 @@ def test_bulk_preview_requeries_owner_collection_and_resolves_provider_ids() -> 
     assert discovery.track_previews == [("20",)]
     assert "Provider identity check" in preview.text
     assert "Popular One" in preview.text and "Popular Two" in preview.text
+    assert '<td data-label="Status">' in preview.text and "<td>" not in preview.text
     assert "Start expansion" in preview.text
     assert str(imports.import_job_id) in preview.text
     assert bulk.previews and bulk.previews[0][0] == imports.import_job_id

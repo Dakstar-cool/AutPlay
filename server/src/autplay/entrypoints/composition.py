@@ -584,6 +584,7 @@ def build_web_admin_service(settings: ApiSettings, engine: Engine) -> WebAdminSe
             sessionmaker(engine, class_=Session, expire_on_commit=False)
         ),
         csrf_secret=secret.get_secret_value().encode("utf-8"),
+        origin=settings.admin_web_origin,
     )
 
 
@@ -600,6 +601,7 @@ def build_web_passkey_service(settings: ApiSettings, engine: Engine) -> WebPassk
         ),
         DuoWebPasskeyVerifier(origin),
         secret.get_secret_value().encode("utf-8"),
+        next_origin=settings.admin_web_next_origin,
     )
 
 

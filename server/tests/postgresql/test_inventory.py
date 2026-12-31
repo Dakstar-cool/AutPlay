@@ -415,6 +415,7 @@ POST_0030_FUNCTIONS = frozenset(
         "protect_upload_cleanup_claim",
         "protect_upload_cleanup_owner",
         "protect_upload_maintenance_target",
+        "protect_vault_integrity_job",
         "queue_ingest_cleanup",
         "verify_dispatch_commit",
     }
@@ -475,6 +476,7 @@ POST_0030_TRIGGERS = frozenset(
         "upload_cleanup_claim_guard",
         "upload_cleanup_owner_guard",
         "upload_maintenance_target_guard",
+        "vault_integrity_job_guard",
         "verify_training_registration",
         "z_training_publication_seal_guard",
     }

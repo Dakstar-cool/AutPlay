@@ -4,7 +4,6 @@
     <string name="section_collapsed">Collapsed</string>
     <string name="profile_friends">Friends</string>
     <string name="profile_friends_local">Connect a personal server to add friends and listen together.</string>
-    <string name="profile_account_devices_summary">%1$s · %2$s</string>
     <string name="profile_connect_optional">Personal server</string>
     <string name="profile_connect_optional_summary">QR code or server address</string>
     <string name="settings_about">About the app</string>

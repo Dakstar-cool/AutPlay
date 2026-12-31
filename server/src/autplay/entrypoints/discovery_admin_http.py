@@ -155,9 +155,7 @@ def create_discovery_admin_router(
         bulk_preview_result: BulkPreviewResult | None = None,
         bulk_start_result: BulkStartResult | None = None,
     ) -> Response:
-        locale = resolve_locale(
-            request.query_params.get("lang"), request.headers.get("accept-language")
-        )
+        locale = _locale(request)
         rows = tuple(
             {
                 "artist": candidate.artist,
@@ -180,7 +178,7 @@ def create_discovery_admin_router(
             "discovery.html",
             locale=locale,
             context={
-                "page_title": "Discovery",
+                "page_title": "Ручной поиск музыки" if locale == "ru" else "Discovery",
                 "authenticated": True,
                 "navigation": navigation(
                     "discovery",
@@ -225,7 +223,9 @@ def create_discovery_admin_router(
         try:
             return web.authenticate_safe_get(request.cookies.get(cookies.session_name, "").encode())
         except WebAdminError:
-            value = apply_admin_security_headers(RedirectResponse("/admin/login", status_code=303))
+            value = apply_admin_security_headers(
+                RedirectResponse(f"/admin/login?lang={_locale(request)}", status_code=303)
+            )
             cookies.clear_session(value)
             return value
 
@@ -521,10 +521,16 @@ def create_discovery_admin_router(
                 request.cookies.get(cookies.session_name, "").encode(), head=True
             )
         except WebAdminError:
-            return apply_admin_security_headers(RedirectResponse("/admin/login", status_code=303))
+            return apply_admin_security_headers(
+                RedirectResponse(f"/admin/login?lang={_locale(request)}", status_code=303)
+            )
         return apply_admin_security_headers(Response(status_code=200))
 
     return router
+
+
+def _locale(request: Request) -> str:
+    return resolve_locale(request.query_params.get("lang"), request.headers.get("accept-language"))
 
 
 def _error(
@@ -534,23 +540,27 @@ def _error(
     status: int,
     cookies: WebCookieProfile,
 ) -> Response:
-    locale = resolve_locale(
-        request.query_params.get("lang"), request.headers.get("accept-language")
-    )
+    locale = _locale(request)
+    title = "Действие недоступно" if locale == "ru" else "Action unavailable"
     content = renderer.render(
         "error.html",
         locale=locale,
         context={
-            "page_title": "Unavailable",
+            "page_title": title,
             "authenticated": False,
             "navigation": (),
             "flash": None,
             "development_mode": not cookies.secure,
-            "language_url": f"{request.url.path}?lang={'ru' if locale == 'en' else 'en'}",
+            "language_url": f"/admin/discovery?lang={'ru' if locale == 'en' else 'en'}",
             "error_code": code,
-            "title": "Unavailable",
-            "message": "This action is unavailable.",
+            "title": title,
+            "message": (
+                "Откройте поиск заново и проверьте данные запроса."
+                if locale == "ru"
+                else "Reopen discovery and check your request."
+            ),
             "retry_url": "/admin/discovery",
+            "retry_label": "nav_discovery",
         },
     )
     return apply_admin_security_headers(HTMLResponse(content, status_code=status))

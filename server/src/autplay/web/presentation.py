@@ -16,6 +16,7 @@ from autplay.domain.admin_views import (
     AdminImportItem,
     AdminInvitationItem,
     AdminJobItem,
+    AdminJobOperation,
     AdminPage,
     AdminReviewItem,
     AdminSessionFilters,
@@ -24,7 +25,6 @@ from autplay.domain.admin_views import (
     AdminVaultStatus,
     AdminWaitingJob,
 )
-from autplay.domain.auth import AccountRole
 from autplay.domain.web_admin import WebActor
 from autplay.runtime.api_diagnostics import REASONS, STAGES
 from autplay.runtime.metrics import ApiMetricPoint
@@ -46,7 +46,8 @@ class NavigationItem:
 
 
 _NAVIGATION: Final = (
-    ("/admin/", "nav_dashboard", "dashboard"),
+    ("/admin/maintenance", "nav_maintenance", "maintenance"),
+    ("/admin/connection-history", "diag_history_title", "connection-history"),
     ("/admin/devices", "nav_devices", "devices"),
     ("/admin/sessions", "nav_sessions", "sessions"),
     ("/admin/invitations", "nav_invitations", "invitations"),
@@ -59,7 +60,6 @@ _NAVIGATION: Final = (
     ("/admin/jobs", "nav_jobs", "jobs"),
     ("/admin/imports", "imports_title", "imports"),
     ("/admin/review", "nav_review", "review"),
-    ("/admin/recovery", "nav_recovery", "recovery"),
     ("/admin/audit", "nav_audit", "audit"),
     ("/admin/discovery", "nav_discovery", "discovery"),
     ("/admin/acquisition", "nav_acquisition", "acquisition"),
@@ -99,7 +99,11 @@ _SECTIONS: Final = (
             "artist-releases",
         ),
     ),
-    ("server", "nav_server", ("quotas", "vault", "sona-collection", "recovery", "audit")),
+    (
+        "server",
+        "nav_server",
+        ("maintenance", "audit", "connection-history", "vault", "quotas", "sona-collection"),
+    ),
 )
 
 
@@ -113,6 +117,10 @@ def navigation(
     passkeys_enabled: bool = False,
     quotas_enabled: bool = False,
     users_enabled: bool = False,
+    history_enabled: bool = False,
+    maintenance_enabled: bool = False,
+    collection_enabled: bool = True,
+    admission_enabled: bool = True,
 ) -> tuple[NavigationItem, ...]:
     """Group existing, permission-checked surfaces without introducing new authority."""
     links = {
@@ -124,6 +132,10 @@ def navigation(
         and (discovery_automation_enabled or candidate != "discovery-automation")
         and (passkeys_enabled or candidate != "passkeys")
         and (quotas_enabled or candidate != "quotas")
+        and (history_enabled or candidate != "connection-history")
+        and (maintenance_enabled or candidate != "maintenance")
+        and (collection_enabled or candidate != "sona-collection")
+        and (admission_enabled or candidate not in {"connection-requests", "trusted-devices"})
     }
     return tuple(
         NavigationItem(
@@ -154,9 +166,6 @@ def dashboard_context(
     actor: WebActor,
     *,
     locale: str,
-    backups_configured: bool = False,
-    backup_at: datetime | None = None,
-    backup_error: bool = False,
     vault_low_disk_bytes: int = 0,
 ) -> dict[str, object]:
     def health(label: str, status: str, detail: str) -> dict[str, object]:
@@ -181,7 +190,6 @@ def dashboard_context(
             "valid_for": None,
             "disk": None,
             "warning": None,
-            "value": None,
             "link_label": None,
         }
 
@@ -217,6 +225,7 @@ def dashboard_context(
         storage = dashboard.vault
         problems = (
             ("vault_missing_replicas", storage.missing_replicas),
+            ("vault_fix_needs_reindex", storage.reindex_required),
             ("vault_corrupt_replicas", storage.corrupt_replicas),
             ("vault_quarantined_replicas", storage.quarantined_replicas),
             ("vault_quarantined", storage.quarantined_objects),
@@ -228,7 +237,7 @@ def dashboard_context(
             for label, count in problems
             if count
         )
-        if storage.unhealthy_replicas and not any(count for _, count in problems[:3]):
+        if storage.unhealthy_replicas and not any(count for _, count in problems[:4]):
             details = (
                 {
                     "label": "vault_unhealthy",
@@ -251,6 +260,7 @@ def dashboard_context(
         vault["warning"] = ("vault_disk_below_reserve", format_bytes(vault_low_disk_bytes, locale))
 
     queue = health("component_job_queue", "UNKNOWN", "dashboard_queue_unavailable")
+    queue.update(link=f"/admin/job-queue?lang={locale}", link_label="queue_open")
     if dashboard.queue is not None:
         waiting = dashboard.queue
         if not waiting.oldest_jobs:
@@ -273,27 +283,8 @@ def dashboard_context(
                 ),
             )
 
-    backups: tuple[dict[str, object], ...] = ()
-    if actor.role is AccountRole.OWNER:
-        backup = health("component_backup", "UNKNOWN", "dashboard_backup_not_configured")
-        if backups_configured:
-            backup.update(link=f"/admin/recovery?lang={locale}", link_label="nav_recovery")
-            if backup_at is not None:
-                backup.update(
-                    status="dashboard_backup_recorded",
-                    tone="good",
-                    detail="dashboard_backup_last_success",
-                    value=format_datetime(backup_at, locale),
-                )
-            elif backup_error:
-                backup.update(status="status_unavailable", detail="dashboard_backup_unavailable")
-            else:
-                backup.update(status="status_unknown", detail="dashboard_backup_no_success")
-        backups = (backup,)
-
     return {
         "server_label": dashboard.label,
-        "account_label": "OWNER" if actor.role.value == "OWNER" else "ADMIN",
         "role": actor.role.value,
         "health": (
             health(
@@ -309,15 +300,10 @@ def dashboard_context(
             worker,
             vault,
             queue,
-            *backups,
         ),
         "facts": (
             {"label": "version", "value": dashboard.build_version},
             {"label": "capability_revision", "value": dashboard.capability_revision},
-            {
-                "label": "recovery_status",
-                "value": "status_healthy" if dashboard.recovery_available else "status_unavailable",
-            },
         ),
         "logout_current_url": f"/admin/confirm/logout-current/{actor.web_session_id}",
         "logout_all_url": f"/admin/confirm/logout-all/{actor.user_id}",
@@ -332,6 +318,7 @@ def job_title_key(kind: str) -> str:
         "music.playlist.artist": "queue_kind_playlist_artist",
         "music.playlist.plan": "queue_kind_playlist_plan",
         "vault.ingest": "queue_kind_vault_ingest",
+        "vault.integrity": "vault_fix_title",
         "library.import": "queue_kind_library_import",
         "audio.standard_analysis": "queue_kind_audio_analysis",
         "discovery.acquire": "queue_kind_music_download",
@@ -490,6 +477,8 @@ def page_context(
     *,
     locale: str,
     session_filters: AdminSessionFilters | None = None,
+    audit_search: str = "",
+    after: str | None = None,
 ) -> dict[str, object]:
     session_filters = session_filters or AdminSessionFilters()
     columns = _columns(surface)
@@ -502,7 +491,22 @@ def page_context(
             current=session_filters.current,
             action=session_filters.action,
         )
+    options: dict[str, object] = {}
+    if surface == "audit":
+        if audit_search:
+            query["q"] = audit_search
+        other = {"lang": "ru" if locale == "en" else "en"}
+        if audit_search:
+            other["q"] = audit_search
+        if after:
+            other["after"] = after
+        options.update(
+            audit_search=audit_search,
+            audit_older=bool(after),
+            language_url=f"/admin/audit?{urlencode(other)}",
+        )
     return {
+        **options,
         "page_title_key": f"{surface}_title",
         "page_intro_key": f"{surface}_intro",
         "notice_key": "no_secret_notice" if surface == "invitations" else None,
@@ -560,6 +564,33 @@ def _session_filter_controls(filters: AdminSessionFilters) -> tuple[dict[str, ob
     )
 
 
+def job_operation_context(operation: AdminJobOperation | None, *, locale: str) -> dict[str, object]:
+    if operation is None:
+        return {"message": "jobs_fix_unknown"}
+    expected = "COMPLETED" if operation.mode == "retry" else "CANCELLED"
+    if len(operation.jobs) != operation.applied:
+        message = "jobs_fix_incomplete"
+    elif all(job.state == expected for job in operation.jobs):
+        message = f"jobs_fix_{operation.mode}_done"
+    elif any(
+        job.state in ("FAILED", "PAUSED")
+        or (job.state in ("COMPLETED", "CANCELLED") and job.state != expected)
+        or job.reason in ("lease", "stalled")
+        for job in operation.jobs
+    ):
+        message = "jobs_fix_attention"
+    else:
+        message = "jobs_fix_pending"
+    return {
+        "message": message,
+        "title": f"jobs_fix_command_{operation.mode}",
+        "accepted": format_datetime(operation.accepted_at, locale, seconds=True),
+        "checked": format_datetime(operation.checked_at, locale, seconds=True),
+        "selected": format_count(operation.selected, locale),
+        "applied": format_count(operation.applied, locale),
+    }
+
+
 def jobs_context(
     page: AdminPage, *, locale: str, live: bool = False, hide_completed: bool = False
 ) -> dict[str, object]:
@@ -575,7 +606,7 @@ def jobs_context(
     summary = (
         {
             "label": "jobs_active",
-            "value": format_count(states.count("RUNNING"), locale),
+            "value": format_count(sum(row["status"] == "active" for row in rows), locale),
             "tone": "active",
         },
         {
@@ -606,7 +637,16 @@ def jobs_context(
     )
     suffix = "&hide=1" if hide_completed else ""
     groups = ("playback", "manual", "automatic", "maintenance", "attention")
-    statuses = ("active", "ready", "deferred", "paused", "failed", "completed", "cancelled")
+    statuses = (
+        "active",
+        "ready",
+        "deferred",
+        "paused",
+        "failed",
+        "completed",
+        "cancelling",
+        "cancelled",
+    )
     return {
         "page_title_key": "jobs_title",
         "page_intro_key": "jobs_intro",
@@ -614,7 +654,8 @@ def jobs_context(
         "summary": summary,
         "groups": [(key, [r for r in rows if r["group"] == key]) for key in groups],
         "counts": [(key, sum(r["status"] == key for r in rows)) for key in statuses],
-        "can_select": any(item.command for item in items) and not live,
+        "can_select": any(item.command in ("retry", "cancel") for item in items) and not live,
+        "has_attention": any(item.group == "attention" for item in items),
         "hide_completed": hide_completed,
         "hide_url": f"/admin/jobs?lang={locale}"
         + ("" if hide_completed else "&hide=1")
@@ -661,6 +702,7 @@ def status_context(value: object, surface: str, *, locale: str) -> dict[str, obj
                 {"label": "vault_replicas", "value": value.available_replicas},
                 {"label": "vault_unhealthy", "value": value.unhealthy_replicas},
                 {"label": "vault_missing_replicas", "value": value.missing_replicas},
+                {"label": "vault_fix_needs_reindex", "value": value.reindex_required},
                 {"label": "vault_corrupt_replicas", "value": value.corrupt_replicas},
                 {"label": "vault_quarantined_replicas", "value": value.quarantined_replicas},
                 {"label": "uploads_open", "value": value.uploads_open},
@@ -757,7 +799,7 @@ def _row(item: object, surface: str, *, locale: str) -> dict[str, object]:
         values = {"state": item.status}
     elif isinstance(item, AdminAuditItem):
         values = {
-            "time": format_datetime(item.occurred_at, locale),
+            "time": format_datetime(item.occurred_at, locale, seconds=True),
             "action": item.action,
             "target": item.target_type,
             "reason": item.reason_code or "—",
@@ -789,6 +831,17 @@ def _duration(seconds: int | None) -> str:
 
 def _job_row(item: AdminJobItem, *, locale: str) -> dict[str, object]:
     state = item.state.upper()
+    guidance = None
+    if item.command == "blocked":
+        guidance = "jobs_fix_blocked"
+    elif state == "RUNNING" and item.reason in ("lease", "stalled"):
+        guidance = f"jobs_fix_{item.reason}"
+    elif item.command == "retry":
+        guidance = (
+            "jobs_fix_timeout" if item.reason in ("timeout", "provider") else "jobs_fix_retry"
+        )
+    elif state == "RETRY_WAIT" and item.reason == "resource":
+        guidance = "jobs_fix_resource"
     tone = {
         "RUNNING": "active",
         "COMPLETED": "good",
@@ -828,6 +881,9 @@ def _job_row(item: AdminJobItem, *, locale: str) -> dict[str, object]:
         "check_at": format_datetime(item.check_at, locale),
         "attempts": item.attempts,
         "reason": item.reason,
+        "guidance": guidance,
+        "worker_signal": item.worker_signal,
+        "short_id": str(item.job_id)[-8:],
         "command": item.command,
         "id": str(item.job_id) if item.command else None,
         "state_key": _job_state_key(state),

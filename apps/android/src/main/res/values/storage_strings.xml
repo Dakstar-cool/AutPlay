@@ -1,0 +1,29 @@
+<resources>
+    <string name="settings_storage">Storage</string>
+    <string name="storage_used">Used on this device</string>
+    <string name="storage_cache_total">Cache · %1$s</string>
+    <string name="storage_scope">Includes AutPlay files for all profiles on this device. Music in your phone’s folders is excluded.</string>
+    <string name="storage_measuring">Measuring file sizes…</string>
+    <string name="storage_clearing">Clearing cache…</string>
+    <string name="storage_error">Could not check storage. Refresh and try again.</string>
+    <string name="storage_partial">Freed %1$s. Some files remain and may be in use by the player.</string>
+    <string name="storage_freed">Freed %1$s</string>
+    <string name="storage_empty">Cache is empty</string>
+    <string name="storage_clear">Clear cache</string>
+    <string name="storage_temporary">Temporary files</string>
+    <string name="storage_streams">Streamed audio</string>
+    <string name="storage_covers">Cover art</string>
+    <string name="storage_portraits">Artist photos</string>
+    <string name="storage_temporary_hint">Browsing and playing music will rebuild the cache. Files in use can be cleared later.</string>
+    <string name="storage_kept">Kept after clearing</string>
+    <string name="storage_music">Downloads and preloaded music</string>
+    <string name="storage_saved_covers">Saved covers and photos</string>
+    <string name="storage_databases">Databases and journals</string>
+    <string name="storage_voice">Voice control</string>
+    <string name="storage_updates">Update installers</string>
+    <string name="storage_apk">App package</string>
+    <string name="storage_other">Other data</string>
+    <string name="storage_kept_hint">Databases contain your library, history, queues and recommendations. File sizes may differ from Android’s storage estimate.</string>
+    <string name="storage_confirm_title">Clear cache?</string>
+    <string name="storage_confirm_body">Free up to %1$s by removing temporary audio, covers and artist photos across all profiles. Downloaded music and its covers will stay available offline.</string>
+</resources>

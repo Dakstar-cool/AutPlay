@@ -232,6 +232,7 @@ data class HomeFeed(
     val recommendationSections: Map<String, List<HomeRecommendationItem>>,
     val recentRelevantReleases: List<RecentRelevantReleaseRow>,
     val releaseArtists: Set<String> = emptySet(),
+    val releaseListeningMs: Map<String, Long> = emptyMap(),
 )
 
 fun interface PresentationFailureInjector {
@@ -385,12 +386,13 @@ class OfflineRecommendationRepository(
         val owner = binding.userId.value
         val totals = if (account.historyAvailable(owner, profile)) account.releaseArtistTotals(owner, nowMs)
             else database.historyDao().releaseArtistTotals(profile, nowMs)
-        val artists = recommendedReleaseArtists(totals)
-        if (artists.isEmpty()) return this
+        val listening = releaseListeningTimes(totals)
+        val artists = recommendedReleaseArtists(listening)
+        if (artists.isEmpty()) return copy(releaseListeningMs = listening)
         val today = java.time.Instant.ofEpochMilli(nowMs).atZone(java.time.ZoneId.systemDefault()).toLocalDate()
         val releases = dao.recentRelevantReleases(profile, binding.userId.value, today.minusDays(6).toString(), today.toString())
             .filter { isWeeklyArtistRelease(it.artist, it.releaseDateText, artists, today) }
-        return copy(recentRelevantReleases = releases, releaseArtists = artists)
+        return copy(recentRelevantReleases = releases, releaseArtists = artists, releaseListeningMs = listening)
     }
 
     /** Immediate local unbinding boundary. Raw journal/library/media rows remain sealed in place. */

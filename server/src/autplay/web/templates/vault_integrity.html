@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% set home = '/admin/vault/integrity?lang=' ~ locale %}
+{% block content %}
+<header class="page-heading">
+  <div>
+    <p class="eyebrow">{{ t('nav_maintenance') }}</p>
+    <h1>{{ t('vault_fix_title') }}</h1>
+    <p class="page-summary">{{ t('vault_fix_intro') }}</p>
+  </div>
+  <a class="button secondary" href="/admin/vault?lang={{ locale }}">{{ t('vault_details') }}</a>
+</header>
+{% if preview %}
+<section class="section-card" aria-labelledby="preview-title" data-vault-preview>
+  <p class="eyebrow">{{ t('vault_fix_preview') }}</p>
+  <h2 id="preview-title">{{ t('vault_fix_' ~ preview|lower) }}</h2>
+  <p>{{ t('vault_fix_' ~ preview|lower ~ '_detail') }}</p>
+  {% if plan %}
+  <dl class="health-metrics">
+    <div><dt>{{ t('vault_fix_total') }}</dt><dd>{{ format_count(plan.total) }}</dd></div>
+    {% if preview=='RESTORE' %}<div><dt>{{ t('vault_fix_space') }}</dt><dd>{{ format_bytes(plan.bytes_required) }}</dd></div>{% endif %}
+  </dl>
+  {% else %}
+  <p>{{ t('vault_fix_current') }} · {{ t('vault_fix_' ~ selected.action|lower) }} · {{ format_datetime(selected.created_at, true) }}</p>
+  {% endif %}
+  {% if reason %}
+  <p class="notice" role="status">{{ t('vault_fix_' ~ reason) }}</p>
+  {% else %}
+  <form method="post" action="{{ home }}" data-vault-command>
+    <input type="hidden" name="operation_id" value="{{ operation_id }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="action" value="{{ preview }}">
+    <input type="hidden" name="revision" value="{{ revision }}">
+    <input type="hidden" name="proof" value="{{ proof }}">
+    <button type="submit"{% if preview=='CANCEL' %} class="danger"{% endif %}>{{ t('vault_fix_confirm_' ~ preview|lower) }}</button>
+    <a hidden data-operation-lookup class="button secondary" href="{{ home }}&amp;operation={{ operation_id }}">{{ t('jobs_fix_lookup') }}</a>
+  </form>
+  {% endif %}
+  <a class="button secondary" href="{{ home }}">{{ t('vault_fix_back') }}</a>
+</section>
+{% else %}
+{% if selected %}
+<section class="section-card" data-vault-result data-state="{{ selected.state }}" aria-labelledby="result-title"
+    {% if selected.active %}data-vault-live="{{ home }}&amp;operation={{ selected.operation_id }}" data-lost="{{ t('vault_fix_lost') }}"{% endif %}>
+  {% include "vault_integrity_result.html" %}
+</section>
+{% elif lookup %}
+<p class="notice" role="status">{{ t("vault_fix_not_found") }}</p>
+<a class="button secondary" href="{{ home }}&amp;operation={{ lookup }}">{{ t('jobs_fix_lookup') }}</a>
+{% endif %}
+{% if not (selected and selected.active) and not (lookup and not selected) %}
+<section aria-labelledby="actions-title">
+  <h2 id="actions-title">{{ t('vault_fix_tools') }}</h2>
+  <div class="section-grid maintenance-checks">
+  {% for action in actions %}
+    <article class="status-card">
+      <div class="status-line"><h3>{{ icon(['diag_history_title','nav_vault','nav_jobs'][loop.index0]) }}{{ t('vault_fix_' ~ action|lower) }}</h3></div>
+      <p>{{ t('vault_fix_' ~ action|lower ~ '_short') }}</p>
+      <a class="health-link" data-plan="{{ action }}" href="{{ home }}&amp;preview={{ action }}">{{ t('vault_fix_plan_' ~ action|lower) }} {{ icon('arrow') }}</a>
+    </article>
+  {% endfor %}
+  </div>
+</section>
+{% endif %}
+{% if recent and not lookup %}
+<section class="section-card"><h2>{{ t('vault_fix_history') }}</h2>{% include 'vault_integrity_history.html' %}</section>
+{% endif %}
+<nav class="vault-period" aria-label="{{ t('vault_related') }}">
+  {% if lookup %}<a href="{{ home }}">{{ t('vault_fix_history') }}</a>{% endif %}
+  <a href="/admin/maintenance?lang={{ locale }}">{{ t('maintenance_report') }}</a>
+  <a href="/admin/audit?lang={{ locale }}&amp;q=web.vault_">{{ t('nav_audit') }}</a>
+</nav>
+{% endif %}
+{% endblock %}

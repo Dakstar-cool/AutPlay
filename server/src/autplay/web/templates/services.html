@@ -1,0 +1,163 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% set home = path ~ '?lang=' ~ locale %}
+{% macro badge(key, tone) %}<span class="pill pill-{{ tone }}">{{ t("svc_" ~ key) }}</span>{% endmacro %}
+{% block content %}
+<header class="page-heading">
+  <div>
+    <p class="eyebrow">{{ t('svc_emergency' if rescue else 'nav_maintenance') }}</p>
+    <h1>{{ t(page_title_key) }}</h1>
+    <p class="page-summary">{{ t('svc_rescue_intro' if rescue else 'svc_intro') }}</p>
+  </div>
+  {% if rescue and close_csrf %}
+  <form method="post" action="{{ path }}/close?lang={{ locale }}">
+    <input type="hidden" name="csrf_token" value="{{ close_csrf }}">
+    <button class="secondary">{{ t("svc_close") }}</button>
+  </form>
+  {% elif not rescue %}<a class="button secondary" href="/admin/maintenance?lang={{ locale }}">{{ t('nav_maintenance') }}</a>{% endif %}
+</header>
+
+{% if problem %}
+<section class="section-card" data-service-error>
+  <h2>{{ t("svc_setup" if problem=='disabled' else 'svc_check_result') }}</h2>
+  <p role="alert">{{ t("svc_rescue_forbidden" if problem=="forbidden" and rescue else "svc_" ~ problem) }}</p>
+  <a class="button secondary" href="{{ home }}{% if lookup %}&amp;operation={{ lookup }}{% endif %}">{{ t("jobs_fix_lookup" if lookup else "refresh_now") }}</a>
+  {% if lookup %}<a class="button secondary" href="{{ home }}">{{ t("svc_recent") }}</a>{% endif %}
+</section>
+{% elif preview %}
+<section class="section-card" data-service-preview>
+  <p class="eyebrow">{{ t("svc_review") }}</p>
+  <h2>{{ t("svc_" ~ preview) }}</h2>
+  {% set kind = preview.split('_')[0] %}
+  {% if kind in ('enable','disable','recover') %}
+    <p>{{ t("svc_note_" ~ kind) }}</p>
+    {% if kind!='disable' %}<p>{{ t("svc_impact_" ~ preview.split('_')[1]) }}</p>{% endif %}
+    {% if kind=='enable' %}<p>{{ t('svc_limits') }}</p>{% endif %}
+  {% else %}<p>{{ t("svc_note_" ~ preview) }}</p>{% endif %}
+  {% if preview=='cleanup' %}
+  <dl class="health-metrics">
+    <div><dt>{{ t("svc_files") }}</dt><dd>{{ format_count(plan.count) }}</dd></div>
+    <div><dt>{{ t("svc_size") }}</dt><dd>{{ format_bytes(plan.size) }}</dd></div>
+    <div><dt>{{ t("svc_age") }}</dt><dd>{{ format_count(plan.oldest) }}</dd></div>
+  </dl>
+  {% elif preview=='restart_worker' %}
+  <p>{{ t("svc_jobs") }} · {{ format_count(overview.jobs) if overview.jobs is not none else '—' }} · {{ t("svc_signal_" ~ overview.heartbeat) }}</p>
+  {% endif %}
+  {% if plan.reason %}
+  <p class="notice" role="status">{{ t("svc_" ~ plan.reason) }}</p>
+  {% else %}
+  <p class="notice">{{ t('svc_expiry' if rescue else 'svc_fresh') }}</p>
+  <form method="post" action="{{ home }}" data-service-command>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="operation_id" value="{{ command.operation }}">
+    <input type="hidden" name="action" value="{{ command.action }}">
+    <input type="hidden" name="revision" value="{{ command.revision }}">
+    <input type="hidden" name="issued" value="{{ issued }}">
+    <input type="hidden" name="proof" value="{{ proof }}">
+    <button type="submit" {% if preview=='cleanup' %}class="danger"{% endif %}>{{ t("svc_confirm_" ~ kind) }}</button>
+    <a hidden class="button secondary" data-operation-lookup href="{{ home }}&amp;operation={{ command.operation }}">{{ t("jobs_fix_lookup") }}</a>
+  </form>
+  {% endif %}
+  <a class="button secondary" href="{{ home }}">{{ t("svc_back") }}</a>
+</section>
+{% else %}
+{% set selected = overview.selected or (overview.recent[0] if overview.recent and overview.recent[0].state=='running' else none) %}
+{% set blocked = overview.recent and overview.recent[0].state=='running' %}
+{% if selected %}
+<section class="section-card" data-service-result data-state="{{ selected.state }}"
+  {% if selected.state=='running' %}data-service-live="{{ home }}&amp;operation={{ selected.operation }}" data-lost="{{ t('svc_lost') }}"{% endif %}>
+  <div class="status-line">
+    <h2>{{ t('svc_' ~ selected.action) }}</h2>
+    {{ badge("result_" ~ selected.state, {"running":"active","failed":"bad","done":"good","unconfirmed":"warn"}[selected.state]) }}
+  </div>
+  <p>{{ format_datetime(date_at(selected.created),true) }} · {{ t("svc_automatic" if selected.automatic else "svc_emergency" if selected.rescue else "nav_maintenance") }}</p>
+  <p role="status" data-service-announcement>{{ t("svc_" ~ selected.reason if selected.reason else "svc_progress" if selected.state=='running' else "svc_enabled" if selected.action.startswith('enable_') else "svc_disabled_auto" if selected.action.startswith('disable_') else "svc_worker_done" if selected.action in ("start_worker","restart_worker","recover_worker") else "svc_done") }}</p>
+  {% if selected.action=="cleanup" and selected.state=="done" %}
+  <dl class="health-metrics">
+    <div><dt>{{ t("svc_removed") }}</dt><dd>{{ format_count(selected.removed) }}</dd></div>
+    <div><dt>{{ t("svc_freed") }}</dt><dd>{{ format_bytes(selected.freed) }}</dd></div>
+    <div><dt>{{ t("vault_fix_skipped") }}</dt><dd>{{ format_count(selected.skipped) }}</dd></div>
+  </dl>
+  {% endif %}
+  <a class="button secondary" href="{{ home }}&amp;operation={{ selected.operation }}">{{ t("refresh_now") }}</a>
+</section>
+{% endif %}
+{% if overview.recovery and not rescue %}
+{% for key,row in overview.recovery.rows.items() if row.active_since or row.paused %}
+<p class="notice" role="status"><a href="#recovery-title">{{ t('svc_name_' ~ key) }} · {{ t('svc_paused') if row.paused else t('svc_cause_' ~ row.cause) }}</a></p>
+{% endfor %}
+{% endif %}
+<section aria-labelledby="services-title">
+  <div class="status-line">
+    <h2 id="services-title">{{ t('svc_state') }}</h2>
+    <a href="{{ home }}">{{ t('refresh_now') }}</a>
+  </div>
+  <div class="section-grid maintenance-checks">
+  {% for key in services %}
+    {% set state = overview.services.get(key,'unknown') %}
+    {% set action = 'restart_worker' if key=='worker' and state!='stopped' and not rescue else 'start_' ~ key %}
+    {% set next = overview.plans.get(action) %}
+    <article class="status-card" data-service="{{ key }}">
+      <div class="status-line"><h3>{{ t('svc_name_' ~ key) }}</h3>
+        {{ badge("state_" ~ state, {"healthy":"good","unhealthy":"bad","starting":"active","blocked":"bad","stopped":"warn","running":"warn"}.get(state,"neutral")) }}</div>
+      <p>{{ t("svc_role_" ~ key) }}</p>
+      {% if key=='worker' %}
+      <p>{{ t("svc_signal_" ~ overview.heartbeat) }}</p>
+      {% if overview.jobs is not none %}<p>{{ t("svc_jobs") }} · {{ format_count(overview.jobs) }}</p>{% endif %}
+      {% endif %}
+      {% if state in ("unknown","unavailable","unhealthy","starting","running","blocked") %}<p class="health-warning">{{ t("svc_hint_" ~ state) }}</p>{% endif %}
+      {% if state=='unhealthy' and overview.recovery and key in overview.recovery.rows and key!='postgres' and not rescue %}
+      <a class="health-link" href="#recovery-{{ key }}">{{ t("svc_auto") }} {{ icon("arrow") }}</a>
+      {% elif next and action in allowed and not blocked and (state=='stopped' or action=='restart_worker' and state in ('healthy','running','unhealthy')) %}
+        {% if next.reason %}<p class="health-warning">{{ t("svc_" ~ next.reason) }}</p>
+        {% else %}<a class="health-link" data-service-plan="{{ action }}" href="{{ home }}&amp;preview={{ action }}">{{ t("svc_" ~ action) }} {{ icon("arrow") }}</a>{% endif %}
+      {% elif state=='stopped' and not next %}<p>{{ t("svc_use_rescue") }}</p>{% endif %}
+    </article>
+  {% endfor %}
+  {% if not rescue and overview.plans.get('cleanup') %}
+    {% set files=overview.plans.cleanup %}
+    <article class="status-card" data-service="cleanup">
+      <div class="status-line"><h3>{{ t('svc_cleanup') }}</h3>{{ badge("measured","neutral") }}</div>
+      <p>{{ t("svc_cache") }}</p>
+      {% if files.reason %}<p>{{ t("svc_" ~ files.reason) }}</p>
+      {% else %}
+      <p>{{ t("svc_files") }} · {{ format_count(files.count) }} · {{ format_bytes(files.size) }}</p>
+      {% if not blocked %}<a class="health-link" data-service-plan="cleanup" href="{{ home }}&amp;preview=cleanup">{{ t('svc_cleanup_plan') }} {{ icon('arrow') }}</a>{% endif %}
+      {% endif %}
+    </article>
+  {% endif %}
+  </div>
+</section>
+{% if overview.recovery and not rescue %}{% include 'service_recovery.html' %}{% endif %}
+{% if overview.recent %}
+<section class="section-card">
+  <h2>{{ t("svc_recent") }}</h2>
+  <ul class="vault-operations">
+  {% for item in overview.recent %}
+    <li><a href="{{ home }}&amp;operation={{ item.operation }}">
+      <span>{% if item.automatic %}{{ t("svc_automatic") }} · {% endif %}<strong>{{ t("svc_" ~ item.action) }}</strong> · {{ format_datetime(date_at(item.created),true) }}</span>
+      <span>{{ t('svc_result_' ~ item.state) }}</span>
+    </a></li>
+  {% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% endif %}
+{% if not preview and problem!='forbidden' %}
+<section class="section-card" aria-labelledby="svc-help">
+  <h2 id="svc-help">{{ t("svc_recovery_help") }}</h2>
+  <ol class="service-steps">
+    <li>{{ t("svc_step_access" if not rescue else "svc_step_backup") }}</li>
+    <li>{{ t("svc_step_db") }}</li>
+    <li>{{ t("svc_step_api") }}</li>
+    <li>{{ t("svc_step_verify") }}</li>
+  </ol>
+  <p>{{ t("svc_boundary") }}</p>
+  {% if not rescue %}<nav class="vault-period" aria-label="{{ t('nav_maintenance') }}">
+    <a href="/admin/jobs?lang={{ locale }}&amp;hide=1">{{ t("nav_jobs") }}</a>
+    <a href="/admin/audit?lang={{ locale }}&amp;q=web.service_">{{ t("nav_audit") }}</a>
+    <a href="/admin/vault/integrity?lang={{ locale }}">{{ t("vault_fix_title") }}</a>
+  </nav>{% endif %}
+</section>
+{% endif %}
+{% endblock %}

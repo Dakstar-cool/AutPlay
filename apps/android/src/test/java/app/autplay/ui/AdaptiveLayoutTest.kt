@@ -25,5 +25,7 @@ class AdaptiveLayoutTest {
             UiDestination.compactNavigation.map(UiDestination::route),
         )
         assertEquals(UiDestination.all.size, UiDestination.all.map(UiDestination::route).toSet().size)
+        assertEquals(UiDestination.SettingsStorage, UiDestination.fromRoute("settings-storage"))
+        assertEquals(true, UiDestination.SettingsStorage.isSettingsDestination)
     }
 }

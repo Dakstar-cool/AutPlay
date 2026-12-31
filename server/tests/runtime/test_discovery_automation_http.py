@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid4
 
+import pytest
 from autplay.application.discovery_automation import (
     AUTO_IMPORT_CONFIRMATION,
     CandidateActionResult,
@@ -60,6 +62,8 @@ class _Automation:
         self.candidate_calls: list[tuple[UUID, UUID, int]] = []
         self.candidate_actions: list[tuple[str, UUID, UUID, UUID]] = []
         self.candidate_id = uuid4()
+        self.disposition = "SELECTABLE"
+        self.acquisition_state = "NOT_REQUESTED"
 
     def policies(self, actor: WebActor, *, limit: int = 100) -> tuple[PolicyView, ...]:
         assert limit == 100
@@ -83,8 +87,8 @@ class _Automation:
                 "Open Artist",
                 None,
                 NOW,
-                "FOUND",
-                "NOT_STARTED",
+                self.disposition,
+                self.acquisition_state,
                 False,
             ),
         )
@@ -144,9 +148,11 @@ def _client() -> tuple[TestClient, _Web, _Automation]:
     return client, web, automation
 
 
-def _fields(html: str, action: str) -> dict[str, str]:
+def _fields(html: str, action: str, locale: str = "en") -> dict[str, str]:
     match = re.search(
-        rf'<form method="post" action="{re.escape(action)}"[^>]*>(.*?)</form>', html, re.DOTALL
+        rf'<form method="post" action="{re.escape(action)}\?lang={locale}"[^>]*>(.*?)</form>',
+        html,
+        re.DOTALL,
     )
     assert match is not None
     return dict(re.findall(r'name="([^"]+)" value="([^"]*)"', match.group(1)))
@@ -202,9 +208,12 @@ def test_policy_run_and_candidate_views_are_owner_scoped_and_redacted() -> None:
 
 def test_candidate_actions_are_explicit_owner_scoped_and_csrf_protected() -> None:
     client, web, automation = _client()
-    detail = client.get(f"/admin/discovery/automation/runs/{automation.run.run_id}")
 
     for action in ("select", "retry", "ignore"):
+        automation.acquisition_state = "FAILED_TERMINAL" if action == "retry" else "NOT_REQUESTED"
+        detail = client.get(f"/admin/discovery/automation/runs/{automation.run.run_id}")
+        assert ("/candidates/retry?" in detail.text) == (action == "retry")
+        assert ("/candidates/select?" in detail.text) == (action != "retry")
         form = _fields(detail.text, f"/admin/discovery/automation/candidates/{action}")
         response = client.post(
             f"/admin/discovery/automation/candidates/{action}",
@@ -212,7 +221,6 @@ def test_candidate_actions_are_explicit_owner_scoped_and_csrf_protected() -> Non
             headers={"Origin": "https://admin.test"},
         )
         assert response.status_code == 200
-        detail = response
 
     assert [item[0] for item in automation.candidate_actions] == ["select", "retry", "ignore"]
     assert all(
@@ -226,6 +234,51 @@ def test_candidate_actions_are_explicit_owner_scoped_and_csrf_protected() -> Non
         headers={"Origin": "https://admin.test"},
     )
     assert invalid.status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("mode", "enabled"), [("DISABLED", False), ("MANUAL_ONLY", False), ("SCHEDULED", True)]
+)
+def test_policy_edit_preserves_language_revision_and_derives_automation(
+    mode: str, enabled: bool
+) -> None:
+    client, _, automation = _client()
+    base = "/admin/discovery/automation"
+    policy = automation.policy
+    page = client.get(f"{base}?lang=ru&edit={policy.policy_id}")
+    assert page.status_code == 200 and "Изменить настройки исполнителя" in page.text
+    assert f"?lang=en&amp;edit={policy.policy_id}" in page.text
+    assert "A1C" not in page.text and "Discovery automation" not in page.text
+    assert '<select name="automation_enabled"' not in page.text
+    form = _fields(page.text, f"{base}/set-policy", "ru")
+    assert form["canonical_artist_id"] == str(policy.canonical_artist_id)
+    assert form["provider_artist_id"] == policy.provider_artist_id
+    assert form["expected_revision"] == str(policy.revision)
+    assert form["automation_enabled"] == "from_mode"
+    form.update(discovery_mode=mode, import_mode="REVIEW_REQUIRED", confirmation_code="")
+    origin = {"Origin": "https://admin.test"}
+    response = client.post(f"{base}/set-policy?lang=ru", data=form, headers=origin)
+    assert response.status_code == 200 and "Настройки исполнителя сохранены" in response.text
+    assert automation.commands[0][1].automation_enabled is enabled
+    assert automation.commands[0][1].expected_revision == policy.revision
+    assert client.get(f"{base}?lang=ru&edit={uuid4()}").status_code == 404
+
+
+def test_automation_hides_ineligible_actions_and_keeps_run_when_switching_language() -> None:
+    client, _, automation = _client()
+    automation.policy = replace(automation.policy, next_eligible_at=NOW + timedelta(hours=5))
+    automation.acquisition_state = "QUEUED"
+    automation.run = replace(automation.run, state="RETRY_WAIT", error_code="provider_timeout")
+    url = f"/admin/discovery/automation/runs/{automation.run.run_id}"
+    page = client.get(url + "?lang=ru")
+    assert page.status_code == 200
+    assert f'href="{url}?lang=en"' in page.text
+    assert "Ожидает повтора" in page.text and "provider_timeout" in page.text
+    assert "Проверить сейчас" not in page.text and "/candidates/" not in page.text
+    assert 'data-label="Загрузка"' in page.text and "очереди" in page.text
+    automation.acquisition_state = "NOT_REQUESTED"
+    automation.disposition = "IGNORED"
+    assert "/candidates/" not in client.get(url).text
 
 
 def test_mutations_require_exact_origin_csrf_and_exact_auto_import_confirmation() -> None:
@@ -251,9 +304,22 @@ def test_mutations_require_exact_origin_csrf_and_exact_auto_import_confirmation(
     )
     assert wrong_origin.status_code == 403 and automation.commands == []
 
-    rejected_confirmation = client.post(
-        "/admin/discovery/automation/set-policy",
-        data=form,
-        headers={"Origin": "https://admin.test"},
-    )
-    assert rejected_confirmation.status_code == 403 and automation.commands == []
+    for flag in ("true", "from_mode"):
+        rejected_confirmation = client.post(
+            "/admin/discovery/automation/set-policy",
+            data={**form, "automation_enabled": flag},
+            headers={"Origin": "https://admin.test"},
+        )
+        assert rejected_confirmation.status_code == 403 and automation.commands == []
+
+    for flag in ("false", "invalid"):
+        response = client.post(
+            "/admin/discovery/automation/set-policy",
+            data={
+                **form,
+                "automation_enabled": flag,
+                "confirmation_code": AUTO_IMPORT_CONFIRMATION,
+            },
+            headers={"Origin": "https://admin.test"},
+        )
+        assert response.status_code == 403 and automation.commands == []

@@ -26,7 +26,7 @@ def test_complete_table_and_column_inventory() -> None:
     assert set(metadata.tables) == set(EXPECTED_TABLE_KEYS)
     assert len(metadata.tables) == 205
     assert sum(len(table.columns) for table in metadata.tables.values()) == EXPECTED_COLUMN_COUNT
-    assert EXPECTED_COLUMN_COUNT == 2224
+    assert EXPECTED_COLUMN_COUNT == 2227
     assert {
         key: len(table.columns) for key, table in metadata.tables.items()
     } == EXPECTED_TABLE_COLUMN_COUNTS
@@ -118,5 +118,5 @@ def test_complete_mapping_definition_fingerprint() -> None:
     )
     fingerprint = hashlib.sha256("\n".join(statements).encode()).hexdigest()
 
-    # 0100 adds diagnostic minute buckets and expiring delivery receipts.
-    assert fingerprint == "716994ce889dc8e039c29966c10600ffe169657b07203e413fdd5f89c8f2f674"
+    # 0103 records the passkey's relying party and last verified browser origin.
+    assert fingerprint == "6e2fd3ffa406e31a3eba393001fd71e435963ba3f1a3ea64682e20d6d11b1c63"

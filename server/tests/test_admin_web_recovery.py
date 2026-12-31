@@ -38,6 +38,10 @@ class _RecoveryService:
         assert session_id == self.session_id
         return True
 
+    def secure_browser_access_local(self, user_id: UUID, operation_id: UUID) -> tuple[int, int]:
+        assert user_id != operation_id
+        return 2, 1
+
     def revoke_all_browser_sessions_local(self, user_id: UUID, operation_id: UUID) -> int:
         del user_id, operation_id
         return 3
@@ -100,3 +104,24 @@ def test_cli_revoke_one_and_all_return_only_terminal_counts() -> None:
         == 0
     )
     assert json.loads(all_out.getvalue()) == {"outcome": "APPLIED", "revoked_count": 3}
+
+
+def test_cli_secure_browser_access_requires_an_operation_and_returns_counts() -> None:
+    service = _RecoveryService()
+    for operation in (str(uuid4()), "invalid"):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        result = run_web_session_recovery(
+            service,
+            ["web-session-secure", "--user-id", str(uuid4()), "--operation-id", operation],
+            stdout=stdout,
+            stderr=stderr,
+        )
+        if operation == "invalid":
+            assert result == 4 and stdout.getvalue() == ""
+        else:
+            assert result == 0 and stderr.getvalue() == ""
+            assert json.loads(stdout.getvalue()) == {
+                "outcome": "APPLIED",
+                "revoked_count": 2,
+                "cancelled_invitations": 1,
+            }

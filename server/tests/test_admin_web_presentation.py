@@ -172,6 +172,30 @@ def test_jobs_page_renders_download_progress_statistics_and_live_refresh() -> No
     assert all(str(item.job_id) not in html for item in items)
 
 
+def test_jobs_only_offer_applicable_commands_and_preserve_queue_link() -> None:
+    now = datetime.now(UTC)
+    retry = AdminJobItem(uuid4(), "library.import", "FAILED", now, 0, 1, command="retry")
+    cancel = AdminJobItem(uuid4(), "library.import", "QUEUED", now, 0, 1, command="cancel")
+    blocked = AdminJobItem(uuid4(), "library.import", "QUEUED", now, 0, 1, command="dependency")
+    renderer = AdminTemplateRenderer()
+
+    def render(*jobs: AdminJobItem, live: bool = False) -> str:
+        context = jobs_context(AdminPage(jobs, None), locale="en", live=live)
+        context.update(csrf_token="test", operation_id=uuid4())
+        return renderer.render("jobs.html", locale="en", context=_base("jobs", "en") | context)
+
+    html = render(retry, blocked)
+    assert 'href="/admin/job-queue?lang=en"' in html
+    assert f'name="pick_{retry.job_id}"' in html and f'name="pick_{blocked.job_id}"' not in html
+    assert 'value="retry"' in html and 'value="cancel"' not in html
+    html = render(cancel)
+    assert 'value="cancel"' in html and 'value="retry"' not in html
+    html = render(cancel, retry)
+    assert 'value="cancel"' in html and 'value="retry"' in html
+    for html in (render(blocked), render(cancel, retry, live=True)):
+        assert "/admin/jobs/selection" not in html and 'name="pick_' not in html
+
+
 def test_dashboard_names_all_bounded_health_components() -> None:
     actor = WebActor(uuid4(), uuid4(), uuid4(), AccountRole.OWNER, 0)
     context = dashboard_context(
@@ -195,7 +219,6 @@ def test_dashboard_names_all_bounded_health_components() -> None:
         "component_worker",
         "component_vault",
         "component_job_queue",
-        "component_backup",
     ]
     html = AdminTemplateRenderer().render(
         "dashboard.html", locale="en", context=_base("dashboard", "en") | context

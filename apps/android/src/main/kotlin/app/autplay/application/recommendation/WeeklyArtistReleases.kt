@@ -8,7 +8,7 @@ import java.time.YearMonth
 import java.time.format.DateTimeParseException
 
 /** Sum actual listening across credits. A recommendation, like or place in the top five is immaterial. */
-internal fun recommendedReleaseArtists(history: List<ArtistListeningTotal>): Set<String> {
+internal fun releaseListeningTimes(history: List<ArtistListeningTotal>): Map<String, Long> {
     val totals = mutableMapOf<String, Long>()
     for (row in history) {
         if (row.listenedMs <= 0) continue
@@ -16,10 +16,16 @@ internal fun recommendedReleaseArtists(history: List<ArtistListeningTotal>): Set
             if (artist.length in 1..500) totals[artist] = (totals[artist] ?: 0L) + row.listenedMs
         }
     }
-    return totals.entries.filter { it.value >= 3_600_000L }
+    return totals
+}
+
+internal fun recommendedReleaseArtists(history: List<ArtistListeningTotal>): Set<String> =
+    recommendedReleaseArtists(releaseListeningTimes(history))
+
+internal fun recommendedReleaseArtists(totals: Map<String, Long>): Set<String> =
+    totals.entries.filter { it.value >= 3_600_000L }
         .sortedWith(compareByDescending<Map.Entry<String, Long>> { it.value }.thenBy { it.key })
         .mapTo(linkedSetOf()) { it.key }
-}
 
 internal enum class ReleasePeriod { Recent, Earlier }
 

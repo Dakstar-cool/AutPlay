@@ -1,5 +1,7 @@
 # AutPlay RC1 observability and failure runbook
 
+See the [Admin Web improvement plan](../development/ADMIN_WEB_PLAN.md) for milestones and acceptance criteria.
+
 ## Current executable surface
 
 API and stream expose `/health/live` and Prometheus `/metrics`; API also exposes dependency-aware
@@ -15,7 +17,168 @@ Labels are bounded. Room/user/device/Recording identifiers, tokens, URLs, paths 
 forbidden as metric labels. Structured logs use sanitized request IDs and the existing recursive
 redaction boundary.
 
+## Owner directory
+
+Open **Users** to search by part of a login or by account UUID. Counts cover
+the whole directory. Select a role and state to narrow the results. Each
+account shows devices and trust, active sessions, effective limits and up to
+eight recent decisions by the signed-in owner. The individual quota link
+appears only for accounts the existing quota policy lets that owner edit.
+
+End a session to require sign-in again. Unlink a device to close its sessions
+and revoke trusted reenrollment. Suspend an account to stop access temporarily.
+Disabling an account also removes its social connections. For full erasure,
+follow [administrative deletion](../design/AutPlay_Account_Deletion_Contract_v1.md#administrative-deletion).
+Check **Pending deletion** for deadlines, including requests made in the app.
+If a deadline has passed, check the CPU worker, outstanding work and holds.
+The worker uses the independent deletion ledger during purge and restore.
+
+## Owner maintenance checks
+
+Open **Maintenance** from **Overview** or **Server**. Both the page at
+`/admin/maintenance` and the JSON download at `/admin/maintenance/report.json`
+require the current OWNER session. Select **Check again** after a change.
+Failures and warnings appear first. Missing observations remain **No data**.
+
+The API check uses the PostgreSQL connection and migration probe, the deletion
+service's in-process readiness flag and, when enabled, a read of overdue catalog
+executions. It does not open the deletion ledger or exercise OS process isolation.
+Use the internal `/health/ready` probe for the active containment check. If the
+database check fails, the page skips the remaining database views. If the API
+or session database is completely offline, use the private operator channel.
+For host installation, start and restart conditions, operation history and
+the temporary console, see [Service control and emergency recovery](ADMIN_WEB_RECOVERY.md).
+Service control is disabled by default. Once installed, the host agent observes
+service health without browser traffic. See [Automatic recovery](ADMIN_WEB_RECOVERY.md#automatic-recovery)
+for confirmed incidents, the manual trial, individual authorizations, attempt
+budgets and the independent host switch.
+
+The job queue covers the server. Replica and disk counters cover the server's
+Vault, while upload counters describe the signed-in owner's uploads. Worker and
+disk measurements have their own observation times. Reviewing these counters
+does not launch a Vault scan, retry a job or restart a service.
+
+**Download JSON report** takes a fresh reading. Its timestamp and counts can
+differ from the open page. The file `sona-diagnostics.json` contains schema
+version 1, UTC timestamps, scope labels, fixed check results and numeric counts.
+The response is marked `no-store`. Keep the downloaded file private and review it
+before sharing. The server does not send the report to third parties.
+
+With connection history enabled, select **7 days** or **30 days**. The report
+includes the exact period and daily error counts, and up to ten groups by
+source, stage, reason, HTTP status and client version. The page links to the
+first three groups. `truncated` indicates more groups. The separate
+`vault_operations` list contains up to five recent operations requested by
+this owner, independent of the error period. It includes action, state, time,
+counters, cancellation status and a fixed error code. A null section means the
+corresponding observation failed. Empty lists mean no matching observations.
+
+### Repairing jobs and uploads
+
+Use **Jobs** to inspect the last attempt and worker signal. Preview the
+selection and check the number of eligible jobs. A retry applies only to
+supported failed jobs under the acting account. An expired lease or missing
+worker signal does not establish that the previous process exited. Wait for
+the worker to reconcile outstanding attempts. Cancellation of running work
+takes effect at a safe point. Recheck the operation and the original issue.
+If the response was lost, follow the operation lookup link before submitting
+another request. A pending receipt is not evidence that the request failed.
+
+For failed uploads, check free space, source access and the original failure
+in **Storage**. When acquisition is available, a track link can prefill a
+source search. Selecting a source requires a separate action. An interrupted
+client upload may require sending the file again from the original device.
+For account or device limits, open **Users** and review the affected account
+before ending a session, unlinking a device or restoring access.
+
+## Vault file recovery
+
+Use **Server → Maintenance → Vault checks and recovery** or the link in
+**Storage**. The route `/admin/vault/integrity` requires OWNER. These actions
+cover the server's shared local Vault. They never accept an arbitrary path,
+shell command, uploaded program or external download URL. They do not restore
+accounts, deleted records, the catalog database or a whole server.
+
+### Prepare a recovery source
+
+1. Deploy matching API and CPU worker code with migration
+   `0103_admin_access` following the [migration procedure](CI_RELEASE.md#admin-web-revision-after-the-original-1112-build).
+   Verify worker health and the primary Vault mount. Preserve an independent
+   copy before any recovery exercise. Use a disposable environment for drills.
+2. Select a trusted snapshot containing the expected version of the files.
+   Extract or mount only its Vault root, read-only, for the CPU worker.
+   Preserve the original immutable file permissions and layout, including
+   `objects/aa/bb/<sha256>` (first and next two hex digits) and the
+   `staging/` directory. The source must be separate from the live root.
+   Never mount the whole server backup into the API.
+3. Set `AUTPLAY_VAULT_REPLICA_ROOT` to an absolute, non-overlapping directory
+   in both API and worker configurations. The API checks configuration only.
+   The worker needs read access to that mount, write access to the primary
+   Vault and enough space above `AUTPLAY_VAULT_LOW_DISK_BYTES`. Leave the
+   setting unset to disable file recovery. Checks and index updates still work.
+   Scheduled server backups remain independent. Selecting a snapshot, mounting
+   it and verifying its provenance are operator tasks outside AdminWeb.
+
+### Run and verify
+
+1. **Check files** previews the registered objects. On confirmation, the CPU
+   worker checks size and SHA-256. It records missing files, marks a proven
+   damaged local copy corrupt and leaves quarantined files isolated. It does
+   not delete files. A read or mount failure stops the pass. Check the mount
+   first if many files appear missing. Preserve damaged files separately for
+   investigation before any manual replacement.
+2. **Restore files** previews the missing candidates and their total size.
+   The worker verifies source bytes, checks space, stages a new file, checks
+   authorization again and publishes without overwriting an existing file.
+   If a source file is absent or mismatched, other eligible files can still
+   be restored. Inspect the counters even on failure. A source mount error,
+   low space or a changed target stops the operation. Correct the cause,
+   check the files again and prepare a fresh plan.
+3. **Update index** verifies eligible bytes again and repairs missing or stale
+   local replica records for known committed objects. A restored file only
+   becomes available through this step. Unknown objects are never imported.
+4. **Check again** and verify that the counts for missing, damaged, unavailable
+   and pending index entries match expectations. Confirm playback from an
+   authorized client during acceptance. Retain the diagnostic report. Unmount
+   the source only after the operation is finished and remove its configuration
+   when no longer needed.
+
+The plan is signed for the owner's session. An outdated plan must be reopened.
+The normal CPU queue tracks progress and the isolated worker holds the durable
+maintenance reservation until exit is confirmed. The operation page refreshes
+while visible. A stop request targets the selected job and keeps completed
+changes. After a lost response use the lookup link or recent history. A fresh
+scan can rediscover files published just before an interruption. If exit is
+unconfirmed, verify process ownership through the operator channel and keep the
+reservation intact. Do not retry by clearing the reservation. A schema downgrade
+refuses unfinished integrity jobs and retained integrity reservations, including
+closed execution evidence. Use the approved recovery procedure for that build.
+
+## Investigating a connection error
+
+Select **Investigate error** from the overview or open a result in connection
+history. The selected reason shows a short check and links to tools enabled for
+the current role. Aggregated reports contain no account identifier. Verify the
+account with the person reporting the issue before changing access. Opening a
+diagnostic link only reads data. Actions retain their own confirmation and audit
+rules. Admin Web accepts no arbitrary commands or executable scripts.
+
 ## Authenticated Web Admin health cards
+
+The dashboard at `/admin/` shows API, PostgreSQL, CPU worker, Vault and the job
+queue. The update time is local to the browser. **Server details** contains the
+build, capability revision and configured addresses. The dashboard does not poll
+the backup agent. Existing backup schedules are independent of this view.
+
+Open **Administrative audit** to search actions you performed and events targeting
+your account. The search matches part of an action code, target type or reason
+code, ignoring case. For example, enter `web.login` to find browser login events.
+It applies before pagination. Use **Latest events** to return to the newest matches.
+Only enter event codes in the search box. The search term appears in the page URL.
+
+Use **Jobs** to inspect progress and open the waiting queue. **Music and transfers**
+contains the track title and artist normalization control. **Music acquisition**
+contains the single-track form when the acquisition agent is configured.
 
 The CPU process publishes its latest observation every five seconds in `jobs.worker_health`
 (migration `0062_cpu_worker_health`). One row per personal server bounds retention. A new reporting
@@ -95,6 +258,9 @@ original status and is counted as interrupted.
 
 The **Connection history** link opens `/admin/connection-history` for OWNER and ADMIN
 sessions. The older `/admin/diagnostics` link still redirects to the audit log.
+Choose **Errors only** to exclude successful requests and sign-in probes from both
+the chart and the table. Select a row's result to inspect matching events for that
+source, stage and version. The dashboard links directly to the last seven days of errors.
 Select the last 7 or 30 days, source, app version, stage and result. Daily totals use
 UTC. Individual timestamps use browser time. Each row groups a source, version,
 stage, reason and status. Totals include all matching rows even when the table

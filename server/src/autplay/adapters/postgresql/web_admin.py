@@ -824,6 +824,72 @@ class SqlAlchemyWebAdminRepository:
         )
         return len(rows)
 
+    def secure_browser_access_local(
+        self, user_id: UUID, operation_id: UUID, now: datetime
+    ) -> tuple[int, int]:
+        # Serialize with invitation issue, both login methods and session rotation.
+        self._lock_instance()
+        self._active_admin_account(user_id, lock=True)
+        action = "web.cli_access_secured"
+        # A local recovery may run with no session at all. The audit primary key
+        # is the receipt, so an exact retry cannot close newly issued access.
+        receipt = self._session.get(AuditEventRow, operation_id)
+        if receipt is not None:
+            data = receipt.metadata_sanitized
+            if (
+                receipt.action != action
+                or receipt.actor_type != "SYSTEM"
+                or receipt.request_id != operation_id
+                or receipt.target_type != "USER_ACCOUNT"
+                or receipt.target_id != user_id
+                or not isinstance(data, dict)
+            ):
+                raise ValueError("operation_conflict")
+            revoked, cancelled = data.get("sessions"), data.get("invitations")
+            if type(revoked) is not int or type(cancelled) is not int:
+                raise ValueError("operation_conflict")
+            return revoked, cancelled
+
+        invitations = self._session.scalars(
+            select(WebSessionInvitationRow)
+            .where(
+                WebSessionInvitationRow.user_id == user_id,
+                WebSessionInvitationRow.consumed_at.is_(None),
+                WebSessionInvitationRow.cancelled_at.is_(None),
+                WebSessionInvitationRow.expires_at > now,
+            )
+            .order_by(WebSessionInvitationRow.invitation_id)
+            .with_for_update()
+        ).all()
+        sessions = self._session.scalars(
+            select(WebSessionRow)
+            .where(WebSessionRow.user_id == user_id, WebSessionRow.revoked_at.is_(None))
+            .order_by(WebSessionRow.web_session_id)
+            .with_for_update()
+        ).all()
+        for invitation in invitations:
+            invitation.cancelled_at = now
+        for session in sessions:
+            session.revoked_at = now
+        self._session.add(
+            AuditEventRow(
+                audit_event_id=operation_id,
+                occurred_at=now,
+                actor_type="SYSTEM",
+                action=action,
+                target_type="USER_ACCOUNT",
+                target_id=user_id,
+                request_id=operation_id,
+                reason_code="local_recovery",
+                metadata_sanitized={
+                    "outcome": "APPLIED",
+                    "sessions": len(sessions),
+                    "invitations": len(invitations),
+                },
+            )
+        )
+        return len(sessions), len(invitations)
+
     def _lock_instance(self, server_instance_id: UUID | None = None) -> ServerInstanceRow:
         query = select(ServerInstanceRow)
         if server_instance_id is not None:

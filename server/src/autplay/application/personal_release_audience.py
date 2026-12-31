@@ -1,13 +1,13 @@
-"""Read-only audience for release checks. Listening never creates a subscription."""
+"""Read-only release checks. Favorites and listening never create subscriptions."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 from typing import Any
 from uuid import UUID, uuid5
 
-from sqlalchemy import JSON, DateTime, Text, Uuid, bindparam, func, or_, select, text
+from sqlalchemy import JSON, BigInteger, DateTime, Text, Uuid, bindparam, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from autplay.adapters.postgresql.confirmed_edition import current_snapshot
@@ -19,9 +19,13 @@ from autplay.adapters.postgresql.models import (
     TrackMetadataRow,
     UserTrackRefRow,
 )
+from autplay.application.favorite_release_artists import favorite_release_artists
+from autplay.application.release_credit_evidence import catalog_artist_evidence
+from autplay.application.release_track_credits import canonical_mbid, edition_credits
 
 _HOUR_MS = 3_600_000
 _MS = timedelta(milliseconds=1)
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _EDITION = "musicbrainz:album-edition-v3:"
 
 
@@ -31,6 +35,7 @@ class ReleaseAudienceMember:
     subscription_id: UUID
     subscribed_at: datetime
     explicit: bool
+    favorite: bool = False
 
 
 def listening_audience_id(owner: UUID, artist: UUID) -> UUID:
@@ -38,21 +43,37 @@ def listening_audience_id(owner: UUID, artist: UUID) -> UUID:
     return uuid5(owner, f"autplay:listening-release:v1:{artist}")
 
 
-# Resolve each heard track once, before reading its plays. Never credit an album's
-# artist to every track. A conflicted reference must not fall through to metadata.
+# A portable PREFERENCE is projected into user_track_preference on import.
+# Unlike past plays, a favorite must still be a member of this owner's library.
+# Group the two signals before resolving credits, never one query per play.
 _CREDITS = (
     text("""
-    WITH heard AS (
-        SELECT DISTINCT e.user_track_ref_id FROM library.listening_event e
+    WITH signals AS (
+        SELECT e.user_track_ref_id, 1 AS heard, 0 AS favorite FROM library.listening_event e
         WHERE e.user_id=:owner AND e.started_at<=:now AND e.played_ms>0
           AND NOT e.excluded_from_taste
+        UNION ALL
+        SELECT l.user_track_ref_id, 0, 1 FROM library.library_entry l
+        JOIN library.user_track_preference pref USING(user_track_ref_id)
+        WHERE l.user_id=:owner AND l.removed_at IS NULL AND pref.preference='LIKED'
+    ), refs AS (
+        SELECT user_track_ref_id, max(heard) AS heard, max(favorite) AS favorite
+        FROM signals GROUP BY user_track_ref_id
     ), owned AS (
-        SELECT u.user_track_ref_id, r.artist_credit_id
-        FROM heard h JOIN library.user_track_ref u USING(user_track_ref_id)
+        SELECT u.user_track_ref_id, r.artist_credit_id, r.recording_id, h.heard,
+               CASE WHEN h.favorite=1 THEN pref.liked_at_ms END AS liked_at_ms,
+               CASE WHEN h.favorite=1 THEN pref.updated_at END AS updated_at
+        FROM refs h JOIN library.user_track_ref u USING(user_track_ref_id)
         LEFT JOIN catalog.recording r ON r.recording_id=u.recording_id
         LEFT JOIN library.user_track_preference pref USING(user_track_ref_id)
         WHERE u.user_id=:owner AND u.deleted_at IS NULL
           AND NOT coalesce(pref.excluded_from_taste, false)
+          AND coalesce(pref.preference,'NEUTRAL') <> 'DISLIKED'
+          AND NOT EXISTS (
+              SELECT 1 FROM library.portable_taste_signal s WHERE s.user_id=:owner
+                AND s.user_track_ref_id=u.user_track_ref_id
+                AND (s.interaction='EXCLUDE' OR (s.interaction='DISLIKE' AND s.weight<0))
+          )
           AND (u.resolution_status='UNRESOLVED' OR
               (u.resolution_status='RESOLVED' AND r.deleted_at IS NULL
                AND r.identity_status IN ('ACTIVE','PROVISIONAL')))
@@ -70,33 +91,28 @@ _CREDITS = (
           AND p.provider_key='musicbrainz' AND p.deleted_at IS NULL AND x.deleted_at IS NULL
         GROUP BY o.user_track_ref_id, a.artist_id
     )
-    SELECT o.user_track_ref_id, l.mbid, md.document
+    SELECT o.user_track_ref_id, l.mbid, md.document, o.recording_id, o.heard,
+           o.liked_at_ms, o.updated_at
     FROM owned o LEFT JOIN links l USING(user_track_ref_id)
     LEFT JOIN library.track_metadata md ON l.artist_id IS NULL
       AND md.user_track_ref_id=o.user_track_ref_id AND md.state='READY'
-      AND md.document->'fields'->>'mb_recording_id' IS NOT NULL
-      AND md.document->'fields'->>'mb_release_id' IS NOT NULL
-    WHERE l.mbid=coalesce(:target,l.mbid) OR md.document IS NOT NULL
+    WHERE l.mbid=coalesce(:target,l.mbid) OR l.artist_id IS NULL
     """)
     .bindparams(
         bindparam("owner", type_=Uuid()),
         bindparam("now", type_=DateTime(timezone=True)),
         bindparam("target", type_=Text()),
     )
-    .columns(user_track_ref_id=Uuid(), mbid=Text(), document=JSON())
+    .columns(
+        user_track_ref_id=Uuid(),
+        mbid=Text(),
+        document=JSON(),
+        recording_id=Uuid(),
+        liked_at_ms=BigInteger(),
+        updated_at=DateTime(timezone=True),
+    )
     .execution_options(yield_per=256)
 )
-
-
-def _mbid(value: object) -> UUID | None:
-    if isinstance(value, str):
-        try:
-            identity = UUID(value)
-            if identity.int and str(identity) == value:
-                return identity
-        except ValueError:
-            pass
-    return None
 
 
 def _members(rows: object) -> set[UUID]:
@@ -104,7 +120,7 @@ def _members(rows: object) -> set[UUID]:
         return set()
     result: set[UUID] = set()
     for row in rows:
-        if not isinstance(row, dict) or (identity := _mbid(row.get("mbid"))) is None:
+        if not isinstance(row, dict) or (identity := canonical_mbid(row.get("mbid"))) is None:
             return set()
         result.add(identity)
     return result
@@ -115,8 +131,8 @@ def _metadata_credit(document: dict[str, Any]) -> set[UUID] | tuple[str, str]:
     fields = document.get("fields")
     if not isinstance(fields, dict):
         return set()
-    recording = _mbid(fields.get("mb_recording_id"))
-    release = _mbid(fields.get("mb_release_id"))
+    recording = canonical_mbid(fields.get("mb_recording_id"))
+    release = canonical_mbid(fields.get("mb_release_id"))
     if not recording or not release:
         return set()
     if "catalog_identity_v1" in document:
@@ -138,22 +154,10 @@ def _metadata_credit(document: dict[str, Any]) -> set[UUID] | tuple[str, str]:
     return set()
 
 
-def _credits(
-    session: Session, owner: UUID, now: datetime, artist: UUID | None
+def _cached_credits(
+    session: Session, pending: dict[tuple[str, str], list[UUID]]
 ) -> dict[UUID, set[UUID]]:
-    artists: dict[UUID, set[UUID]] = defaultdict(set)
-    pending: dict[tuple[str, str], list[UUID]] = defaultdict(list)
-    params = {"owner": owner, "now": now, "target": str(artist) if artist else None}
-    for row in session.execute(_CREDITS, params):
-        ref = row.user_track_ref_id
-        if identity := _mbid(row.mbid):
-            artists[ref].add(identity)
-        elif isinstance(row.document, dict):
-            credit = _metadata_credit(row.document)
-            if isinstance(credit, tuple):
-                pending[credit].append(ref)
-            elif credit:
-                artists[ref].update(credit)
+    result: dict[UUID, set[UUID]] = {}
     page = CatalogBrowsePageRow
     for keys in batched({_EDITION + release for release, _ in pending}, 128, strict=False):
         for key, document in session.execute(
@@ -173,10 +177,89 @@ def _credits(
                 ):
                     matches[recording].append(_members(item.get("artist_members")))
             for recording, credits in matches.items():
-                if credits[0] and all(c == credits[0] for c in credits):
-                    for ref in pending.get((release, recording), []):
-                        artists[ref].update(credits[0])
-    return artists
+                agreed = credits[0] if all(c == credits[0] for c in credits) else set()
+                for ref in pending.get((release, recording), []):
+                    result[ref] = agreed
+    return result
+
+
+def _liked_at(ms: int | None, updated: datetime | None, now: datetime) -> datetime | None:
+    if ms is not None:
+        # Portable dates can exceed datetime.max. Never substitute a sync time for
+        # a known, future-dated like.
+        return _EPOCH + ms * _MS if 0 <= ms <= (now - _EPOCH) // _MS else None
+    if updated is not None and updated.utcoffset() is not None and updated <= now:
+        return updated.astimezone(UTC)
+    return None
+
+
+def _credits(
+    session: Session, owner: UUID, now: datetime, artist: UUID | None
+) -> tuple[dict[UUID, set[UUID]], dict[UUID, datetime]]:
+    artists: dict[UUID, set[UUID]] = defaultdict(set)
+    pending: dict[tuple[str, str], list[UUID]] = defaultdict(list)
+    recordings: dict[UUID, dict[UUID, tuple[str, str] | None]] = defaultdict(dict)
+    heard: set[UUID] = set()
+    favorites: dict[UUID, datetime] = {}
+    params = {"owner": owner, "now": now, "target": str(artist) if artist else None}
+    for row in session.execute(_CREDITS, params):
+        ref = row.user_track_ref_id
+        if row.heard:
+            heard.add(ref)
+        if liked := _liked_at(row.liked_at_ms, row.updated_at, now):
+            favorites[ref] = liked
+        elif not row.heard:
+            continue
+        if row.mbid is not None:
+            if identity := canonical_mbid(row.mbid):
+                artists[ref].add(identity)
+            continue
+        pair = None
+        if isinstance(row.document, dict):
+            fields = row.document.get("fields")
+            credit = _metadata_credit(row.document)
+            if isinstance(credit, tuple):
+                pair = credit
+                pending[pair].append(ref)
+            elif credit:
+                artists[ref].update(credit)
+                continue
+            elif "catalog_identity_v1" in row.document or (
+                isinstance(fields, dict)
+                and (fields.get("mb_recording_id") or fields.get("mb_release_id"))
+            ):
+                # An incoherent snapshot or a contradicted MB identity is not missing evidence.
+                continue
+        if row.recording_id:
+            recordings[row.recording_id][ref] = pair
+    cached = _cached_credits(session, pending)
+    for ref, members in edition_credits(session, recordings).items():
+        if ref in cached and cached[ref] != members:
+            cached[ref] = set()
+        else:
+            cached[ref] = members
+    missing = {
+        ref
+        for refs in recordings.values()
+        for ref, pair in refs.items()
+        if pair is None and ref not in cached
+    }
+    if missing:
+        cached.update(catalog_artist_evidence(session, owner, missing))
+    artists.update(cached)
+    likes: dict[UUID, datetime] = {}
+    tracks: dict[UUID, set[UUID]] = {}
+    for ref, members in artists.items():
+        if artist is not None:
+            members = members.intersection({artist})
+        if not members:
+            continue
+        if ref in heard:
+            tracks[ref] = members
+        if ref in favorites:
+            for mbid in members:
+                likes[mbid] = min(likes.get(mbid, favorites[ref]), favorites[ref])
+    return tracks, likes
 
 
 def _aliases(session: Session, owner: UUID) -> dict[UUID, UUID]:
@@ -191,7 +274,7 @@ def _aliases(session: Session, owner: UUID) -> dict[UUID, UUID]:
         )
     ):
         for value in values:
-            if identity := _mbid(value):
+            if identity := canonical_mbid(value):
                 aliases[identity] = record
     return aliases
 
@@ -212,13 +295,15 @@ def _audience(
         mbid: ReleaseAudienceMember(mbid, identity, started, True)
         for mbid, identity, started in session.execute(explicit)
     }
-    if artist is not None and result:
+    liked_artists, excluded = favorite_release_artists(session, owner, now)
+    if artist in excluded:
         return tuple(result.values())
-    tracks = _credits(session, owner, now, artist)
-    if artist is not None:
-        tracks = {ref: {artist} for ref, credits in tracks.items() if artist in credits}
-    else:
-        tracks = {ref: credits for ref, credits in tracks.items() if not credits <= result.keys()}
+    tracks, likes = _credits(session, owner, now, artist)
+    for mbid, liked in liked_artists.items():
+        if artist is None or artist == mbid:
+            likes[mbid] = min(likes.get(mbid, liked), liked)
+    ignored = excluded | result.keys()
+    tracks = {ref: credits - ignored for ref, credits in tracks.items() if not credits <= ignored}
     if tracks:
         aliases = _aliases(session, owner)
         seen: set[UUID] = set()
@@ -261,6 +346,18 @@ def _audience(
                     result[mbid] = ReleaseAudienceMember(
                         mbid, listening_audience_id(owner, mbid), start + remaining * _MS, False
                     )
+    for mbid, liked in likes.items():
+        if mbid in excluded:
+            continue
+        current = result.get(mbid)
+        # A current heart is independent of the earlier listening threshold
+        # and of the generation and start date of an explicit subscription.
+        if current is not None and (current.explicit or current.subscribed_at <= liked):
+            result[mbid] = replace(current, favorite=True)
+        else:
+            result[mbid] = ReleaseAudienceMember(
+                mbid, listening_audience_id(owner, mbid), liked, False, favorite=True
+            )
     return tuple(result[key] for key in sorted(result))
 
 

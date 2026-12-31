@@ -161,7 +161,12 @@ internal suspend fun loadHomeCatalogueReleases(
             }
             val ordinary = candidates.cardsOn(day, 6)
             val extra = releaseFeedOn(linked, day, 6)
-            ordinary.copy(editions = ordinary.editions + extra.editions, previous = ordinary.previous + extra.previous)
+            // An edition may occur in multiple artist pages. Keep the sources until the
+            // final Vault selection, including those from cached overviews.
+            val editions = (ordinary.editions + extra.editions).map {
+                it.copy(artistMbid = id, libraryArtistId = overview.libraryArtistId)
+            }
+            ordinary.copy(editions = editions, previous = ordinary.previous + extra.previous)
         } else overview.releaseCards(setOf(artist.source), day, false, liked = false))
             .copy(external = links.externalFeedOn(day, 6))
         return HomeReleasePage(artist.copy(mbid = id), cards, overview.releaseStatus(day, 6), page, doc.externalRefreshing())

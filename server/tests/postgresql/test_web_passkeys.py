@@ -59,14 +59,14 @@ def harness(database_url: str, database_connection: Connection[object]) -> Itera
         engine.dispose()
 
 
-def web_harness(engine: Engine, user_id: UUID) -> Harness:
+def web_harness(engine: Engine, user_id: UUID, origin: str = ORIGIN) -> Harness:
     sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
-    web = WebAdminService(SqlAlchemyWebAdminUnitOfWorkFactory(sessions), SECRET)
+    web = WebAdminService(SqlAlchemyWebAdminUnitOfWorkFactory(sessions), SECRET, origin=origin)
     invitation = web.issue_invitation(user_id)
     bootstrap = web.login(web.begin_login(), invitation.bearer, b"b" * 32)
     passkeys = WebPasskeyService(
         SqlAlchemyWebPasskeyUnitOfWorkFactory(sessions),
-        DuoWebPasskeyVerifier(ORIGIN),
+        DuoWebPasskeyVerifier(origin),
         SECRET,
     )
     return Harness(engine, web, passkeys, bootstrap)

@@ -7,7 +7,7 @@ Use the [deployment guide](../../docs/operations/DEPLOYMENT.md) for a persistent
 
 | Component | Check before opening traffic |
 | --- | --- |
-| PostgreSQL and Vault | Rehearse a [verified restore](../../docs/operations/BACKUP_RESTORE.md#isolated-restore) and the [migration from 0099](../../server/migrations/README.md). Keep an existing `0100_diagnostic_history` database intact. |
+| PostgreSQL and Vault | Rehearse a [verified restore](../../docs/operations/BACKUP_RESTORE.md#isolated-restore) and the [migration to 0101](../../server/migrations/README.md). Preserve diagnostic history and the separate deletion ledger. |
 | API, Admin Web and Stream | Test My Wave with a large library and check playback with the earlier client. Keep [connection history](../../docs/operations/OBSERVABILITY.md#connection-history-in-1110) confined to the administrative API. |
 | Shared acquisition | Update the [agent, launcher, downloader image and bridge](../../docs/operations/SHARED_ACQUISITION.md#перед-обновлением) from the same commit. Preserve the existing queue and receipts. |
 | Optional GPU processes | Match the server revision and migration head. [QA167](../../docs/operations/QA167_VAULT.md) runs independently of the optional CLAP worker. |
@@ -179,6 +179,12 @@ AUTPLAY_MOBILE_API_PORT=18787
 AUTPLAY_MOBILE_STREAM_PORT=18788
 docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml -f deploy/compose/compose.admin-local.yaml --profile runtime up --build --wait api stream mobile-api admin-init
 ```
+
+For a Linux pilot with the optional service agent, follow
+[Service control and emergency recovery](../../docs/operations/ADMIN_WEB_RECOVERY.md).
+Add `compose.service-control.yaml` after the private admin overlay only on a
+prepared host. Check the web group, read-only directory and worker lock
+before applying any changes. The service overlay publishes no ports.
 
 The overlay's one-shot `admin-init` process waits for the mobile API and initializes or verifies the
 server-instance identity through the signed pairing-discovery boundary. Reuse the same private-key

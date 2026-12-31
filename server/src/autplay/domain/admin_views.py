@@ -19,6 +19,7 @@ class AdminConfirmationTarget:
     kind: str
     label: str | None = None
     detail: str | None = None
+    job_version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +142,17 @@ class AdminJobItem:
     reason: str | None = None
     eta_seconds: int | None = None
     command: str | None = None
+    worker_signal: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AdminJobOperation:
+    mode: str
+    accepted_at: datetime
+    checked_at: datetime
+    selected: int
+    applied: int
+    jobs: tuple[AdminJobItem, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +227,7 @@ class AdminVaultStatus:
     issues: tuple[AdminVaultIssue, ...] = ()
     issues_truncated: bool = False
     disk: AdminDiskUsage | None = None
+    reindex_required: int = 0
 
 
 __all__ = (
@@ -226,6 +239,7 @@ __all__ = (
     "AdminImportItem",
     "AdminInvitationItem",
     "AdminJobItem",
+    "AdminJobOperation",
     "AdminPage",
     "AdminRecord",
     "AdminReviewItem",

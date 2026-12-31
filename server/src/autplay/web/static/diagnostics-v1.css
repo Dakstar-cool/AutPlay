@@ -54,6 +54,8 @@
 [data-diagnostic-history] .section-heading h2 { color: var(--text); }
 .diagnostic-events { margin-top: .65rem; font-variant-numeric: tabular-nums; }
 .diagnostic-events td, .diagnostic-events th { padding: .78rem .75rem; }
+.diagnostic-events a { display: flex; align-items: center; min-height: 3rem; margin-block: -.65rem; color: inherit; text-decoration-thickness: 1px; }
+.diagnostic-events a:hover { color: var(--accent-strong); }
 .diagnostic-events tr:not([data-reason="ok"], [data-reason="login_probe"]) td:nth-child(2) { color: var(--warning); }
 .diagnostic-events td:nth-child(6) { font-weight: 650; }
 .diagnostic-events time { color: var(--muted); font-size: .8rem; }
@@ -63,6 +65,11 @@
 }
 @media (max-width: 64rem) {
   .diagnostic-overview { grid-template-columns: minmax(0, 1fr); gap: .75rem; }
+}
+@media (max-width: 52rem) {
+  [data-diagnostic-history] .page-heading .button { margin-top: .65rem; }
+  .diagnostic-events td { padding-block: .5rem; align-items: center; }
+  .diagnostic-events a { margin-block: -.35rem; }
 }
 @media (max-width: 40rem) {
   .diagnostic-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: .85rem; gap: .6rem; }

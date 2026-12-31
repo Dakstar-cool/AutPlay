@@ -39,6 +39,7 @@ import app.autplay.download.Media3DownloadState
 import app.autplay.download.StorageAdmission
 import app.autplay.download.StoragePolicy
 import app.autplay.playback.AndroidPlaybackSourceResolver
+import app.autplay.work.TrackMetadataWork
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.sync.Mutex
@@ -126,6 +127,7 @@ class DownloadIntentRepository(
             retried.toDownloadRequest(),
             false,
         )
+        TrackMetadataWork.downloadChanged(applicationContext, profileId)
         return retried
     }
 
@@ -224,6 +226,7 @@ class DownloadIntentRepository(
         }
         database.localAudioDao().upsertDownloadIntent(row)
         enqueue(row)
+        TrackMetadataWork.downloadChanged(applicationContext, profileId.value)
         row
     }
 
@@ -268,15 +271,20 @@ class DownloadIntentRepository(
         )
     }
 
-    suspend fun reconcile(download: Download, finalException: Exception?, nowMs: Long) = database.withWriteTransaction {
-        val intent = database.localAudioDao().downloadIntentByMedia3Id(download.request.id) ?: return@withWriteTransaction
+    suspend fun reconcile(download: Download, finalException: Exception?, nowMs: Long) {
+        val profile = reconcileState(download, finalException, nowMs)
+        if (profile != null) TrackMetadataWork.downloadChanged(applicationContext, profile)
+    }
+
+    private suspend fun reconcileState(download: Download, finalException: Exception?, nowMs: Long) = database.withWriteTransaction {
+        val intent = database.localAudioDao().downloadIntentByMedia3Id(download.request.id) ?: return@withWriteTransaction null
         val coreIntent = intent.toIntentSnapshot()
         val media = download.toSnapshot(finalException)
         val result = DownloadIntentReconciler.reconcile(
             coreIntent,
             DownloadIndexSnapshot(mapOf(media.downloadId to media)),
         )
-        if (!result.changes(coreIntent)) return@withWriteTransaction
+        if (!result.changes(coreIntent)) return@withWriteTransaction null
         database.localAudioDao().upsertDownloadIntent(
             intent.copy(
                 state = result.projectedState.toPersistedState(),
@@ -289,6 +297,7 @@ class DownloadIntentRepository(
                 },
             ),
         )
+        intent.serverProfileId.takeIf { result.projectedState == DownloadIntentState.COMPLETED }
     }
 
     private fun DownloadIntentEntity.toIntentSnapshot() = DownloadIntentSnapshot(

@@ -35,6 +35,15 @@ value class ArtistCreditId(val value: String) {
 
 data class ArtistKey(val profileId: ServerProfileId, val artistId: ArtistId)
 
+internal suspend fun <T : Any> firstWaveArtists(tracks: List<String>, lead: suspend (String) -> T?): List<T> {
+    val artists = linkedSetOf<T>()
+    for (track in tracks.distinct()) {
+        lead(track)?.let { artists.add(it) }
+        if (artists.size == 5) break
+    }
+    return artists.toList()
+}
+
 // Local-only artists use the nil UUID for browse keys. Their rows stay in the standalone Room scope.
 private val standaloneArtistScope = ServerProfileId(UUID(0, 0).toString())
 
@@ -306,6 +315,37 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
             artistGroups(profile, personal = false)) { credits, groups ->
             trackArtists(trackId, credits, groups)
         }.flowOn(Dispatchers.Default)
+
+    /** Resolve the ranked leads from a single snapshot, with the same tag and identity
+     * rules as the artist page. No page-cache insertions or remote catalog requests. */
+    internal suspend fun waveArtworkTracks(profile: ServerProfileId, ranked: List<String>): List<String> =
+        withContext(Dispatchers.Default) {
+            val groups = artistGroups(profile, personal = false).first()
+            val dao = database.catalogProjectionDao()
+            val scope = profile.artistStorageScope
+            val leads = firstWaveArtists(ranked) { track ->
+                val credits = dao.observeTrackArtists(scope, track).first()
+                trackArtists(track, credits, groups).firstOrNull()?.key
+            }
+            val tracks = linkedSetOf<String>()
+            for (key in leads) {
+                val artist = group(key, groups) ?: continue
+                artist.extraTracks.mapTo(tracks) { it.trackId }
+                for (ids in artist.ids.chunked(200)) {
+                    var offset = 0
+                    do {
+                        val rows = dao.ownedSubjectLinksForArtist(scope, ids, MAX_PAGE, false, offset)
+                        val recordings = rows.filter { it.link.subjectType == SUBJECT_RECORDING }
+                            .map { it.link.subjectServerId }.distinct()
+                        if (recordings.isNotEmpty()) database.libraryDao()
+                            .trackRefsByServerRecordings(scope, recordings, recordings.size)
+                            .mapTo(tracks) { it.localUserTrackRefId }
+                        offset += rows.size
+                    } while (rows.size == MAX_PAGE)
+                }
+            }
+            tracks.toList()
+        }
 
     internal suspend fun listenedArtistPreviews(
         profile: ServerProfileId,

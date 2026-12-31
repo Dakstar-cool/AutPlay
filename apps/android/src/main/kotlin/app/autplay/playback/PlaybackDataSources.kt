@@ -216,7 +216,9 @@ internal fun cachedVaultDataSourceFactory(
         // Only DownloadManager may write durable bytes. Playback misses belong to the LRU.
         .setCacheWriteDataSinkFactory(null)
         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-    return DataSource.Factory { VaultFileDataSource(downloads.createDataSource(), streamCache, upstream) }
+    return DataSource.Factory {
+        protectedStreamReader(VaultFileDataSource(downloads.createDataSource(), streamCache, upstream))
+    }
 }
 
 /** Preserve the immutable file size when a speculative range is the first cached span. */

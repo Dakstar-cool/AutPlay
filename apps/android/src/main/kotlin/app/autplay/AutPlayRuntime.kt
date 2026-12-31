@@ -117,10 +117,13 @@ object AutPlayRuntime {
     /** Resolves profile-scoped non-secret endpoint and Keystore credential only at sync execution. */
     private suspend fun syncTransport(context: Context, binding: ClientEventBinding): OkHttpSyncTransport {
         val settings = applicationNonSecretSettingsStore(context.applicationContext).settings.first()
-        check(settings.activeServerProfileId == binding.serverProfileId && settings.serverBaseUrl != null) { "SYNC_PROFILE_NOT_ACTIVE" }
+        check(!settings.accountSignedOut && settings.activeServerProfileId == binding.serverProfileId &&
+            settings.activeUserId == binding.userId && settings.deviceId == binding.deviceId && settings.serverBaseUrl != null
+        ) { "SYNC_PROFILE_NOT_ACTIVE" }
         return OkHttpSyncTransport(
             apiV1BaseUrl(settings.serverBaseUrl),
             AndroidKeystoreCredentialStore(context.applicationContext),
+            client = app.autplay.data.network.ServerHttpClients.sync,
             m5Rotation = m5Rotation(context),
             beforeRequest = {
                 checkActiveRequestBinding(context, binding, settings, "SYNC_PROFILE_NOT_ACTIVE")
@@ -280,12 +283,16 @@ object AutPlayRuntime {
         errorCode: String,
     ) {
         val latest = applicationNonSecretSettingsStore(context.applicationContext).settings.first()
-        check(latest.activeServerProfileId == binding.serverProfileId &&
-            latest.activeUserId == binding.userId && latest.deviceId == binding.deviceId &&
-            latest.serverBaseUrl == admitted.serverBaseUrl &&
-            latest.streamBaseUrl == admitted.streamBaseUrl &&
-            latest.m5Binding?.bindingCommitId == admitted.m5Binding?.bindingCommitId
-        ) { errorCode }
+        val sameAuthority = if (admitted.m5Binding != null) {
+            // Same session family and a non-regressing rotation, including a refresh after a 401.
+            isSameRecommendationBinding(admitted, latest, binding)
+        } else {
+            latest.m5Binding == null && latest.activeServerProfileId == binding.serverProfileId &&
+                latest.activeUserId == binding.userId && latest.deviceId == binding.deviceId &&
+                latest.serverBaseUrl == admitted.serverBaseUrl
+        }
+        check(sameAuthority && !admitted.accountSignedOut && !latest.accountSignedOut &&
+            latest.streamBaseUrl == admitted.streamBaseUrl) { errorCode }
     }
 
     private data class VariantKey(
@@ -370,7 +377,8 @@ object AutPlayRuntime {
 
     internal fun portableAccountPort(context: Context, origin: String): app.autplay.application.portableaccount.PortableAccountPort =
         app.autplay.application.portableaccount.PortableAccountPort(apiV1BaseUrl(origin),
-            AndroidKeystoreCredentialStore(context.applicationContext), rotation = m5Rotation(context))
+            AndroidKeystoreCredentialStore(context.applicationContext), rotation = m5Rotation(context),
+            client = app.autplay.data.network.ServerHttpClients.profile)
 
     internal fun trainingConsentPort(context: Context, origin: String,
         profile: app.autplay.domain.ServerProfileId, credentials: app.autplay.data.security.CredentialStore)

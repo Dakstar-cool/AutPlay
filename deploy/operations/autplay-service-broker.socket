@@ -1,0 +1,15 @@
+[Unit]
+Description=Local socket for the restricted Sona container helper
+After=systemd-tmpfiles-setup.service
+
+[Socket]
+ListenStream=/run/autplay-control/docker.sock
+SocketUser=autplay-control
+SocketGroup=autplay-control
+SocketMode=0600
+Accept=yes
+MaxConnections=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

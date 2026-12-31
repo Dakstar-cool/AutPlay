@@ -22,7 +22,7 @@ from autplay.adapters.postgresql.runtime_database import (
 from autplay.application.auth import AuthService, BootstrapOwnerCommand
 from autplay.application.profile_pairing import ProfilePairingService
 from autplay.application.vault_reconciliation import ReconcileMode, VaultReconciliationService
-from autplay.application.web_passkeys import WebPasskeyService
+from autplay.application.web_passkeys import WebPasskeyService, key_state
 from autplay.domain.auth import (
     AuthenticationError,
     DeviceDescription,
@@ -66,6 +66,7 @@ class WebSessionRecovery(Protocol):
         self, user_id: UUID, web_session_id: UUID, operation_id: UUID
     ) -> bool: ...
     def revoke_all_browser_sessions_local(self, user_id: UUID, operation_id: UUID) -> int: ...
+    def secure_browser_access_local(self, user_id: UUID, operation_id: UUID) -> tuple[int, int]: ...
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -145,6 +146,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     web_revoke_all.add_argument("--user-id", required=True)
     web_revoke_all.add_argument("--operation-id", required=True)
+    web_secure = subcommands.add_parser(
+        "web-session-secure",
+        help="end browser sessions and cancel outstanding browser invitations for one admin",
+    )
+    web_secure.add_argument("--user-id", required=True)
+    web_secure.add_argument("--operation-id", required=True)
+    passkey_check = subcommands.add_parser(
+        "web-passkey-check", help="check sign-in evidence and capacity before an address change"
+    )
+    passkey_check.add_argument("--user-id", required=True)
     passkey_list = subcommands.add_parser("web-passkey-list", help="list public passkey metadata")
     passkey_list.add_argument("--user-id", required=True)
     passkey_revoke = subcommands.add_parser(
@@ -189,12 +200,23 @@ def run_web_passkey_recovery(
     namespace = build_parser().parse_args(list(arguments))
     try:
         document: dict[str, object]
-        if namespace.command == "web-passkey-list":
+        if namespace.command == "web-passkey-check":
+            summary, active_sessions = service.check_local(UUID(namespace.user_id))
+            document = {
+                **asdict(summary),
+                "slots_needed": summary.slots_needed,
+                "active_sessions": active_sessions,
+                "free_sessions": max(0, 8 - active_sessions),
+            }
+        elif namespace.command == "web-passkey-list":
             rows = service.list_local(UUID(namespace.user_id))
             document = {
                 "passkeys": [
                     {
                         "passkey_id": str(row.passkey_id),
+                        "address_state": key_state(row, service.origin),
+                        "active_sessions": row.active_sessions,
+                        "last_used_at": row.last_used_at.isoformat() if row.last_used_at else None,
                         "created_at": row.created_at.isoformat(),
                         "state": "REVOKED" if row.revoked_at is not None else "ACTIVE",
                     }
@@ -268,6 +290,15 @@ def run_web_session_recovery(
                 user_id, UUID(str(namespace.session_id)), UUID(str(namespace.operation_id))
             )
             document = {"outcome": "APPLIED" if changed else "ALREADY_TERMINAL"}
+        elif namespace.command == "web-session-secure":
+            sessions, invitations = service.secure_browser_access_local(
+                user_id, UUID(str(namespace.operation_id))
+            )
+            document = {
+                "outcome": "APPLIED",
+                "revoked_count": sessions,
+                "cancelled_invitations": invitations,
+            }
         elif namespace.command == "web-session-revoke-all":
             count = service.revoke_all_browser_sessions_local(
                 user_id, UUID(str(namespace.operation_id))
@@ -510,6 +541,8 @@ def main(
         "web-session-list",
         "web-session-revoke",
         "web-session-revoke-all",
+        "web-session-secure",
+        "web-passkey-check",
         "web-passkey-list",
         "web-passkey-revoke",
         "web-passkey-cleanup",

@@ -1,0 +1,56 @@
+# Isolated Caddy 2.11.4 rehearsal. See ADMIN_MTLS.md before use.
+{
+	admin off
+	auto_https off
+	persist_config off
+	log {
+		output discard
+	}
+	servers {
+		protocols h1 h2
+		strict_sni_host on
+	}
+}
+
+# Apply client authentication to every TLS handshake on this dedicated socket.
+https://:18443 {
+	bind 127.0.0.1
+	tls server.pem server.key {
+		client_auth {
+			mode require_and_verify
+			trust_pool file device-ca.pem
+			verifier leaf file device-a.pem device-b.pem
+		}
+	}
+	header {
+		-Server
+		Cache-Control "no-store"
+		Referrer-Policy no-referrer
+		X-Content-Type-Options nosniff
+	}
+	@authority_mismatch expression `{http.request.hostport} != 'admin.example.test:18443'`
+	# Check the original escaped URL before matching normalized paths.
+	# Only simple path segments and dotted asset names are in use. Leave queries alone.
+	@invalid expression `!{http.request.orig_uri}.matches('^/(admin(/([A-Za-z0-9_-]+[.])*[A-Za-z0-9_-]+)*/?)?([?].*)?$')`
+	@short {
+		method GET HEAD
+		path / /admin
+	}
+	@panel {
+		method GET HEAD POST
+		path /admin/*
+	}
+	route {
+		respond @authority_mismatch 421
+		respond @invalid 404
+		redir @short /admin/login 303
+		reverse_proxy @panel 127.0.0.1:19081 {
+			header_up Host {http.request.hostport}
+			header_up -Forwarded
+			header_up -X-*
+			header_up -Tailscale-*
+			header_up -Via
+		}
+		respond 404
+	}
+}

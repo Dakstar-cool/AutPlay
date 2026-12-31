@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from sqlalchemy import case, func, literal, select, tuple_, union_all
+from sqlalchemy import and_, case, func, literal, or_, select, tuple_, union_all
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import Subquery
 
 from autplay.adapters.postgresql.models.catalog import ArtistCreditRow, RecordingRow
 from autplay.adapters.postgresql.models.vault import (
@@ -16,6 +17,44 @@ from autplay.adapters.postgresql.models.vault import (
 from autplay.domain.admin_vault import VAULT_ERROR_REASONS
 from autplay.domain.admin_views import AdminVaultIssue, AdminVaultUploadCase
 from autplay.domain.web_admin import WebActor
+
+
+def vault_replica_findings() -> Subquery:
+    # A physical observation can disagree with the streaming gate. Count it
+    # once, including a committed local object whose index row is absent.
+    obj, replica = VaultObjectRow, VaultReplicaRow
+    tracked = and_(
+        obj.commit_status == "COMMITTED",
+        or_(
+            replica.vault_replica_id.is_(None),
+            and_(
+                replica.storage_backend == "LOCAL_FILESYSTEM",
+                replica.storage_key == func.encode(obj.sha256, "hex"),
+                replica.replica_status.not_in(("QUARANTINED", "COPYING")),
+            ),
+        ),
+    )
+    status = case(
+        (
+            tracked,
+            case(
+                {
+                    "vault.missing": "MISSING",
+                    "vault.corrupt": "CORRUPT",
+                    "vault.reindex_required": "REINDEX_REQUIRED",
+                },
+                value=obj.verification_error,
+                else_=replica.replica_status,
+            ),
+        ),
+        else_=replica.replica_status,
+    ).label("effective_status")
+    return (
+        select(status, func.greatest(obj.updated_at, replica.updated_at).label("observed_at"))
+        .select_from(obj)
+        .outerjoin(replica, replica.vault_object_id == obj.vault_object_id)
+        .subquery()
+    )
 
 
 def vault_issue_groups(
@@ -32,6 +71,8 @@ def vault_issue_groups(
         ),
         else_="vault_error_unknown",
     )
+    findings = vault_replica_findings()
+    status = findings.c.effective_status
     groups = union_all(
         select(
             literal("upload").label("scope"),
@@ -59,13 +100,13 @@ def vault_issue_groups(
         ),
         select(
             literal("replica"),
-            VaultReplicaRow.replica_status,
+            status,
             literal("vault_error_unknown"),
             func.count(),
-            func.max(VaultReplicaRow.updated_at),
+            func.max(findings.c.observed_at),
         )
-        .where(VaultReplicaRow.replica_status.in_(("MISSING", "CORRUPT", "QUARANTINED")))
-        .group_by(VaultReplicaRow.replica_status),
+        .where(status.in_(("MISSING", "CORRUPT", "QUARANTINED", "REINDEX_REQUIRED")))
+        .group_by(status),
     ).subquery()
     rows = session.execute(
         select(groups)

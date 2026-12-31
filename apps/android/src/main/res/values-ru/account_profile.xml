@@ -1,0 +1,11 @@
+<resources>
+    <string name="account_profile_loading">Загружаем профиль…</string>
+    <string name="account_profile_refreshing">Обновляем профиль…</string>
+    <string name="account_profile_refresh">Обновить профиль</string>
+    <string name="account_profile_delayed">Не удалось загрузить профиль. Проверьте связь и попробуйте ещё раз.</string>
+    <string name="account_profile_session">Чтобы загрузить профиль, войдите снова.</string>
+    <string name="account_profile_denied">Сервер отказал в доступе к профилю.</string>
+    <string name="account_profile_mismatch">Профиль на сервере принадлежит другому аккаунту.</string>
+    <string name="account_profile_invalid">Не удалось проверить профиль, полученный с сервера.</string>
+    <string name="account_profile_trust">Не удалось проверить защищённое соединение с сервером.</string>
+</resources>

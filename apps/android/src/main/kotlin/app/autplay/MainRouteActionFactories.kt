@@ -21,7 +21,6 @@ import app.autplay.data.security.BindingAuthorityWriteGate
 import app.autplay.application.server.ServerFeatureRepository
 import app.autplay.application.server.ServerFeatureStateRepository
 import app.autplay.application.sync.ClientEventBinding
-import app.autplay.application.sync.SyncBindingInitializer
 import app.autplay.data.local.entity.VaultUploadIntentEntity
 import app.autplay.data.security.AndroidKeystoreCredentialStore
 import app.autplay.data.settings.NonSecretSettings
@@ -56,7 +55,6 @@ import app.autplay.ui.queue.QueueEditorUiActions
 import androidx.media3.common.util.UnstableApi
 import app.autplay.work.DeferredWorkKind
 import app.autplay.work.DeferredWorkRequest
-import app.autplay.work.DeferredWorkScheduler
 import app.autplay.work.DeferredWorkSubject
 import app.autplay.work.RemoteImportWorkScheduler
 import app.autplay.work.VaultUploadWorkScheduler
@@ -587,7 +585,7 @@ internal fun buildLegacySecondaryRouteActions(
     selectedTrackRefId: () -> String?,
     sliceRepository: LibraryVerticalSliceRepository,
     chooseTrackDownload: (String) -> Unit,
-    syncScheduler: DeferredWorkScheduler,
+    accountSync: AccountSyncActions,
     resolvePlaylistOrder: suspend (PlaylistOrderConflict, PlaylistOrderChoice) -> Boolean,
     resolveServerRecordingId: suspend (String) -> String?,
     playbackActions: PlaybackInteractionRouter,
@@ -640,28 +638,8 @@ internal fun buildLegacySecondaryRouteActions(
         entry?.let { chooseTrackDownload(it.localUserTrackRefId) }
     },
     resolvePlaylistOrder = resolvePlaylistOrder,
-    retrySync = {
-        binding()?.let { activeBinding ->
-            scope.launch {
-                try {
-                    // A manual retry must replace a worker waiting in exponential backoff.
-                    val database = AutPlayRuntime.database(context)
-                    val initializer = SyncBindingInitializer(database)
-                    initializer.retryInterruptedEvents(activeBinding)
-                    if (database.syncDao().hasLegacyPlaylistOrderConflict(activeBinding.serverProfileId.value)) {
-                        val cursor = database.syncDao().cursor(activeBinding.serverProfileId.value)
-                        if (cursor?.bootstrapState == "READY") initializer.requestFullSnapshot(activeBinding)
-                    }
-                    syncScheduler.reconcile(syncWorkRequest(activeBinding))
-                    AutPlayRuntime.reconcileListeningSync(context, activeBinding)
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Exception) {
-                    reportError("SYNC_RETRY_UNAVAILABLE")
-                }
-            }
-        }
-    },
+    retrySync = accountSync.syncNow,
+    repairSync = accountSync.repair,
     resolveServerRecordingId = resolveServerRecordingId,
     startWavePlayback = playbackActions::startWavePlayback,
     pauseWavePlayback = playbackActions::pauseWavePlayback,
@@ -743,6 +721,7 @@ internal fun buildLegacySecondaryRouteActions(
         dismissCreatedInvitation = profilePairingRuntime::dismissCreatedInvitation,
         retry = profilePairingRuntime::retry,
         openSync = { navigate(UiDestination.SyncStatus) },
+        syncNow = accountSync.syncNow,
         performRemoteAction = { action -> profilePairingRuntime.performLifecycle(
             when (action) {
                 ProfileRemoteAction.LOGOUT_CURRENT -> RuntimeLifecycleAction.LOGOUT_CURRENT

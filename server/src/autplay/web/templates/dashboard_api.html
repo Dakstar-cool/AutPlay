@@ -15,6 +15,9 @@
   <div class="status-line"><h3>{{ t(title) }}</h3>{% if row.status %}<span class="pill pill-warn">HTTP {{ row.status }}</span>{% endif %}</div>
   <p><strong>{{ t('api_stage_' ~ row.stage) }}</strong> · {{ t('api_reason_' ~ row.reason) }}</p>
   <p>{{ format_datetime(row.last_at, seconds=true) }} · {{ t('api_traffic_requests') }} — {{ format_count(row.count) }}</p>
+  {% if diagnostic_alerts is defined and row.reason not in ('ok', 'login_probe') %}
+  <a class="health-link" href="/admin/connection-history?lang={{ locale }}&amp;source=api&amp;stage={{ row.stage|urlencode }}&amp;reason={{ row.reason|urlencode }}#diag-filters">{{ t('diag_help_link') }}</a>
+  {% endif %}
 </article>
 {%- endmacro %}
 
@@ -56,7 +59,7 @@
   <section data-api-diagnostics aria-labelledby="api-diagnostics-title">
     <div class="section-heading">
       <h3 id="api-diagnostics-title">{{ t('api_diag_title') }}</h3>
-      {% if diagnostic_alerts is defined %}<a href="/admin/connection-history?lang={{ locale }}">{{ t('diag_history_title') }}</a>{% endif %}
+      {% if diagnostic_alerts is defined %}<a href="/admin/connection-history?lang={{ locale }}&amp;reason=errors">{{ t('dashboard_failures') }}</a>{% endif %}
     </div>
     {% if diagnostic_alerts is defined %}{{ alerts(diagnostic_alerts) }}{% endif %}
     {% if diagnostics is defined %}

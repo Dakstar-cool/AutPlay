@@ -51,6 +51,8 @@ import java.io.IOException
 import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
@@ -328,13 +330,88 @@ class SyncCoordinatorAcceptanceTest {
         assertEquals(0, failed.pending)
         assertEquals(100L, failed.lastSuccessAtMs)
         assertEquals(200L, failed.lastAttemptAtMs)
-        assertEquals("NETWORK_UNAVAILABLE", failed.lastErrorCode)
+        assertEquals("NETWORK_INTERRUPTED", failed.lastErrorCode)
+        assertFalse(failed.serverUnavailable)
         now = 300
         online = true
         assertTrue(coordinator.run(binding))
         val recovered = SyncStatusRepository(db).observe(binding).first()
         assertEquals(300L, recovered.lastSuccessAtMs)
         assertNull(recovered.lastErrorCode)
+    }
+
+    @Test fun timeoutAndRetryRetainTheLastCompletedEmptyExchange() = runBlocking {
+        seed(profile, "empty")
+        val status = SyncStatusRepository(db).observe(binding)
+        var now = 100L
+        var interrupted = false
+        val transport = object : SyncTransport by FakeTransport() {
+            override suspend fun pull(binding: ClientEventBinding, cursor: String?): PullPage {
+                now += 10
+                if (interrupted) throw java.net.SocketTimeoutException()
+                return PullPage("empty", false, emptyList())
+            }
+        }
+        val coordinator = SyncCoordinator(db, transport, nowMs = { now })
+        assertTrue(coordinator.run(binding))
+        assertEquals(110L, status.first().lastSuccessAtMs)
+        interrupted = true
+        assertTrue(runCatching { coordinator.run(binding) }.exceptionOrNull() is java.net.SocketTimeoutException)
+        val failed = status.first()
+        assertTrue(failed.timedOut)
+        assertFalse(failed.serverUnavailable)
+        assertFalse(failed.sessionRequired)
+        assertEquals(110L, failed.lastSuccessAtMs)
+        interrupted = false
+        assertTrue(coordinator.run(binding))
+        assertEquals(130L, status.first().lastSuccessAtMs)
+        assertNull(status.first().lastErrorCode)
+    }
+
+    @Test fun earlierPageOrFailureCannotOverwriteNewerAttemptInTheSameMillisecond() = runBlocking {
+        seed(profile, "initial")
+        for (fail in listOf(false, true)) {
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val slow = object : SyncTransport by FakeTransport() {
+                override suspend fun pull(binding: ClientEventBinding, cursor: String?): PullPage {
+                    entered.complete(Unit)
+                    release.await()
+                    if (fail) throw java.net.SocketTimeoutException()
+                    return PullPage("obsolete", false, emptyList())
+                }
+            }
+            val pending = async { SyncCoordinator(db, slow, nowMs = { 100 }).runForWorker(binding) }
+            try {
+                kotlinx.coroutines.withTimeout(5_000) { entered.await() }
+                assertTrue(SyncCoordinator(db, FakeTransport(), nowMs = { 100 }).run(binding))
+            } finally { release.complete(Unit) }
+            assertEquals(SyncRunOutcome.SUPERSEDED, pending.await())
+            assertEquals("next", db.syncDao().cursor(profile.value)?.opaqueCursor)
+            val result = SyncStatusRepository(db).observe(binding).first()
+            assertEquals(100L, result.lastSuccessAtMs)
+            assertNull(result.lastErrorCode)
+        }
+    }
+
+    @Test fun retiredBindingCannotPublishAnErrorOrReadAnotherOwnersSuccess() = runBlocking {
+        seed(profile, "initial")
+        assertTrue(SyncCoordinator(db, FakeTransport(), nowMs = { 100 }).run(binding))
+        val retired = object : SyncTransport by FakeTransport() {
+            var active = true
+            override suspend fun checkCurrentBinding() = check(active) { "SYNC_PROFILE_NOT_ACTIVE" }
+            override suspend fun pull(binding: ClientEventBinding, cursor: String?): PullPage {
+                active = false
+                throw java.net.SocketTimeoutException()
+            }
+        }
+        assertEquals("SYNC_PROFILE_NOT_ACTIVE",
+            runCatching { SyncCoordinator(db, retired, nowMs = { 200 }).run(binding) }.exceptionOrNull()?.message)
+        val result = SyncStatusRepository(db).observe(binding).first()
+        assertEquals(100L, result.lastAttemptAtMs)
+        assertNull(result.lastErrorCode)
+        val other = binding.copy(userId = UserId(UUID.randomUUID().toString()))
+        assertNull(SyncStatusRepository(db).observe(other).first().lastSuccessAtMs)
     }
 
     @Test fun bindRecoversOnlyResetDeadLettersWithoutChangingIdentity() = runBlocking {
@@ -544,6 +621,7 @@ class SyncCoordinatorAcceptanceTest {
         assertEquals("previous-worker", sending.leaseToken)
         assertEquals(0, transport.sent.size)
         assertEquals("PUSH_DRAIN_PENDING", db.syncDao().runtimeStatus(profile.value)?.lastErrorCode)
+        assertNull(SyncStatusRepository(db).observe(binding).first().lastSuccessAtMs)
         db.journalDao().releaseCancelledLease(event.journalLineageId, "previous-worker")
         assertEquals(true, coordinator.run(binding))
         val acknowledged = requireNotNull(db.journalDao().event(event.eventId))
@@ -692,9 +770,11 @@ class SyncCoordinatorAcceptanceTest {
         val coordinator = SyncCoordinator(db, FakeTransport(bootstrapPages = pages))
 
         assertEquals(SyncRunOutcome.CONTINUE, coordinator.runForWorker(binding))
+        assertNull(SyncStatusRepository(db).observe(binding).first().lastSuccessAtMs)
         assertEquals("BOOTSTRAPPING", db.syncDao().cursor(profile.value)?.bootstrapState)
         assertEquals(null, db.syncDao().runtimeStatus(profile.value)?.lastErrorCode)
         assertEquals(SyncRunOutcome.COMPLETE, coordinator.runForWorker(binding))
+        assertNotNull(SyncStatusRepository(db).observe(binding).first().lastSuccessAtMs)
         assertEquals("complete-cursor", db.syncDao().cursor(profile.value)?.opaqueCursor)
     }
 

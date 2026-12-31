@@ -879,6 +879,7 @@ class OfflineRecommendationRepositoryTest {
             assertTrue(initial.all { it.sourceOrigin == "RECOMMENDED" })
             if (mode == "pack") assertTrue(initial.all { it.recommendationRequestId == REQUEST })
             if (mode == "prepared") assertEquals(prepared.await().map { it.value }, ids.take(3))
+            if (mode == "prepared" || mode == "online") assertEquals(ids, queue.artwork.value?.tracks)
             val more = repo.extendWave(snapshot.value, initial.last().queueEntryId, initial.size, BINDING, true,
                 response(recordings.drop(16) + recordings.first()))
             checkOrder(ids + more.map { it.localUserTrackRefId }, 32)

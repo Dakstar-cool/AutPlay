@@ -1,0 +1,25 @@
+<resources>
+    <string name="sync_repair_queue">Восстановить очередь синхронизации и историю</string>
+    <string name="account_server_actions">Действия с сервером</string>
+    <string name="account_sync_action">Синхронизировать сейчас</string>
+    <string name="account_sync_details">Подробности синхронизации</string>
+    <string name="account_sync_denied">Нет доступа к серверу</string>
+    <string name="account_sync_trust_error">Подлинность сервера не подтверждена</string>
+    <string name="account_sync_enqueue_failed">Не удалось запустить синхронизацию. Нажмите, чтобы повторить.</string>
+    <string name="account_sync_running">Синхронизируем…</string>
+    <string name="account_sync_queued">В очереди</string>
+    <string name="account_sync_waiting_network">Ждём сеть. Продолжим автоматически.</string>
+    <string name="account_sync_permission">Недостаточно прав для синхронизации.</string>
+    <string name="account_sync_untrusted">Перед синхронизацией проверьте подлинность сервера.</string>
+    <string name="account_sync_retry">Синхронизация задерживается. Повторим автоматически.</string>
+    <string name="account_sync_delay">Синхронизация задерживается. Нажмите, чтобы повторить.</string>
+    <string name="account_sync_loading">Проверяем состояние синхронизации…</string>
+    <string name="account_sync_current">Данные актуальны</string>
+    <string name="account_sync_today">Последняя синхронизация сегодня в %1$s</string>
+    <string name="account_sync_review">Разобрать</string>
+    <string name="account_sync_verify_session">Проверить сеанс</string>
+    <string name="account_transfer_queued">Данные аккаунта в очереди.</string>
+    <string name="account_transfer_running">Синхронизируем данные аккаунта…</string>
+    <string name="account_transfer_retry">Данные аккаунта задерживаются. Повторим автоматически.</string>
+    <string name="account_transfer_failed">Не удалось синхронизировать данные аккаунта.</string>
+</resources>

@@ -13,6 +13,8 @@
     <string name="device_show_all">Показать все устройства (%1$d)</string>
     <string name="device_show_fewer">Свернуть список</string>
     <string name="device_access_manage">Управление доступом</string>
+    <string name="device_access_manage_hint">Отвязать этот телефон или завершить все сеансы</string>
+    <string name="device_access_details_unavailable">Сведения об устройстве пока недоступны</string>
     <string name="device_access_here">Этот телефон</string>
     <string name="device_access_everywhere">Все устройства</string>
     <string name="account_sign_out_server">Текущий сеанс на сервере завершится. Телефон останется в списке устройств. Медиатека и история сохранятся.</string>
@@ -22,7 +24,9 @@
     <string name="device_access_confirm_revoke">Отозвать</string>
     <string name="device_access_confirm_unlink">Отвязать</string>
     <string name="device_access_confirm_logout_all">Завершить все</string>
-    <string name="device_access_unconfirmed">Не удалось подтвердить результат. Проверьте ID, пароль и состояние подключения.</string>
+    <string name="device_access_unconfirmed">Не удалось подтвердить результат. Проверьте логин, пароль и состояние подключения.</string>
+    <string name="device_access_credentials">Логин или пароль не подходит. Проверьте данные и попробуйте снова.</string>
+    <string name="device_access_check_result">Сервер не подтвердил результат. Перед повторной попыткой проверьте связь и список устройств.</string>
     <string name="device_access_working">Выполняем…</string>
     <string name="account_sign_out_offline_help">Нет связи с сервером?</string>
     <string name="account_sign_out_unavailable">Сервер недоступен. Введите пароль ещё раз, чтобы повторить попытку, или отложите выход на сервере.</string>

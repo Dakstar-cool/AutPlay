@@ -222,10 +222,12 @@ def test_status_threshold_renders_assertive_alert_without_paths(tmp_path: Path) 
     html = AdminTemplateRenderer().render("backup_control.html", locale="ru", context=context)
 
     assert 'role="alert"' in html
-    assert '<meta http-equiv="refresh" content="10;url=/admin/recovery?lang=ru">' in html
+    assert 'http-equiv="refresh"' not in html
+    assert 'href="/admin/recovery?lang=ru">Обновить сейчас' in html
+    assert html.count("Выполняется") == 1
     assert "workstation-usb-e" in html
     assert "E:\\" not in html and "/srv/" not in html
-    assert "91,0 GiB" in html
+    assert html.count("91,0 GiB") == 1 and "91,0 GiB / 100,0 GiB" in html
 
 
 def test_malformed_agent_status_fails_closed(tmp_path: Path) -> None:

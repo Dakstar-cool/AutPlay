@@ -27,6 +27,9 @@ local implementation; it is not production rollout or acceptance evidence.
    Suspension ends browser and device sessions and their resource authority. Durable library,
    social settings, relationships, trusted devices and Sona data are retained. Restoration requires
    a new sign-in, and stale confirmation forms cannot restore a later suspension.
+   The owner may also end one selected app or browser session or sign out a single
+   account everywhere. Neither action removes device trust. The directory keeps its
+   own audit summary limited to this owner's decisions for the selected account.
 2. Extend ADR-031/032 with WebAuthn browser registration and login. Keep existing opaque M6
    sessions, exact Origin, synchronizer CSRF, operation IDs, rotation, and local CLI bootstrap.
    Registration requires current administrative browser authority; login requires a fresh,
@@ -61,6 +64,10 @@ local implementation; it is not production rollout or acceptance evidence.
    concurrent requests must not remove the final owner. Pending, disabled or deleted
    OWNER rows do not count. Do not auto-promote another account or reopen bootstrap.
    Ownership transfer is a separate operation, not an implicit side effect of deletion.
+   The 1.1.12 Admin Web revision adds an explicit owner decision for full deletion
+   of a non-OWNER account. The separate [admin-v1 procedure](../design/AutPlay_Account_Deletion_Contract_v1.md#administrative-deletion)
+   uses the same 720-hour deadline, independent ledger, holds and purge worker.
+   A web owner cannot cancel an application request or act as a device.
 7. Shared-model training is opt-in at account level with monotonic consent revision. Unknown,
    denied, withdrawn and deletion-pending accounts cannot contribute to new shared training.
    Validate consent before source preparation, job start and publication; invalidate and remove
@@ -81,6 +88,25 @@ local implementation; it is not production rollout or acceptance evidence.
    process execution until confirmed exit; crash orphans require verified reconciliation.
 
 ## Verification and implementation constraints
+
+### Browser address changes and recovery
+
+The 1.1.12 AdminWeb revision uses one configured HTTPS origin. An optional
+`AUTPLAY_ADMIN_WEB_NEXT_ORIGIN` is a private preview only. Host checks protect
+dynamic panel routes independently of exact Origin checks. A configured
+browser transport scopes session and invitation hashes to the precise
+address. Reopening an old host requires session and invitation cleanup.
+Local `web-session-secure` closes both in a transaction for one administrator
+using a unique operation UUID and an audit receipt. Device sessions and
+passkeys have separate revocation controls.
+
+Revision 0103 records the RP ID digest on registration and the exact origin
+digest on successful sign-in. Legacy credentials require a verified assertion
+before assigning either. The global eight-key quota spans all sites. A
+registration ceremony excludes only credentials already attributed to this
+RP. The [operator procedure](../operations/ADMIN_WEB_ACCESS.md) describes the
+two-device checks, isolated mTLS pilot and rollback. Network admission remains
+independent of credential counts.
 
 ### Browser passkey protocol
 

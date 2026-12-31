@@ -135,6 +135,9 @@ def test_account_override_reset_is_scoped_and_autoescaped(policy: PolicyHarness)
         page = client.get(path)
         assert page.status_code == 200
         assert "&lt;img" in page.text and "<img src=x" not in page.text
+        assert f'href="/admin/users/{target}?lang=en"' in page.text
+        assert page.text.index('id="limits-title"') < page.text.index('id="usage-title"')
+        stale = Forms(client.get(path + "?lang=ru").text).forms[path + "?lang=ru"]
         form = Forms(page.text).forms[path + "?lang=en"]
         assert form["devices"] == form["playbacks"] == form["transfers"] == ""
         assert (
@@ -144,7 +147,17 @@ def test_account_override_reset_is_scoped_and_autoescaped(policy: PolicyHarness)
             == 200
         )
         assert policy.service.view(policy.actor, target).effective.devices == 9
-        form = Forms(client.get(path).text).forms[path + "?lang=en"]
+        conflict = client.post(
+            path + "?lang=ru", data={**stale, "devices": "3"}, headers={"Origin": ORIGIN}
+        )
+        assert conflict.status_code == 409 and "<form" not in conflict.text
+        assert f'href="{path}?lang=ru"' in conflict.text
+        assert f'href="{path}?lang=en"' in conflict.text
+        refreshed = client.get(path + "?lang=ru")
+        assert f'href="/admin/users/{target}?lang=ru"' in refreshed.text
+        form = Forms(refreshed.text).forms[path + "?lang=ru"]
+        assert (form["devices"], form["playbacks"], form["transfers"]) == ("9", "", "1")
+        assert int(form["expected_account_revision"]) > int(stale["expected_account_revision"])
         assert (
             client.post(
                 path,
@@ -157,6 +170,7 @@ def test_account_override_reset_is_scoped_and_autoescaped(policy: PolicyHarness)
         assert reset.account_revision == 2 and reset.effective == reset.defaults
         denied = client.get(f"/admin/quotas/accounts/{stranger}")
         assert denied.status_code == 403 and "Hidden private account" not in denied.text
+        assert str(stranger) not in denied.text
         assert "Hidden private account" not in client.get("/admin/quotas").text
 
 

@@ -1,9 +1,12 @@
 """Retain a singleton scanner, its cursor and exact process handle across pages."""
 
+from __future__ import annotations
+
 import math
 import os
 import queue
 import threading
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic, sleep
@@ -29,23 +32,26 @@ from autplay.runtime.resource_io_deadline import ResourceIoDeadline
 
 
 @dataclass
-class _Request:
-    maximum: int
+class _Request[C, R]:
+    command: C
+    terminal: bool = False
     done: threading.Event = field(default_factory=threading.Event)
-    page: InventoryPage | None = None
+    page: R | None = None
     error: ResourceAdmissionError | None = None
 
 
 @dataclass
-class _Scanner:
+class _Scanner[C, R]:
     child: RetainedVaultProcess[MaintenanceTicket]
-    requests: queue.Queue[_Request] = field(default_factory=lambda: queue.Queue(maxsize=1))
+    requests: queue.Queue[_Request[C, R]] = field(default_factory=lambda: queue.Queue(maxsize=1))
     done: threading.Event = field(default_factory=threading.Event)
     launch_gate: threading.Event = field(default_factory=threading.Event)
     launch_permitted: bool = False
+    exchanging: threading.Event = field(default_factory=threading.Event)
+    renewal_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
-class ProcessVaultInventoryCursor:
+class RetainedMaintenanceCursor[C, R](ABC):
     """One page caller and one pipe owner; capacity also stays charged while idle.
 
     The supervisor can stop a child while its sole worker is blocked in a pipe or
@@ -58,24 +64,43 @@ class ProcessVaultInventoryCursor:
         repository: MaintenanceRepository,
         root: Path,
         *,
-        launch: ChildLaunch = vault_inventory_child_launch,
+        launch: ChildLaunch,
     ) -> None:
         self._repository = repository
         self._root = Path(os.path.abspath(root))
         self._launch = launch
         self._owner = uuid4()
         self._lock = threading.Lock()
-        self._scanner: _Scanner | None = None
+        self._scanner: _Scanner[C, R] | None = None
         self._busy = False
         self._closing = False
         self._exhausted = False
         self._error: ResourceAdmissionError | None = None
 
-    def next_page(self, *, maximum: int = MAX_INVENTORY_WORK) -> InventoryPage:
-        if type(maximum) is not int or not 1 <= maximum <= MAX_INVENTORY_WORK:
-            raise ValueError("vault_inventory_limit_invalid")
-        until = monotonic() + 5
-        request = _Request(maximum)
+    @abstractmethod
+    def _ticket(self, execution_id: UUID) -> MaintenanceTicket: ...
+
+    def _initial(self, ticket: MaintenanceTicket) -> dict[str, object]:
+        return {"version": 1, "root": str(self._root), **result_identity(ticket)}
+
+    @abstractmethod
+    def _exchange(
+        self, child: RetainedVaultProcess[MaintenanceTicket], sequence: int, command: C
+    ) -> tuple[R, bool]: ...
+
+    @abstractmethod
+    def _end(self) -> R: ...
+
+    def _response_timeout(self, command: C) -> float:
+        return 5
+
+    def _check_authority(self) -> None:
+        """Long-running commands may need their own lease in addition to the slot."""
+        return None
+
+    def _submit(self, command: C) -> R:
+        until = monotonic() + self._response_timeout(command)
+        request: _Request[C, R] = _Request(command)
         with self._lock:
             if self._error is not None:
                 raise self._error
@@ -84,15 +109,13 @@ class ProcessVaultInventoryCursor:
             if self._busy:
                 raise ResourceAdmissionError("maintenance_busy")
             if self._exhausted:
-                return InventoryPage((), 0, True)
+                return self._end()
             self._busy = True
             scanner = self._scanner
             fresh = scanner is None
             if scanner is None:
                 execution_id = uuid4()
-                ticket = MaintenanceTicket(
-                    execution_id, self._owner, None, execution_id, MaintenanceAction.INVENTORY
-                )
+                ticket = self._ticket(execution_id)
                 scanner = _Scanner(
                     RetainedVaultProcess(
                         ticket, ResourceIoDeadline(monotonic()), launch=self._launch
@@ -115,7 +138,7 @@ class ProcessVaultInventoryCursor:
             with self._lock:
                 if self._closing:
                     raise ResourceAdmissionError("maintenance_closed")
-                if not request.page.exhausted:
+                if not request.terminal:
                     scanner.child.deadline.check()
                 return request.page
         except BaseException:
@@ -146,7 +169,7 @@ class ProcessVaultInventoryCursor:
             scanner.done.wait(timeout)
         return self.pending()
 
-    def _start(self, scanner: _Scanner) -> None:
+    def _start(self, scanner: _Scanner[C, R]) -> None:
         try:
             threading.Thread(
                 target=self._work, args=(scanner,), name="vault-inventory", daemon=True
@@ -163,7 +186,7 @@ class ProcessVaultInventoryCursor:
             scanner.launch_gate.set()
 
     @staticmethod
-    def _supervise(scanner: _Scanner) -> None:
+    def _supervise(scanner: _Scanner[C, R]) -> None:
         scanner.launch_gate.wait()
         if not scanner.launch_permitted:
             return
@@ -172,7 +195,7 @@ class ProcessVaultInventoryCursor:
                 scanner.child.request_stop()
                 return
 
-    def _renew(self, scanner: _Scanner, identity: ProcessIdentity) -> None:
+    def _renew(self, scanner: _Scanner[C, R], identity: ProcessIdentity) -> None:
         child = scanner.child
         sequence = child.deadline.begin_renewal()
         status = self._repository.status(child.ticket)
@@ -185,13 +208,25 @@ class ProcessVaultInventoryCursor:
         if not child.deadline.finish_renewal(sequence, succeeded=valid):
             raise ResourceAdmissionError("maintenance_execution_stale")
 
-    def _work(self, scanner: _Scanner) -> None:
+    def _keep_alive(self, scanner: _Scanner[C, R], identity: ProcessIdentity) -> None:
+        # Keep the independent deadline supervisor free to stop a blocked read or RPC.
+        try:
+            while not scanner.done.wait(1):
+                if scanner.exchanging.is_set():
+                    with scanner.renewal_lock:
+                        if scanner.exchanging.is_set():
+                            self._check_authority()
+                            self._renew(scanner, identity)
+        except Exception:
+            scanner.child.request_stop()
+
+    def _work(self, scanner: _Scanner[C, R]) -> None:
         scanner.launch_gate.wait()
         if not scanner.launch_permitted:
             return
         child = scanner.child
-        request: _Request | None = None
-        terminal_page: InventoryPage | None = None
+        request: _Request[C, R] | None = None
+        terminal_page: R | None = None
         error: ResourceAdmissionError | None = None
         try:
             prepared = self._repository.prepare(child.ticket)
@@ -199,10 +234,11 @@ class ProcessVaultInventoryCursor:
                 raise ResourceAdmissionError("maintenance_execution_stale")
             identity = child.spawn()
             child.allow_go(self._repository.start(child.ticket, identity))
-            child.go({"version": 1, "root": str(self._root), **result_identity(child.ticket)})
+            child.go(self._initial(child.ticket))
             tag, payload = child.read_result()
             if tag != b"R" or decode_document(payload) != result_identity(child.ticket):
                 raise ResourceAdmissionError("maintenance_storage_failed")
+            watching = False
             sequence, renewed_at = 0, monotonic()
             while True:
                 child.deadline.check()
@@ -217,16 +253,25 @@ class ProcessVaultInventoryCursor:
                 self._renew(scanner, identity)
                 renewed_at = monotonic()
                 sequence += 1
-                tag, payload = child.inventory_page(page_command(sequence, request.maximum))
-                if tag != b"R":
-                    raise ResourceAdmissionError("maintenance_storage_failed")
-                page = decode_page(
-                    decode_document(payload, maximum=MAX_INVENTORY_REPLY_BYTES),
-                    claim_id=child.ticket.claim_id,
-                    sequence=sequence,
-                    maximum=request.maximum,
-                )
-                if page.exhausted:
+                if self._response_timeout(request.command) > 5:
+                    if not watching:
+                        threading.Thread(
+                            target=self._keep_alive,
+                            args=(scanner, identity),
+                            name="vault-maintenance-renewal",
+                            daemon=True,
+                        ).start()
+                        watching = True
+                    scanner.exchanging.set()
+                try:
+                    page, request.terminal = self._exchange(child, sequence, request.command)
+                finally:
+                    if watching:
+                        scanner.exchanging.clear()
+                        # Wait for the last renewal before returning a result or renewing again.
+                        with scanner.renewal_lock:
+                            child.deadline.check()
+                if request.terminal:
                     while (proof := child.exit_evidence(identity)) is None:
                         child.deadline.check()
                         sleep(0.01)
@@ -269,7 +314,7 @@ class ProcessVaultInventoryCursor:
                 waiting.error = error or ResourceAdmissionError("maintenance_closed")
                 waiting.done.set()
 
-    def _drain(self, scanner: _Scanner) -> None:
+    def _drain(self, scanner: _Scanner[C, R]) -> None:
         child = scanner.child
         while True:
             try:
@@ -294,8 +339,46 @@ class ProcessVaultInventoryCursor:
                 pass
             sleep(0.1)
 
-    def _forget(self, scanner: _Scanner) -> None:
+    def _forget(self, scanner: _Scanner[C, R]) -> None:
         with self._lock:
             if self._scanner is scanner:
                 self._scanner = None
         scanner.done.set()
+
+
+class ProcessVaultInventoryCursor(RetainedMaintenanceCursor[int, InventoryPage]):
+    def __init__(
+        self,
+        repository: MaintenanceRepository,
+        root: Path,
+        *,
+        launch: ChildLaunch = vault_inventory_child_launch,
+    ) -> None:
+        super().__init__(repository, root, launch=launch)
+
+    def next_page(self, *, maximum: int = MAX_INVENTORY_WORK) -> InventoryPage:
+        if type(maximum) is not int or not 1 <= maximum <= MAX_INVENTORY_WORK:
+            raise ValueError("vault_inventory_limit_invalid")
+        return self._submit(maximum)
+
+    def _ticket(self, execution_id: UUID) -> MaintenanceTicket:
+        return MaintenanceTicket(
+            execution_id, self._owner, None, execution_id, MaintenanceAction.INVENTORY
+        )
+
+    def _end(self) -> InventoryPage:
+        return InventoryPage((), 0, True)
+
+    def _exchange(
+        self, child: RetainedVaultProcess[MaintenanceTicket], sequence: int, command: int
+    ) -> tuple[InventoryPage, bool]:
+        tag, payload = child.inventory_page(page_command(sequence, command))
+        if tag != b"R":
+            raise ResourceAdmissionError("maintenance_storage_failed")
+        page = decode_page(
+            decode_document(payload, maximum=MAX_INVENTORY_REPLY_BYTES),
+            claim_id=child.ticket.claim_id,
+            sequence=sequence,
+            maximum=command,
+        )
+        return page, page.exhausted

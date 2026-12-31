@@ -41,6 +41,7 @@ _COMMON_ENV_FIELDS: Final = {
     "database_statement_timeout_ms": "DATABASE_STATEMENT_TIMEOUT_MS",
     "log_level": "LOG_LEVEL",
     "vault_root": "VAULT_ROOT",
+    "vault_replica_root": "VAULT_REPLICA_ROOT",
     "vault_max_object_bytes": "VAULT_MAX_OBJECT_BYTES",
     "vault_max_chunk_bytes": "VAULT_MAX_CHUNK_BYTES",
     "vault_session_ttl_seconds": "VAULT_SESSION_TTL_SECONDS",
@@ -92,10 +93,12 @@ _API_ENV_FIELDS: Final = {
     "native_history_start_utc": "NATIVE_HISTORY_START_UTC",
     "direct_vault_upload_enabled": "DIRECT_VAULT_UPLOAD_ENABLED",
     "admin_web_origin": "ADMIN_WEB_ORIGIN",
+    "admin_web_next_origin": "ADMIN_WEB_NEXT_ORIGIN",
     "admin_api_metrics_peers": "ADMIN_API_METRICS_PEERS",
     "admin_web_source_hmac_secret": "ADMIN_WEB_SOURCE_HMAC_SECRET",
     "admin_web_csrf_hmac_secret": "ADMIN_WEB_CSRF_HMAC_SECRET",
     "admin_backup_targets_json": "ADMIN_BACKUP_TARGETS_JSON",
+    "admin_service_socket": "ADMIN_SERVICE_SOCKET",
     "admin_backup_control_root": "ADMIN_BACKUP_CONTROL_ROOT",
     "admin_acquisition_control_root": "ADMIN_ACQUISITION_CONTROL_ROOT",
     "catalogue_acquisition_control_root": "CATALOGUE_ACQUISITION_CONTROL_ROOT",
@@ -124,6 +127,7 @@ _WORKER_ENV_FIELDS: Final = {
     "metadata_proxy": "METADATA_PROXY",
     "worker_cgroup_root": "WORKER_CGROUP_ROOT",
     "worker_id": "WORKER_ID",
+    "service_gate_file": "SERVICE_GATE_FILE",
     "poll_interval_seconds": "WORKER_POLL_INTERVAL_SECONDS",
     "lease_seconds": "WORKER_LEASE_SECONDS",
     "heartbeat_seconds": "WORKER_HEARTBEAT_SECONDS",
@@ -204,6 +208,7 @@ class _ExplicitSettings(BaseSettings):
     database_statement_timeout_ms: int = Field(default=5_000, ge=100, le=120_000)
     log_level: str = "INFO"
     vault_root: Path = Field(default_factory=lambda: Path.cwd() / "var" / "vault")
+    vault_replica_root: Path | None = Field(default=None, repr=False)
     vault_max_object_bytes: int = Field(
         default=2 * 1024 * 1024 * 1024, ge=1, le=2 * 1024 * 1024 * 1024
     )
@@ -249,6 +254,21 @@ class _ExplicitSettings(BaseSettings):
         if normalized not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
             raise ValueError("unsupported log level")
         return normalized
+
+    @model_validator(mode="after")
+    def _separate_replica(self) -> Self:
+        if self.vault_replica_root is not None:
+            root = self.vault_root
+            replica = self.vault_replica_root
+            # The API configuration does not require the offline volume to be mounted.
+            if (
+                not replica.is_absolute()
+                or ".." in replica.parts
+                or replica.is_relative_to(root)
+                or root.is_relative_to(replica)
+            ):
+                raise ValueError("the read-only Vault replica must have a separate absolute root")
+        return self
 
     @field_validator("vault_root")
     @classmethod
@@ -379,6 +399,7 @@ class ApiSettings(_ExplicitSettings):
     # writer only when an operator opts in explicitly.
     direct_vault_upload_enabled: bool = False
     admin_web_origin: str | None = Field(default=None, min_length=1, max_length=2048)
+    admin_web_next_origin: str | None = Field(default=None, min_length=1, max_length=2048)
     admin_api_metrics_peers: str | None = Field(default=None, min_length=1, max_length=280)
     admin_web_source_hmac_secret: SecretStr | None = Field(
         default=None, repr=False, min_length=32, max_length=4_096
@@ -387,6 +408,15 @@ class ApiSettings(_ExplicitSettings):
         default=None, repr=False, min_length=32, max_length=4_096
     )
     admin_backup_targets_json: str | None = Field(default=None, min_length=2, max_length=32_768)
+    admin_service_socket: Path | None = Field(default=None, repr=False)
+
+    @field_validator("admin_service_socket")
+    @classmethod
+    def _service_socket(cls, value: Path | None) -> Path | None:
+        if value is not None and (not value.is_absolute() or ".." in value.parts):
+            raise ValueError("invalid service socket")
+        return value
+
     admin_backup_control_root: Path | None = None
     admin_acquisition_control_root: Path | None = None
     catalogue_acquisition_control_root: Path | None = None
@@ -510,6 +540,41 @@ class ApiSettings(_ExplicitSettings):
             ):
                 raise ValueError("admin Web source and CSRF HMAC secrets must differ")
             _validate_admin_web_origin(self.admin_web_origin, profile=self.profile)
+        if self.admin_web_next_origin is not None:
+            if (
+                not self.admin_passkeys_enabled
+                or self.admin_web_next_origin == self.admin_web_origin
+            ):
+                raise ValueError(
+                    "the proposed origin requires passkeys and a distinct HTTPS address"
+                )
+            _validate_admin_web_origin(
+                self.admin_web_next_origin, profile=RuntimeProfile.PRODUCTION
+            )
+        if self.admin_passkeys_enabled:
+            mobile_hosts = {
+                urlsplit(value).hostname
+                for value in (self.profile_api_origin, self.profile_stream_origin)
+            }
+            for address in (self.admin_web_origin, self.admin_web_next_origin):
+                if address is None:
+                    continue
+                name = urlsplit(address).hostname
+                if (
+                    not name
+                    or name in mobile_hosts
+                    or not _is_std3_ascii_host(name)
+                    or name.rsplit(".", 1)[-1].isdigit()
+                    or (
+                        "." not in name
+                        and not (
+                            name == "localhost" and self.profile is not RuntimeProfile.PRODUCTION
+                        )
+                    )
+                ):
+                    raise ValueError("passkeys require a dedicated DNS host")
+        if self.admin_service_socket is not None and not self.admin_web_enabled:
+            raise ValueError("Admin service control requires enabled Admin Web")
         backup_values = (
             self.admin_backup_targets_json is not None,
             self.admin_backup_control_root is not None,
@@ -575,6 +640,15 @@ class WorkerSettings(_ExplicitSettings):
     acoustid_client_key: SecretStr = Field(default=SecretStr(""), repr=False)
     metadata_proxy: SecretStr | None = Field(default=None, repr=False)
     acoustid_user_key: SecretStr = Field(default=SecretStr(""), repr=False)
+    service_gate_file: Path | None = Field(default=None, repr=False)
+
+    @field_validator("service_gate_file")
+    @classmethod
+    def _gate_path(cls, value: Path | None) -> Path | None:
+        if value is not None and (not value.is_absolute() or ".." in value.parts):
+            raise ValueError("invalid service gate")
+        return value
+
     worker_id: str | None = Field(default=None, min_length=1, max_length=300)
     worker_cgroup_root: Path | None = None
     vault_tool_timeout_seconds: float = Field(default=60.0, ge=1.0, le=300.0)
@@ -912,7 +986,16 @@ def _validate_admin_web_origin(value: str, *, profile: RuntimeProfile) -> None:
     assert host is not None
     canonical_host = f"[{host}]" if ":" in host else host
     canonical_authority = canonical_host if port is None else f"{canonical_host}:{port}"
-    if not host.isascii() or parsed.netloc != canonical_authority:
+    try:
+        normalized = ip_address(host).compressed == host and "%" not in host
+    except ValueError:
+        normalized = _is_std3_ascii_host(host) and not host.endswith(".")
+    if (
+        not normalized
+        or port == 0
+        or not host.isascii()
+        or value != f"{parsed.scheme}://{canonical_authority}"
+    ):
         raise ValueError("admin Web origin host must be normalized ASCII lowercase")
     if parsed.scheme == "http" and (
         profile is RuntimeProfile.PRODUCTION or host not in {"127.0.0.1", "::1"}

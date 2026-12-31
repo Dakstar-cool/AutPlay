@@ -105,6 +105,9 @@ class WebAdminRepository(Protocol):
     def revoke_all_browser_sessions_local(
         self, user_id: UUID, operation_id: UUID, now: datetime
     ) -> int: ...
+    def secure_browser_access_local(
+        self, user_id: UUID, operation_id: UUID, now: datetime
+    ) -> tuple[int, int]: ...
 
 
 class WebAdminUnitOfWork(Protocol):

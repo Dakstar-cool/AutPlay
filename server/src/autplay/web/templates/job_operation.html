@@ -1,0 +1,13 @@
+<section class="section-card" aria-label="{{ t('jobs_fix_status') }}">
+  {% if operation.title is defined %}
+  <h2>{{ t(operation.title) }}</h2>
+  <dl class="health-metrics">
+    <div><dt>{{ t("jobs_fix_accepted") }}</dt><dd>{{ operation.accepted }}</dd></div>
+    <div><dt>{{ t("jobs_fix_checked") }}</dt><dd>{{ operation.checked }}</dd></div>
+    <div><dt>{{ t("job_selected") }}</dt><dd>{{ operation.selected }}</dd></div>
+    <div><dt>{{ t("jobs_fix_applied") }}</dt><dd>{{ operation.applied }}</dd></div>
+  </dl>
+  {% endif %}
+  <p role="status">{{ t(operation.message) }}</p>
+  <a class="button secondary" href="/admin/jobs/operations/{{ operation_id }}?lang={{ locale }}">{{ t("jobs_fix_check") }}</a>
+</section>

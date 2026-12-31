@@ -34,8 +34,11 @@
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (button.disabled || !form.reportValidity()) return;
+      const restoreFocus = document.activeElement === button;
       button.disabled = true;
+      button.setAttribute("aria-busy", "true");
       status.textContent = "";
+      const pending = setTimeout(() => { status.textContent = form.dataset.pending; }, 350);
       const fields = Object.fromEntries(new FormData(form));
       const registration = form.dataset.passkey === "register";
       const prefix = registration ? "/admin/passkeys" : "/admin/login/passkey";
@@ -54,8 +57,11 @@
         window.location.assign(`${registration ? "/admin/passkeys" : "/admin/"}?lang=${document.documentElement.lang}`);
       } catch {
         status.textContent = form.dataset.error;
-      } finally {
         button.disabled = false;
+        if (restoreFocus && document.activeElement === document.body) button.focus({preventScroll: true});
+      } finally {
+        clearTimeout(pending);
+        button.removeAttribute("aria-busy");
       }
     });
   });

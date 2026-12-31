@@ -54,9 +54,7 @@ def create_backup_control_router(
                 discovery_enabled=discovery_enabled,
                 discovery_automation_enabled=discovery_automation_enabled,
             ),
-            "language_url": (
-                f"{request.url.path}?lang={'en' if locale(request) == 'ru' else 'ru'}"
-            ),
+            "language_url": f"/admin/recovery?lang={'en' if locale(request) == 'ru' else 'ru'}",
         }
 
     def problem(request: Request, error: Exception) -> Response:
@@ -111,11 +109,11 @@ def create_backup_control_router(
                 )
             return problem(request, error)
         policy = snapshot.policy
-        flash = None
+        notice = None
         if request.query_params.get("saved") == "1":
-            flash = "backup_policy_saved"
+            notice = "backup_policy_saved"
         elif request.query_params.get("requested") == "1":
-            flash = "backup_requested"
+            notice = "backup_requested"
         response = apply_admin_security_headers(
             HTMLResponse(
                 renderer.render(
@@ -123,7 +121,7 @@ def create_backup_control_router(
                     locale=locale(request),
                     context={
                         **base(request),
-                        "flash": flash,
+                        "notice": notice,
                         "unavailable": False,
                         "snapshot": snapshot,
                         "policy": policy,

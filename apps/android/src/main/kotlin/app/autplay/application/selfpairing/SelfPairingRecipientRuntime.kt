@@ -1,11 +1,12 @@
 package app.autplay.application.selfpairing
 
 import app.autplay.application.accountrecovery.hasAccountRecoveryPendingRecipient
-
 import app.autplay.application.profilepairing.FirstBindCeremonyGate
 import app.autplay.application.profilepairing.FirstBindCeremonyOwner
+import app.autplay.application.profilepairing.OriginNormalizer
 import app.autplay.application.profilepairing.PairingNetworkResult
 import app.autplay.application.profilepairing.ProfilePairingPort
+import app.autplay.application.profilepairing.requireNoPortableEnrollment
 import app.autplay.application.profilepairing.requirePortableAccountCompatible
 import app.autplay.application.profilepairing.markPortableServerEnrollmentAttempt
 import app.autplay.application.publicaccess.ActiveProfileGate
@@ -29,7 +30,7 @@ sealed interface SelfPairingRecipientState {
     data object Working : SelfPairingRecipientState
     data class AwaitingTrust(val serverLabel: String, val identity: SelfPairingIdentity, val expiresAt: Instant) : SelfPairingRecipientState
     data class WaitingForApproval(val status: SelfPairingStatus) : SelfPairingRecipientState
-    data class AwaitingAccountConfirmation(val status: SelfPairingStatus) : SelfPairingRecipientState
+    data class AwaitingAccountConfirmation(val status: SelfPairingStatus, val apiOrigin: String) : SelfPairingRecipientState
     data class Finished(val status: String) : SelfPairingRecipientState
     data class Blocked(val code: String, val pending: Boolean) : SelfPairingRecipientState
     data object Connected : SelfPairingRecipientState
@@ -63,6 +64,7 @@ class SelfPairingRecipientRuntime(
     private val now: () -> Instant = Instant::now,
     private val allowDevelopmentHttp: Boolean = false,
     private val hasPreviousSignIn: suspend (SelfPairingIdentity) -> Boolean = { false },
+    private val onDurableBinding: suspend (SelfPairingBindingIntent) -> Unit = {},
 ) {
     private val store = SelfPairingPendingStore(credentials)
     private val mutex = Mutex()
@@ -72,16 +74,26 @@ class SelfPairingRecipientRuntime(
     private var lastPoll: Instant? = null
 
     suspend fun inspectQr(raw: ByteArray) = operation {
+        if (mutable.value != SelfPairingRecipientState.Idle) return@operation
+        mutable.value = SelfPairingRecipientState.Working
         require(firstBind.reserve(OWNER)) { "FIRST_BIND_CEREMONY_BUSY" }
         require(store.read(ROLE) == null) { "SELF_PAIRING_RESUME_REQUIRED" }
         requireUnbound()
-        val qr = SelfPairingQr.parse(raw, now(), allowDevelopmentHttp)
+        val qr = try { SelfPairingQr.parse(raw, now(), allowDevelopmentHttp) }
+        catch (failure: Exception) {
+            if (failure.message == "SELF_PAIRING_QR_EXPIRED") throw failure
+            if (raw.size in 2..2048 && runCatching {
+                OriginNormalizer.normalize(raw.toString(Charsets.UTF_8).trim(), allowUnsafeDevelopmentHttp = true)
+            }.isSuccess) error("SELF_PAIRING_SERVER_QR")
+            error("SELF_PAIRING_QR_INVALID")
+        }
         try {
             require(!ServerProfileId(qr.identity.serverInstanceId).isReservedCredentialProfile()) { "RESERVED_CREDENTIAL_PROFILE" }
             val discovered = discovery.discovery(qr.identity.apiOrigin)
             require(discovered is PairingNetworkResult.Success) { "SELF_PAIRING_DISCOVERY_REQUIRED" }
             val doc = discovered.value
             try {
+                require(1 in doc.supportedApiMajors) { "capability_missing" }
                 require(doc.identity.serverInstanceId == qr.identity.serverInstanceId &&
                     doc.identity.identityEpoch == qr.identity.epoch &&
                     doc.identity.identityThumbprintSha256 == qr.identity.thumbprint &&
@@ -98,12 +110,13 @@ class SelfPairingRecipientRuntime(
 
     /** Called only by the explicit trust button for the currently displayed discovery. */
     suspend fun confirmTrust() = operation {
+        if (mutable.value !is SelfPairingRecipientState.AwaitingTrust) return@operation
         val current = requireNotNull(proposal) { "SELF_PAIRING_TRUST_REQUIRED" }
-        require(mutable.value is SelfPairingRecipientState.AwaitingTrust)
         require(firstBind.isReservedBy(OWNER))
         requireUnbound()
         require(current.qr.expiresAt.isAfter(now())) { "SELF_PAIRING_EXPIRED" }
         require(store.read(ROLE) == null) { "SELF_PAIRING_RESUME_REQUIRED" }
+        mutable.value = SelfPairingRecipientState.Working
         val generation = UUID.randomUUID().toString()
         val alias = "autplay.self.pairing.$generation"
         keys.ensure(alias)
@@ -131,22 +144,26 @@ class SelfPairingRecipientRuntime(
     /** Startup/retry uses the encrypted exact request, including after the QR deadline. */
     suspend fun resume() = operation {
         val pending = store.read(ROLE) ?: return@operation
+        if (mutable.value == SelfPairingRecipientState.Idle) mutable.value = SelfPairingRecipientState.Working
         require(firstBind.reserve(OWNER)) { "FIRST_BIND_CEREMONY_BUSY" }
         validatePending(pending)
         if (pending.text("stage") == "TERMINAL") {
             mutable.value = SelfPairingRecipientState.Finished(pending.text("terminal_state"))
             return@operation
         }
-        if (pending.text("stage") == "EXCHANGE_PENDING" && finishIfDurable(pending)) return@operation
+        if (pending.text("stage") == "EXCHANGE_PENDING") {
+            mutable.value = SelfPairingRecipientState.Working
+            exchangePending(pending)
+            return@operation
+        }
         requireUnbound()
-        if (pending.text("stage") != "EXCHANGE_PENDING" && !pending.instant("expires_at").isAfter(now())) {
+        if (!pending.instant("expires_at").isAfter(now())) {
             mutable.value = SelfPairingRecipientState.Finished("EXPIRED")
             return@operation
         }
         when (pending.text("stage")) {
             "CLAIM_PENDING" -> claimPending(pending)
             "WAITING" -> pollPending(pending)
-            "EXCHANGE_PENDING" -> exchangePending(pending)
             else -> error("SELF_PAIRING_PENDING_INVALID")
         }
     }
@@ -169,18 +186,22 @@ class SelfPairingRecipientRuntime(
             mutable.value = SelfPairingRecipientState.Finished("EXPIRED")
             return@operation
         }
-        pollPending(pending)
+        // A lost claim is retried only by resume(), with the exact original request.
+        if (pending.text("stage") == "WAITING") pollPending(pending)
     }
 
     suspend fun confirmAccount(accountId: String) = operation {
+        val visible = mutable.value as? SelfPairingRecipientState.AwaitingAccountConfirmation ?: return@operation
         require(firstBind.isReservedBy(OWNER)) { "FIRST_BIND_CEREMONY_BUSY" }
-        val visible = mutable.value as? SelfPairingRecipientState.AwaitingAccountConfirmation
-            ?: error("SELF_PAIRING_ACCOUNT_CONFIRMATION_REQUIRED")
         require(visible.status.accountId == accountId)
         val pending = requireNotNull(store.read(ROLE))
         require(pending.text("stage") == "WAITING")
         validatePending(pending)
         requireUnbound()
+        if (!pending.instant("expires_at").isAfter(now())) {
+            mutable.value = SelfPairingRecipientState.Finished("EXPIRED")
+            return@operation
+        }
         credentials.requirePortableAccountCompatible(accountId)
         val claim = claim(pending)
         require(visible.status.claimHash == claim.text("request_sha256"))
@@ -213,6 +234,7 @@ class SelfPairingRecipientRuntime(
             runCatching { keys.delete(pending.text("key_alias")) }
         }
         proposal?.close(); proposal = null
+        lastPoll = null
         firstBind.release(OWNER)
         mutable.value = SelfPairingRecipientState.Idle
     }
@@ -223,18 +245,19 @@ class SelfPairingRecipientRuntime(
         val status = validateStatus(pending, result)
         val updated = JsonObject(pending + ("stage" to JsonPrimitive("WAITING")))
         store.write(ROLE, updated)
-        present(status)
+        present(status, identity(pending))
     }
 
     private suspend fun pollPending(pending: JsonObject) {
         if (lastPoll?.plusSeconds(2)?.isAfter(now()) == true) return
         lastPoll = now()
         val claim = claim(pending)
-        val request = SelfPairingProof.request("poll", identity(pending), pending.text("ceremony_id"), mapOf(
+        val server = identity(pending)
+        val request = SelfPairingProof.request("poll", server, pending.text("ceremony_id"), mapOf(
             "claim_id" to JsonPrimitive(claim.text("claim_id")), "claim_request_sha256" to JsonPrimitive(claim.text("request_sha256")),
         ), keys, pending.text("key_alias"), now())
         val secret = pending.text("poll_secret").toByteArray(Charsets.US_ASCII)
-        try { present(validateStatus(pending, transport.recipient(identity(pending), "poll", pending.text("ceremony_id"), secret, request))) }
+        try { present(validateStatus(pending, transport.recipient(server, "poll", pending.text("ceremony_id"), secret, request)), server) }
         finally { request.fill(0); secret.fill(0) }
     }
 
@@ -260,7 +283,14 @@ class SelfPairingRecipientRuntime(
     }
 
     private suspend fun finishIfDurable(pending: JsonObject): Boolean {
-        if (!binding.isDurable(intent(pending))) return false
+        val target = intent(pending)
+        if (!binding.isDurable(target)) return false
+        // Keep EXCHANGE_PENDING until the confirmed owner is published. A retry of this
+        // step must never mint another session, even after the original QR has expired.
+        credentials.requireNoPortableEnrollment()
+        require(!credentials.hasAccountRecoveryPendingRecipient() &&
+            !credentials.hasPublicAccessPendingRegistration()) { "FIRST_BIND_CEREMONY_BUSY" }
+        onDurableBinding(target)
         store.clear(ROLE)
         firstBind.release(OWNER)
         mutable.value = SelfPairingRecipientState.Connected
@@ -337,9 +367,9 @@ class SelfPairingRecipientRuntime(
         return status
     }
 
-    private fun present(status: SelfPairingStatus) {
+    private fun present(status: SelfPairingStatus, server: SelfPairingIdentity) {
         mutable.value = when {
-            status.state == "APPROVED" -> SelfPairingRecipientState.AwaitingAccountConfirmation(status)
+            status.state == "APPROVED" -> SelfPairingRecipientState.AwaitingAccountConfirmation(status, server.apiOrigin)
             status.state == "EXCHANGED" -> SelfPairingRecipientState.Blocked("SELF_PAIRING_RESUME_REQUIRED", pending = true)
             status.terminal -> SelfPairingRecipientState.Finished(status.state)
             else -> SelfPairingRecipientState.WaitingForApproval(status)
@@ -350,7 +380,11 @@ class SelfPairingRecipientRuntime(
         try { block() } catch (failure: CancellationException) { throw failure }
         catch (failure: Exception) {
             val pending = runCatching { store.read(ROLE) != null }.getOrDefault(true)
-            if (!pending && proposal == null) firstBind.release(OWNER)
+            if (!pending) {
+                proposal?.close()
+                proposal = null
+                firstBind.release(OWNER)
+            }
             val code = if (failure is SelfPairingRemoteFailure) failure.code else failure.message?.takeIf { it in SAFE_ERRORS } ?: "self_pairing_unavailable"
             mutable.value = SelfPairingRecipientState.Blocked(code, pending)
         }
@@ -372,7 +406,14 @@ class SelfPairingRecipientRuntime(
     private companion object {
         val OWNER = FirstBindCeremonyOwner.SELF_DEVICE_PAIRING
         val ROLE = SelfPairingRole.RECIPIENT
-        val SAFE_ERRORS = setOf("ACCOUNT_CONNECTION_OUTCOME_PENDING", "ACCOUNT_IDENTITY_CONFLICT", "FIRST_BIND_CEREMONY_BUSY", "SELF_PAIRING_RESUME_REQUIRED", "SELF_PAIRING_ACTIVE_PROFILE_FORBIDDEN", "SELF_PAIRING_DISCOVERY_REQUIRED", "SELF_PAIRING_IDENTITY_CHANGED", "SELF_PAIRING_EXPIRED", "SELF_PAIRING_KEY_LOST", "SELF_PAIRING_BINDING_PENDING", "SELF_PAIRING_SOURCE_CANCEL_REQUIRED", "SELF_PAIRING_REUSE_SIGN_IN")
+        val SAFE_ERRORS = setOf(
+            "ACCOUNT_CONNECTION_OUTCOME_PENDING", "ACCOUNT_IDENTITY_CONFLICT", "FIRST_BIND_CEREMONY_BUSY",
+            "SELF_PAIRING_RESUME_REQUIRED", "SELF_PAIRING_ACTIVE_PROFILE_FORBIDDEN", "SELF_PAIRING_DISCOVERY_REQUIRED",
+            "SELF_PAIRING_IDENTITY_CHANGED", "SELF_PAIRING_EXPIRED", "SELF_PAIRING_KEY_LOST", "SELF_PAIRING_BINDING_PENDING",
+            "SELF_PAIRING_SOURCE_CANCEL_REQUIRED", "SELF_PAIRING_REUSE_SIGN_IN", "capability_missing",
+            "SELF_PAIRING_QR_INVALID", "SELF_PAIRING_QR_EXPIRED", "SELF_PAIRING_SERVER_QR",
+            "SELF_PAIRING_ID_REQUIRED", "SELF_PAIRING_ID_PENDING",
+        )
         fun b64(value: ByteArray): String = Base64.getEncoder().encodeToString(value)
     }
 }

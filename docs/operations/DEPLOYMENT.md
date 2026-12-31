@@ -1,5 +1,28 @@
 # Production Deployment Boundary
 
+## Android and Sona 1.1.13
+
+Follow the [1.1.12 → 1.1.13 procedure](CI_RELEASE.md#upgrade-1113) and
+[release notes](../release/RELEASE_NOTES_1.1.13.md). Android build 62 keeps
+Room 37; Sona requires the single `0103_admin_access` head. Determine the live
+starting schema instead of assuming it from a 1.1.12 version label. The original
+tag and intermediate administrative builds use different heads.
+
+Bind the exact source, signed APK, server archive, backup generation and operator
+components to the target acceptance. Domain, DNS and transport changes follow
+their own [Admin Web acceptance](ADMIN_WEB_ACCESS.md); installing this release
+does not authorize an untested network switch.
+
+## Sona with administrative account deletion and Vault integrity jobs
+
+For builds containing `0101_admin_deletion`, `0102_vault_integrity` or
+`0103_admin_access`, follow the [Admin Web migration
+procedure](CI_RELEASE.md#admin-web-revision-after-the-original-1112-build).
+Preserve the independent ledger and verify the worker can finish due purges.
+Check the matching migration head and retain Vault maintenance reservations.
+See [Vault file recovery](OBSERVABILITY.md#vault-file-recovery) for the optional
+read-only source, the required layout and the operator acceptance procedure.
+
 ## Android and Sona 1.1.12
 
 Follow the [1.1.11 → 1.1.12 procedure](CI_RELEASE.md#upgrade-1112) and
@@ -8,7 +31,7 @@ recovery generation, immutable artifacts and acceptance results for each target.
 
 | Component | Update in place | Check before resuming use |
 | --- | --- | --- |
-| Sona 1.1.11 | Deploy the 1.1.12 Linux x86-64 CPU image for API, Web Admin, Stream and workers. Keep the single head `0100_diagnostic_history` without migration. | Verify readiness, retained data and history, sync, playback permissions and [shared acquisition](SHARED_ACQUISITION.md#перед-обновлением) if enabled. |
+| Sona 1.1.11 | Deploy the 1.1.12 Linux x86-64 CPU image for API, Web Admin, Stream and workers. The original tag keeps `0100_diagnostic_history`. The first administrative deletion build uses `0101_admin_deletion` and the first Vault integrity build uses `0102_vault_integrity`. Passkey domain checks require `0103_admin_access`. | Verify readiness, retained data and history, sync, playback permissions and [shared acquisition](SHARED_ACQUISITION.md#перед-обновлением) if enabled. |
 | Android 1.1.11 | Install the signed `app.autplay` build 61 over build 60 with the same signer. Keep Room 37 and all application data. | Compare profile, library, downloads, playback position and queue. Check restart, offline access and sync. |
 
 Test the server first with the previous Android client. Compare first and

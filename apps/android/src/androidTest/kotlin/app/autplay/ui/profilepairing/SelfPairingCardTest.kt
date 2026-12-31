@@ -87,13 +87,24 @@ class SelfPairingCardTest {
     @Test
     fun recipientConfirmationNamesAccountAndNeverSubmitsOnRender() {
         val account = AtomicReference<String?>(null)
-        render(SelfPairingUiState(recipient = SelfPairingRecipientState.AwaitingAccountConfirmation(status("APPROVED"))),
+        val approved = status("APPROVED").copy(accountLabel = "@listener")
+        render(SelfPairingUiState(recipient = SelfPairingRecipientState.AwaitingAccountConfirmation(approved, ORIGIN)),
             SelfPairingActions(confirmAccount = account::set))
-        compose.onNodeWithText("Подключить этот телефон к аккаунту «Моя музыка»?").assertIsDisplayed()
+        compose.onNodeWithText("Сервер аккаунта · $ORIGIN").assertIsDisplayed()
+        compose.onNodeWithText("1234 5678 9012").assertDoesNotExist()
+        compose.onNodeWithText("Убедитесь, что на обоих телефонах одинаковый код:").assertDoesNotExist()
         compose.runOnIdle { assertNull(account.get()) }
         capture("self-pairing-account-ru-dark.png")
-        compose.onNodeWithText("Подключить к этому аккаунту").performScrollTo().performClick()
+        compose.onNodeWithText("Войти как @listener").performScrollTo().assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(ID, account.get()) }
+    }
+
+    @Test
+    fun legacyDisplayNameIsNotPresentedAsARegisteredLogin() {
+        val approved = SelfPairingRecipientState.AwaitingAccountConfirmation(status("APPROVED"), ORIGIN)
+        render(SelfPairingUiState(recipient = approved), localeTag = { "en" })
+        compose.onNodeWithText("Sign in as Моя музыка").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("1234 5678 9012").assertDoesNotExist()
     }
 
     @Test
@@ -135,6 +146,7 @@ class SelfPairingCardTest {
             }
         }
         settle()
+        compose.onNodeWithText("1234 5678 9012").performScrollTo().assertIsDisplayed()
         compose.runOnIdle {
             assertTrue(compose.activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
         }
@@ -190,5 +202,8 @@ class SelfPairingCardTest {
         comparisonCode = "123456789012", accountId = ID, accountLabel = "Моя музыка", approvalOperationId = ID, deviceId = null,
     )
 
-    companion object { private const val ID = "11111111-1111-4111-8111-111111111111" }
+    companion object {
+        private const val ID = "11111111-1111-4111-8111-111111111111"
+        private const val ORIGIN = "https://sona.example"
+    }
 }

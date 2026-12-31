@@ -68,7 +68,9 @@ _UPSERT = text("""
 _FILTER = """
     WHERE minute BETWEEN :start AND :end
       AND (:source = '' OR source = :source) AND (:stage = '' OR stage = :stage)
-      AND (:reason = '' OR reason = :reason) AND (:version = '' OR version = :version)
+      AND (:reason = '' OR reason = :reason
+           OR (:reason = 'errors' AND reason NOT IN ('ok','login_probe')))
+      AND (:version = '' OR version = :version)
 """
 _GROUPS = text(
     """
@@ -79,7 +81,6 @@ _GROUPS = text(
     """
     + _FILTER
     + """
-       AND (NOT :errors_only OR reason NOT IN ('ok','login_probe'))
      GROUP BY source, stage, reason, status, version
      ORDER BY (reason IN ('ok','login_probe')), events DESC, seen DESC,
               source, stage, reason, status, version
@@ -99,11 +100,9 @@ _DAILY = text(
 
 
 def _groups(
-    connection: Connection, params: dict[str, object], *, errors_only: bool
+    connection: Connection, params: dict[str, object], *, limit: int
 ) -> tuple[tuple[DiagnosticSample, ...], int]:
-    rows = connection.execute(
-        _GROUPS, {**params, "errors_only": errors_only, "limit": 256 if errors_only else 100}
-    )
+    rows = connection.execute(_GROUPS, {**params, "limit": limit})
     samples = []
     groups = 0
     for row in rows:
@@ -215,7 +214,7 @@ class PostgresDiagnosticStore:
                 (r.day.isoformat(), int(r.events), int(r.errors or 0))
                 for r in connection.execute(_DAILY, params)
             )
-            rows, groups = _groups(connection, params, errors_only=False)
+            rows, groups = _groups(connection, params, limit=100)
             return DiagnosticReport(
                 rows, versions, sum(d[1] for d in daily), sum(d[2] for d in daily), groups, daily
             )
@@ -223,8 +222,8 @@ class PostgresDiagnosticStore:
     def recent(self) -> tuple[DiagnosticSample, ...]:
         with self._engine.connect() as connection:
             end = _now(connection) // 60
-            params = {**asdict(DiagnosticFilter()), "start": end - 4, "end": end}
-            return _groups(connection, params, errors_only=True)[0]
+            params = {**asdict(DiagnosticFilter(reason="errors")), "start": end - 4, "end": end}
+            return _groups(connection, params, limit=256)[0]
 
     def purge(self) -> None:
         # A long outage must not turn catch-up into an unbounded transaction. Concurrent

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import hmac
+from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
@@ -12,18 +15,27 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Request
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from starlette.responses import (
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+)
 
-from autplay.application.backup_control import BackupControlService
+from autplay.adapters.postgresql.readiness import ReadinessResult
+from autplay.adapters.postgresql.service_control import ServiceAuthorizations
 from autplay.application.follow_admin import FollowAdmin
 from autplay.application.follow_policy import FollowPolicy
 from autplay.application.sona_collection import SonaCollectionService
+from autplay.application.vault_integrity_jobs import VaultIntegrityJobs
 from autplay.application.vault_name_jobs import VaultNameJobs
 from autplay.application.web_admin import LoginChallenge
 from autplay.domain.admin_commands import WAITING_JOB_CANCELLED, AdminCommand
 from autplay.domain.admin_views import (
     AdminConfirmationTarget,
     AdminDashboard,
+    AdminJobOperation,
     AdminPage,
     AdminSessionFilters,
     AdminVaultStatus,
@@ -35,6 +47,8 @@ from autplay.domain.web_admin import (
     WebAdminError,
     WebSessionCredentials,
 )
+from autplay.entrypoints.service_control_http import owner_access, service_router
+from autplay.entrypoints.vault_integrity_http import create_integrity_router
 from autplay.runtime.api_diagnostics import STAGES
 from autplay.runtime.api_metrics_peers import ApiMetricsPeers
 from autplay.runtime.diagnostic_history import (
@@ -46,6 +60,7 @@ from autplay.runtime.diagnostic_history import (
 )
 from autplay.runtime.metrics import ApiMetricPoint, RuntimeMetrics
 from autplay.runtime.web_security import (
+    MAX_FORM_BYTES,
     WebCookieProfile,
     apply_admin_security_headers,
     canonical_form_request_hash,
@@ -55,11 +70,13 @@ from autplay.runtime.web_security import (
     require_exact_origin,
     source_rate_key,
 )
-from autplay.web.job_selection import parse_selection, sign_selection
+from autplay.web.job_selection import parse_selection, sign_selection, sign_waiting_job
+from autplay.web.maintenance import connection_errors, maintenance_context, maintenance_report
 from autplay.web.presentation import (
     NavigationItem,
     api_traffic_context,
     dashboard_context,
+    job_operation_context,
     job_queue_context,
     job_title_key,
     jobs_context,
@@ -91,6 +108,7 @@ class AdminViewsHttp(Protocol):
         limit: int = 100,
         after: str | None = None,
         session_filters: AdminSessionFilters | None = None,
+        audit_search: str = "",
         hide_completed: bool = False,
     ) -> AdminPage: ...
     def status(self, actor: WebActor, surface: str) -> object: ...
@@ -102,6 +120,7 @@ class AdminCommandsHttp(Protocol):
     def cancel_enrollment_invitation(self, command: AdminCommand) -> dict[str, object]: ...
     def job_selection(self, command: AdminCommand) -> dict[str, object]: ...
     def cancel_waiting_job(self, command: AdminCommand) -> dict[str, object]: ...
+    def job_operation(self, actor: WebActor, operation_id: UUID) -> AdminJobOperation | None: ...
     def revoke_android_device(self, command: AdminCommand) -> dict[str, object]: ...
     def revoke_android_session(self, command: AdminCommand) -> dict[str, object]: ...
 
@@ -267,15 +286,18 @@ def create_admin_web_router(
     sona_collection: SonaCollectionService | None = None,
     follow_admin: FollowAdmin | None = None,
     name_jobs: VaultNameJobs | None = None,
+    integrity_jobs: VaultIntegrityJobs | None = None,
+    service_authorizations: ServiceAuthorizations | None = None,
+    service_socket: Path | None = None,
     device_admission: DeviceAdmissionWebHttp | None = None,
     passkeys_enabled: bool = False,
     users_enabled: bool = False,
     quotas_enabled: bool = False,
-    backups: BackupControlService | None = None,
     vault_low_disk_bytes: int = 0,
     metrics: RuntimeMetrics | None = None,
     metrics_peers: ApiMetricsPeers | None = None,
     diagnostic_store: DiagnosticStore | None = None,
+    readiness_check: Callable[[], ReadinessResult] | None = None,
 ) -> APIRouter:
     if len(source_secret) < 32:
         raise ValueError("admin Web source secret must be at least 32 bytes")
@@ -286,12 +308,17 @@ def create_admin_web_router(
         return navigation(
             surface,
             discovery_enabled=discovery_enabled,
-            acquisition_enabled=acquisition_enabled,
+            acquisition_enabled=acquisition_enabled and actor.role is AccountRole.OWNER,
+            history_enabled=diagnostic_store is not None
+            and actor.role in {AccountRole.OWNER, AccountRole.ADMIN},
+            collection_enabled=sona_collection is not None,
+            admission_enabled=device_admission is not None,
             artist_releases_enabled=follow_admin is not None,
             discovery_automation_enabled=discovery_automation_enabled,
             passkeys_enabled=passkeys_enabled,
             users_enabled=users_enabled and actor.role is AccountRole.OWNER,
             quotas_enabled=quotas_enabled and actor.role is AccountRole.OWNER,
+            maintenance_enabled=actor.role is AccountRole.OWNER,
         )
 
     def render(template: str, request: Request | None = None, **context: object) -> str:
@@ -339,6 +366,10 @@ def create_admin_web_router(
     @router.get("/static/admin-v2.css")
     def static_css_v2() -> Response:
         return stylesheet("admin-v2.css")
+
+    @router.get("/static/users-v1.css")
+    def static_users() -> Response:
+        return stylesheet("users-v1.css")
 
     @router.get("/static/diagnostics-v1.css")
     def static_diagnostics() -> Response:
@@ -409,17 +440,32 @@ def create_admin_web_router(
         value.headers["X-Content-Type-Options"] = "nosniff"
         return value
 
+    def login_error(request: Request, code: str) -> Response:
+        key, status = {
+            "rate_limited": ("access_rate", 429),
+            "database_unavailable": ("access_offline", 503),
+            "browser_login_outcome_unknown": ("access_uncertain", 403),
+        }.get(code, ("access_declined", 403))
+        value = response(
+            render("login_error.html", request, error_code=code, message_key=key), status
+        )
+        if status in {429, 503}:
+            value.headers["Retry-After"] = "900" if status == 429 else "3"
+        return value
+
     @router.get("/login")
     def login_get(request: Request) -> Response:
         try:
             web.login_challenge_rate_gate(
                 source_rate_key(source_secret, request.client.host if request.client else None)
             )
+            challenge = web.begin_login()
+        except OperationalError:
+            return login_error(request, "database_unavailable")
         except WebAdminError as failure:
             if failure.code == "rate_limited":
-                return error("rate_limited", 429, retry_after=900)
-            return error("browser_login_unavailable", 403)
-        challenge = web.begin_login()
+                return login_error(request, "rate_limited")
+            return login_error(request, "browser_login_unavailable")
         value = response(
             render(
                 "login.html",
@@ -437,9 +483,14 @@ def create_admin_web_router(
     async def login_post(request: Request) -> Response:
         try:
             require_exact_origin(request.scope, origin)
+            body = bytearray()
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > MAX_FORM_BYTES:
+                    raise ValueError("browser login form too large")
+                body.extend(chunk)
             form = parse_urlencoded_form(
                 request.headers.get("content-type"),
-                await request.body(),
+                bytes(body),
                 allowed_fields=frozenset(
                     {"preauth_nonce", "challenge_id", "operation_id", "browser_invitation"}
                 ),
@@ -454,49 +505,62 @@ def create_admin_web_router(
             )
             request_hash = canonical_form_request_hash("POST", "/admin/login", form)
         except ValueError, WebAdminError:
-            value = error("browser_login_unavailable", 403)
+            value = login_error(request, "browser_login_unavailable")
             cookies.clear_preauth(value)
             return value
+        try:
+            return await run_in_threadpool(
+                exchange_invitation,
+                request,
+                challenge,
+                request_hash,
+                form["browser_invitation"].encode(),
+            )
+        except OperationalError:
+            # The transaction may have committed before the connection failed.
+            value = login_error(request, "browser_login_outcome_unknown")
+            cookies.clear_preauth(value)
+            return value
+
+    def exchange_invitation(
+        request: Request, challenge: LoginChallenge, request_hash: bytes, invitation: bytes
+    ) -> Response:
         try:
             web.login_retry_outcome(challenge.login_operation_id, request_hash)
         except WebAdminError as outcome:
             if outcome.code == "browser_login_outcome_unknown":
-                value = error(outcome.code, 403)
+                value = login_error(request, outcome.code)
                 cookies.clear_preauth(value)
                 return value
             if outcome.code != "browser_invitation_unavailable":
-                value = error("browser_login_unavailable", 403)
+                value = login_error(request, "browser_login_unavailable")
                 cookies.clear_preauth(value)
                 return value
         try:
             web.login_rate_gate(
                 source_rate_key(source_secret, request.client.host if request.client else None),
-                form["browser_invitation"].encode(),
+                invitation,
                 request_hash,
             )
         except WebAdminError as failure:
             code = "rate_limited" if failure.code == "rate_limited" else "browser_login_unavailable"
-            value = error(
-                code,
-                429 if code == "rate_limited" else 403,
-                retry_after=900 if code == "rate_limited" else None,
-            )
+            value = login_error(request, code)
             cookies.clear_preauth(value)
             return value
         try:
             credentials = web.login(
                 challenge,
-                form["browser_invitation"].encode(),
+                invitation,
                 request_hash,
             )
         except WebAdminError:
             try:
                 web.login_retry_outcome(challenge.login_operation_id, request_hash)
             except WebAdminError as outcome:
-                value = error(outcome.code, 403)
+                value = login_error(request, outcome.code)
                 cookies.clear_preauth(value)
                 return value
-            value = error("browser_invitation_unavailable", 403)
+            value = login_error(request, "browser_invitation_unavailable")
             cookies.clear_preauth(value)
             return value
         value = apply_admin_security_headers(RedirectResponse("/admin/", status_code=303))
@@ -561,7 +625,7 @@ def create_admin_web_router(
                 "diagnostics.html",
                 request,
                 authenticated=True,
-                navigation=admin_navigation("dashboard", actor),
+                navigation=admin_navigation("connection-history", actor),
                 page_title="История подключений" if locale == "ru" else "Connection history",
                 language_url=f"/admin/connection-history?{language_query}",
                 filters=filters,
@@ -574,6 +638,110 @@ def create_admin_web_router(
         if authenticated.rotated_bearer is not None:
             cookies.set_session(value, authenticated.rotated_bearer.decode(), max_age=1800)
         return value
+
+    def owner_maintenance(request: Request, *, download: bool) -> Response:
+        head = request.method == "HEAD"
+        try:
+            authenticated = web.authenticate_safe_get(
+                request.cookies.get(cookies.session_name, "").encode(), head=head
+            )
+        except SQLAlchemyError:
+            return error("database_unavailable", 503, retry_after=3)
+        except WebAdminError:
+            value = apply_admin_security_headers(RedirectResponse("/admin/login", status_code=303))
+            cookies.clear_session(value)
+            return value
+
+        actor = authenticated.actor
+        if actor.role is not AccountRole.OWNER:
+            value = error("forbidden", 403)
+        elif len(request.query_params.getlist("days")) > 1 or request.query_params.get(
+            "days", "7"
+        ) not in {"7", "30"}:
+            value = error("invalid_request", 400)
+        elif head:
+            value = apply_admin_security_headers(
+                Response(media_type="application/json" if download else "text/html")
+            )
+        else:
+            try:
+                status = readiness_check() if readiness_check else None
+            except SQLAlchemyError, OSError:
+                status = None
+            snapshot = None
+            if not (
+                status
+                and not status.ready
+                and status.component in {"postgresql", "postgresql_schema"}
+            ):
+                try:
+                    snapshot = views.dashboard(actor)
+                except SQLAlchemyError, OSError:
+                    # The probe may have succeeded before a separate read failed.
+                    snapshot = None
+            report = maintenance_report(
+                snapshot,
+                ready=status.ready if status else None,
+                component=status.component if status else None,
+                vault_low_disk_bytes=vault_low_disk_bytes,
+            )
+            days = int(request.query_params.get("days", "7"))
+            history = None
+            recent = None
+            if diagnostic_store is not None and snapshot is not None:
+                with suppress(SQLAlchemyError):
+                    history = connection_errors(diagnostic_store, days)
+            if integrity_jobs is not None and snapshot is not None:
+                with suppress(SQLAlchemyError):
+                    recent = integrity_jobs.recent(actor)
+            if download:
+                document = report.download()
+                if diagnostic_store is not None:
+                    document["connection_errors"] = history
+                if integrity_jobs is not None:
+                    document["vault_operations"] = (
+                        [job.summary() for job in recent] if recent is not None else None
+                    )
+                value = apply_admin_security_headers(JSONResponse(document))
+            else:
+                locale = resolve_locale(
+                    request.query_params.get("lang"), request.headers.get("accept-language")
+                )
+                value = response(
+                    render(
+                        "maintenance.html",
+                        request,
+                        authenticated=True,
+                        navigation=admin_navigation("maintenance", actor),
+                        days=days,
+                        history=history,
+                        history_enabled=diagnostic_store is not None,
+                        recent=recent,
+                        integrity_enabled=integrity_jobs is not None,
+                        language_url=(
+                            "/admin/maintenance?lang="
+                            f"{'en' if locale == 'ru' else 'ru'}&days={days}"
+                        ),
+                        **maintenance_context(
+                            report, locale=locale, history_enabled=diagnostic_store is not None
+                        ),
+                    )
+                )
+        if download and value.status_code == 200:
+            value.headers["Content-Disposition"] = 'attachment; filename="sona-diagnostics.json"'
+        if authenticated.rotated_bearer is not None:
+            cookies.set_session(value, authenticated.rotated_bearer.decode(), max_age=1800)
+        return value
+
+    @router.get("/maintenance")
+    @router.head("/maintenance", include_in_schema=False)
+    def maintenance(request: Request) -> Response:
+        return owner_maintenance(request, download=False)
+
+    @router.get("/maintenance/report.json")
+    @router.head("/maintenance/report.json", include_in_schema=False)
+    def maintenance_download(request: Request) -> Response:
+        return owner_maintenance(request, download=True)
 
     @router.get("/")
     def dashboard(request: Request) -> Response:
@@ -603,36 +771,14 @@ def create_admin_web_router(
                 traffic, missing_metrics_peers = metrics_peers.read()
             elif metrics is not None:
                 traffic = metrics.api_history()
-        backup_at = None
-        backup_error = False
-        if backups is not None and actor.role is AccountRole.OWNER:
-            try:
-                backup_at = backups.last_successful_backup_at(actor)
-            except WebAdminError:
-                backup_error = True
-        name_status = None
-        can_normalize = name_jobs is not None and actor.role == AccountRole.OWNER
-        if not health_only and name_jobs is not None:
-            try:
-                name_status = name_jobs.latest()
-            except SQLAlchemyError:
-                name_status = {"state": "UNAVAILABLE"}
-                can_normalize = False
         value = response(
             render(
                 "dashboard_live.html" if health_only else "dashboard.html",
                 request,
                 authenticated=True,
                 navigation=admin_navigation("dashboard", actor),
-                discovery_enabled=discovery_enabled,
                 web_origin=origin,
                 mobile_api_origin=mobile_api_origin,
-                name_status=name_status,
-                can_normalize=can_normalize,
-                can_download=acquisition_enabled and actor.role == AccountRole.OWNER,
-                csrf_token=encode_request_integrity_token(authenticated.csrf),
-                normalize_operation_id=str(uuid4()),
-                download_operation_id=str(uuid4()),
                 api_traffic=api_traffic_context(traffic, locale=locale),
                 api_traffic_missing_peers=missing_metrics_peers,
                 api_traffic_combined=metrics_peers is not None,
@@ -641,9 +787,6 @@ def create_admin_web_router(
                     dashboard_value,
                     actor,
                     locale=locale,
-                    backups_configured=backups is not None,
-                    backup_at=backup_at,
-                    backup_error=backup_error,
                     vault_low_disk_bytes=vault_low_disk_bytes,
                 ),
             )
@@ -684,7 +827,7 @@ def create_admin_web_router(
             request.query_params.get("lang"), request.headers.get("accept-language")
         )
         return apply_admin_security_headers(
-            RedirectResponse(f"/admin/?lang={locale}#music-operations", status_code=303)
+            RedirectResponse(f"/admin/music?lang={locale}#music-operations", status_code=303)
         )
 
     @router.head("/", include_in_schema=False)
@@ -732,6 +875,14 @@ def create_admin_web_router(
             target = views.confirmation(authenticated.actor, action, target_id)
         except WebAdminError:
             return error("forbidden", 403)
+        operation_id = uuid4()
+        job_proof = None
+        if action == "job":
+            if target.job_version is None:
+                return error("forbidden", 403)
+            job_proof = sign_waiting_job(
+                source_secret, authenticated.actor, operation_id, target_id, target.job_version
+            )
         value = response(
             render(
                 "confirm.html",
@@ -749,7 +900,9 @@ def create_admin_web_router(
                 confirm_label_key=label_key,
                 action_url=f"/admin/confirm/{action}/{target_id}",
                 csrf_token=encode_request_integrity_token(authenticated.csrf),
-                operation_id=str(uuid4()),
+                operation_id=str(operation_id),
+                job_version=target.job_version,
+                job_proof=job_proof,
                 target_name=target.label,
                 target_detail=target.detail,
                 target_name_label=(
@@ -774,15 +927,31 @@ def create_admin_web_router(
             cookies.set_session(value, authenticated.rotated_bearer.decode(), max_age=1800)
         return value
 
+    def job_outcome_unknown(request: Request, operation_id: UUID) -> Response:
+        value = response(
+            render(
+                "job_selection.html",
+                request,
+                problem="jobs_fix_unknown",
+                operation_id=operation_id,
+            ),
+            503,
+        )
+        value.headers["Retry-After"] = "3"
+        return value
+
     @router.post("/confirm/{action}/{target_id}")
     async def confirmation_post(action: str, target_id: UUID, request: Request) -> Response:
         try:
             receipt_action, _, redirect_url = confirmation_details(action)
             require_exact_origin(request.scope, origin)
+            fields = {"csrf_token", "operation_id", "target", "reason_code"}
+            if action == "job":
+                fields.update(("job_version", "proof"))
             form = parse_urlencoded_form(
                 request.headers.get("content-type"),
                 await request.body(),
-                allowed_fields=frozenset({"csrf_token", "operation_id", "target", "reason_code"}),
+                allowed_fields=frozenset(fields),
             )
             operation_id = UUID(form["operation_id"])
             if UUID(form["target"]) != target_id or not 1 <= len(form["reason_code"]) <= 64:
@@ -817,13 +986,37 @@ def create_admin_web_router(
             web.validate_csrf(
                 actor, decode_request_integrity_token(form["csrf_token"]), operation_id
             )
+            job_version = None
+            if action == "job":
+                job_version = int(form["job_version"])
+                if (
+                    actor.role not in (AccountRole.OWNER, AccountRole.ADMIN)
+                    or form["reason_code"] != "admin_web_confirmation"
+                    or not form["proof"].isascii()
+                    or not hmac.compare_digest(
+                        form["proof"],
+                        sign_waiting_job(
+                            source_secret, actor, operation_id, target_id, job_version
+                        ),
+                    )
+                ):
+                    return error("forbidden", 403)
             command = AdminCommand(
-                actor, operation_id, target_id, request_hash, form["reason_code"]
+                actor,
+                operation_id,
+                target_id,
+                request_hash,
+                form["reason_code"],
+                expected_job_version=job_version,
             )
             if action == "invitation":
                 commands.cancel_enrollment_invitation(command)
             elif action == "job":
-                await run_in_threadpool(commands.cancel_waiting_job, command)
+                try:
+                    await run_in_threadpool(commands.cancel_waiting_job, command)
+                except SQLAlchemyError:
+                    return job_outcome_unknown(request, operation_id)
+                redirect_url += f"&operation={operation_id}"
             elif action == "device":
                 commands.revoke_android_device(command)
             elif action == "session":
@@ -1135,6 +1328,20 @@ def create_admin_web_router(
             cookies.set_session(value, authenticated.rotated_bearer.decode(), max_age=1800)
         return value
 
+    def admission_redirect(request: Request, path: str) -> Response:
+        # Carry only validated display preferences, never admission data, across the POST.
+        params = request.query_params
+        state = {}
+        if params.get("lang") in {"en", "ru"}:
+            state["lang"] = params["lang"]
+        if path == "/admin/trusted-devices" and params.get("sort") in {"name", "connected_at"}:
+            state["sort"] = params["sort"]
+            if params.get("direction") in {"asc", "desc"}:
+                state["direction"] = params["direction"]
+        if state:
+            path += "?" + urlencode(state)
+        return apply_admin_security_headers(RedirectResponse(path, status_code=303))
+
     @router.post("/connection-requests/pending/{request_id}/{action}")
     async def connection_requests_pending_decision(
         request_id: UUID, action: str, request: Request
@@ -1175,9 +1382,7 @@ def create_admin_web_router(
             )
         except ValueError, WebAdminError:
             return error("connection_request_unavailable", 403)
-        return apply_admin_security_headers(
-            RedirectResponse("/admin/connection-requests", status_code=303)
-        )
+        return admission_redirect(request, "/admin/connection-requests")
 
     @router.post("/connection-requests/resolve")
     async def connection_requests_resolve(request: Request) -> Response:
@@ -1207,9 +1412,7 @@ def create_admin_web_router(
             )
         except ValueError, WebAdminError:
             return error("connection_request_unavailable", 403)
-        return apply_admin_security_headers(
-            RedirectResponse("/admin/connection-requests/review", status_code=303)
-        )
+        return admission_redirect(request, "/admin/connection-requests/review")
 
     @router.get("/connection-requests/review")
     def connection_requests_review(request: Request) -> Response:
@@ -1271,9 +1474,7 @@ def create_admin_web_router(
             )
         except ValueError, WebAdminError:
             return error("connection_request_unavailable", 403)
-        return apply_admin_security_headers(
-            RedirectResponse("/admin/connection-requests", status_code=303)
-        )
+        return admission_redirect(request, "/admin/connection-requests")
 
     @router.get("/trusted-devices")
     def trusted_devices(request: Request) -> Response:
@@ -1343,21 +1544,10 @@ def create_admin_web_router(
                 csrf_token=encode_request_integrity_token(authenticated.csrf),
                 operations={
                     str(item.key_reference): {
-                        action: str(uuid4())
-                        for action in (
-                            "remove-trust",
-                            "block",
-                            "unblock",
-                            "revoke-access",
-                            "revoke-and-remove",
-                        )
+                        "unblock" if item.blocked else "block": str(uuid4()),
+                        "revoke-and-remove": str(uuid4()),
                     }
                     for item in items
-                },
-                developer_operations={
-                    str(item.device_id): {action: str(uuid4()) for action in ("enable", "disable")}
-                    for item in items
-                    if item.device_id is not None
                 },
             )
         )
@@ -1406,9 +1596,7 @@ def create_admin_web_router(
             )
         except ValueError, WebAdminError:
             return error("trusted_device_unavailable", 403)
-        return apply_admin_security_headers(
-            RedirectResponse("/admin/trusted-devices", status_code=303)
-        )
+        return admission_redirect(request, "/admin/trusted-devices")
 
     @router.post("/trusted-devices/device/{device_id}/developer-mode/{action}")
     async def trusted_device_developer_mode(
@@ -1442,8 +1630,28 @@ def create_admin_web_router(
             )
         except ValueError, WebAdminError:
             return error("trusted_device_unavailable", 403)
-        return apply_admin_security_headers(
-            RedirectResponse("/admin/trusted-devices", status_code=303)
+        return admission_redirect(request, "/admin/trusted-devices")
+
+    router.include_router(
+        service_router(
+            origin=origin,
+            secret=source_secret,
+            access=owner_access(
+                web, origin, service_authorizations, service_socket, admin_navigation
+            ),
+            render=render,
+        )
+    )
+    if integrity_jobs is not None:
+        router.include_router(
+            create_integrity_router(
+                web=web,
+                jobs=integrity_jobs,
+                origin=origin,
+                secret=source_secret,
+                render=render,
+                navigation=admin_navigation,
+            )
         )
 
     @router.get("/vault")
@@ -1489,6 +1697,8 @@ def create_admin_web_router(
                 request,
                 authenticated=True,
                 navigation=admin_navigation("vault", authenticated.actor),
+                integrity_enabled=integrity_jobs is not None
+                and authenticated.actor.role is AccountRole.OWNER,
                 **context,
             ),
             200 if isinstance(status, AdminVaultStatus) else 503,
@@ -1503,8 +1713,10 @@ def create_admin_web_router(
     async def job_selection(request: Request) -> Response:
         try:
             require_exact_origin(request.scope, origin)
-            authenticated = web.authenticate(
-                request.cookies.get(cookies.session_name, "").encode(), mutation=True
+            authenticated = await run_in_threadpool(
+                web.authenticate,
+                request.cookies.get(cookies.session_name, "").encode(),
+                mutation=True,
             )
             actor = authenticated.actor
             if actor.role not in (AccountRole.OWNER, AccountRole.ADMIN):
@@ -1512,12 +1724,18 @@ def create_admin_web_router(
             command, csrf = parse_selection(
                 request.headers.get("content-type"), await request.body(), actor, source_secret
             )
-            web.validate_csrf(actor, csrf, command.operation_id)
-            result = await run_in_threadpool(commands.job_selection, command)
+            await run_in_threadpool(web.validate_csrf, actor, csrf, command.operation_id)
             selection = command.selection
             assert selection is not None
+            try:
+                result = await run_in_threadpool(commands.job_selection, command)
+            except SQLAlchemyError:
+                if selection.digest is None:
+                    raise
+                return job_outcome_unknown(request, command.operation_id)
             if selection.digest is None:
                 digest = str(result["digest"])
+                targets = result.get("targets")
                 return response(
                     render(
                         "job_selection.html",
@@ -1528,6 +1746,9 @@ def create_admin_web_router(
                         operation_id=command.operation_id,
                         selection=selection,
                         counts=result,
+                        targets=[(job_title_key(kind), suffix) for kind, suffix in targets]
+                        if isinstance(targets, list)
+                        else [],
                         proof=sign_selection(
                             source_secret, actor, command.operation_id, selection, digest
                         ),
@@ -1538,7 +1759,7 @@ def create_admin_web_router(
             )
             return apply_admin_security_headers(
                 RedirectResponse(
-                    "/admin/jobs?" + urlencode({"lang": locale, "applied": selection.mode}),
+                    f"/admin/jobs/operations/{command.operation_id}?lang={locale}",
                     status_code=303,
                 )
             )
@@ -1550,6 +1771,43 @@ def create_admin_web_router(
             return error("forbidden", 403)
         except SQLAlchemyError:
             return error("database_unavailable", 503, retry_after=3)
+
+    @router.get("/jobs/operations/{operation_id}")
+    def job_operation(operation_id: UUID, request: Request) -> Response:
+        try:
+            authenticated = web.authenticate_safe_get(
+                request.cookies.get(cookies.session_name, "").encode()
+            )
+            actor = authenticated.actor
+            if actor.role not in (AccountRole.OWNER, AccountRole.ADMIN):
+                return error("forbidden", 403)
+            result = commands.job_operation(actor, operation_id)
+        except WebAdminError:
+            return error("forbidden", 403)
+        except SQLAlchemyError:
+            return job_outcome_unknown(request, operation_id)
+        locale = resolve_locale(
+            request.query_params.get("lang"), request.headers.get("accept-language")
+        )
+        context = jobs_context(AdminPage(result.jobs if result else (), None), locale=locale)
+        context.update(
+            operation=job_operation_context(result, locale=locale),
+            operation_id=operation_id,
+            page_title_key="jobs_fix_status",
+            can_select=False,
+        )
+        value = response(
+            render(
+                "jobs.html",
+                request,
+                authenticated=True,
+                navigation=admin_navigation("jobs", actor),
+                **context,
+            )
+        )
+        if authenticated.rotated_bearer is not None:
+            cookies.set_session(value, authenticated.rotated_bearer.decode(), max_age=1800)
+        return value
 
     @router.get("/{surface}")
     def page(surface: str, request: Request) -> Response:
@@ -1584,6 +1842,19 @@ def create_admin_web_router(
         try:
             if surface in {"accounts", "music", "server"}:
                 context = section_context(surface, admin_navigation(surface, actor))
+                if surface == "music" and name_jobs is not None:
+                    can_normalize = actor.role is AccountRole.OWNER
+                    try:
+                        name_status = name_jobs.latest()
+                    except SQLAlchemyError:
+                        name_status = {"state": "UNAVAILABLE"}
+                        can_normalize = False
+                    context.update(
+                        name_status=name_status,
+                        can_normalize=can_normalize,
+                        csrf_token=encode_request_integrity_token(authenticated.csrf),
+                        normalize_operation_id=str(uuid4()),
+                    )
                 template = "section.html"
             elif surface in {"vault", "recovery"}:
                 context = status_context(views.status(actor, surface), surface, locale=locale)
@@ -1591,9 +1862,19 @@ def create_admin_web_router(
             else:
                 after = request.query_params.get("after")
                 session_filters = AdminSessionFilters()
+                audit_search = ""
                 hide_completed = surface == "jobs" and request.query_params.get("hide") == "1"
                 if hide_completed:
                     page_value = views.page(actor, surface, after=after, hide_completed=True)
+                elif surface == "audit":
+                    audit_search = request.query_params.get("q", "").strip()
+                    if (
+                        len(request.query_params.getlist("q")) > 1
+                        or len(audit_search) > 64
+                        or not all(c.isprintable() for c in audit_search)
+                    ):
+                        return error("invalid_request", 400)
+                    page_value = views.page(actor, surface, after=after, audit_search=audit_search)
                 elif surface == "sessions":
                     session_filters = AdminSessionFilters(
                         state=request.query_params.get("state", "all"),
@@ -1616,17 +1897,28 @@ def create_admin_web_router(
                     context.update(
                         csrf_token=encode_request_integrity_token(authenticated.csrf),
                         operation_id=uuid4(),
-                        applied=request.query_params.get("applied"),
                         show_history=acquisition_enabled and actor.role is AccountRole.OWNER,
                     )
                     template = "jobs.html"
                 elif surface == "job-queue":
                     context = job_queue_context(page_value, locale=locale)
                     context["changed"] = request.query_params.get("changed") == "1"
+                    if "operation" in request.query_params:
+                        operation_id = UUID(request.query_params["operation"])
+                        operation = commands.job_operation(actor, operation_id)
+                        context.update(
+                            operation=job_operation_context(operation, locale=locale),
+                            operation_id=operation_id,
+                        )
                     template = "job_queue.html"
                 else:
                     context = page_context(
-                        page_value, surface, locale=locale, session_filters=session_filters
+                        page_value,
+                        surface,
+                        locale=locale,
+                        session_filters=session_filters,
+                        audit_search=audit_search,
+                        after=after,
                     )
                     template = "table.html"
         except OperationalError:

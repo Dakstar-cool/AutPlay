@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from datetime import UTC, datetime
+from html import unescape
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -51,7 +52,7 @@ def _page(locale: str, **updates: object) -> str:
         "page_title": "Sona",
         "authenticated": True,
         "development_mode": False,
-        "navigation": navigation("dashboard", users_enabled=True),
+        "navigation": navigation("connection-history", users_enabled=True, history_enabled=True),
         "flash": None,
         "language_url": f"/admin/connection-history?lang={'en' if locale == 'ru' else 'ru'}",
         "filters": DiagnosticFilter(),
@@ -85,6 +86,28 @@ def test_mixed_alert_omits_version_filter_and_does_not_invent_http_or_duration()
     row = html.split('<tr data-source="android"', 1)[1].split("</tr>", 1)[0]
     assert row.count(">—</td>") == 2 and "09:21:34 UTC" in row
     assert "2026-12-23" in html and "2026-12-29" in html
+
+
+@pytest.mark.parametrize("locale", ("ru", "en"))
+def test_error_filter_and_group_links_keep_period_and_language(locale: str) -> None:
+    sample = replace(_ALERT, last_second=0, version="unknown")
+    report = replace(_REPORT, rows=(sample,), groups=1)
+    html = _page(
+        locale,
+        filters=DiagnosticFilter(days=30, reason="errors"),
+        diagnostic_alerts=(sample,),
+        report=report,
+    )
+    assert '<option value="errors" selected>' in html
+    expected = (
+        f"/admin/connection-history?lang={locale}&days=30&source=android&stage=discovery"
+        "&reason=tls&version=unknown#diag-filters"
+    )
+    assert unescape(html).count(expected) == 2
+    assert "09:21 UTC" in html and "09:21:00 UTC" not in html
+    narrowed = DiagnosticFilter(30, "android", "discovery", "tls", "unknown")
+    result = _page(locale, filters=narrowed, report=report, diagnostic_alerts=())
+    assert expected not in unescape(result)
 
 
 @pytest.mark.parametrize("locale", ("ru", "en"))
@@ -164,7 +187,9 @@ def test_dashboard_alert_refresh_preserves_expanded_traffic_and_keyboard_focus()
         page.route("**/health", lambda route: route.fulfill(body=traffic((_ALERT,))))
         page.goto("https://sona.test/admin/")
         page.add_script_tag(content=script.decode())
-        expect(page.locator('[href="/admin/connection-history?lang=ru"]')).to_be_visible()
+        expect(
+            page.locator('[href="/admin/connection-history?lang=ru&reason=errors"]')
+        ).to_be_visible()
         summary = page.locator(".api-chart-details summary")
         summary.focus()
         page.keyboard.press("Enter")
@@ -173,3 +198,25 @@ def test_dashboard_alert_refresh_preserves_expanded_traffic_and_keyboard_focus()
         expect(page.locator(".api-chart-details")).to_have_attribute("open", "")
         expect(summary).to_be_focused()
         browser.close()
+
+
+@pytest.mark.parametrize("locale", ("ru", "en"))
+def test_actionable_diagnostics_offer_only_enabled_tools(locale: str) -> None:
+    for reason in sorted(HISTORY_REASONS):
+        result = _page(locale, filters=DiagnosticFilter(reason=reason))
+        assert ("data-diagnostic-help" in result) == (reason not in {"ok", "login_probe"})
+    for owner in (False, True):
+        html = _page(
+            locale,
+            filters=DiagnosticFilter(reason="device_limit"),
+            navigation=navigation(
+                "connection-history",
+                history_enabled=True,
+                users_enabled=owner,
+                quotas_enabled=owner,
+            ),
+        )
+        help_panel = html.split("data-diagnostic-help>", 1)[1].split("</section>", 1)[0]
+        for tool in ("users", "quotas"):
+            assert (f"/admin/{tool}?lang={locale}" in help_panel) is owner
+        assert "<form" not in help_panel

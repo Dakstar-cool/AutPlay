@@ -34,6 +34,7 @@ public sealed class UiDestination(
     public data object SettingsPlayback : UiDestination("settings-playback", R.string.settings_sound_playback, AutPlayIcon.Settings)
     public data object SettingsMusic : UiDestination("settings-music", R.string.settings_phone_music, AutPlayIcon.Library)
     public data object SettingsDownloads : UiDestination("settings-downloads", R.string.settings_downloads_network, AutPlayIcon.Download)
+    public data object SettingsStorage : UiDestination("settings-storage", R.string.settings_storage, AutPlayIcon.Storage)
     public data object SettingsAppearance : UiDestination("settings-appearance", R.string.settings_appearance_language, AutPlayIcon.Sun)
     public data object SettingsAbout : UiDestination("settings-about", R.string.settings_about, AutPlayIcon.Info)
     public data object SettingsDiagnostics : UiDestination("settings-diagnostics", R.string.settings_diagnostics, AutPlayIcon.Server)
@@ -43,7 +44,7 @@ public sealed class UiDestination(
 
     public companion object {
         public val settingsNavigation: List<UiDestination>
-            get() = listOf(SettingsAccount, SettingsPlayback, SettingsMusic,
+            get() = listOf(SettingsAccount, SettingsPlayback, SettingsMusic, SettingsStorage,
                 SettingsAppearance, PrivacyAndData, SettingsAbout)
         /** Primary destinations in bottom navigation order. */
         public val compactNavigation: List<UiDestination>
@@ -79,7 +80,7 @@ public sealed class UiDestination(
                 Home, Search, Library, Playlists, History, Downloads, ImportReview,
                 NowPlaying, WaveRooms, SyncStatus, ServerFeatures, Profile, Statistics, Settings,
                 PrivacyAndData,
-                SettingsAccount, SettingsPlayback, SettingsMusic, SettingsDownloads,
+                SettingsAccount, SettingsPlayback, SettingsMusic, SettingsDownloads, SettingsStorage,
                 SettingsAppearance, SettingsAbout, SettingsDiagnostics,
             )
 
@@ -97,6 +98,7 @@ public enum class AutPlayIcon {
     History,
     Download,
     Downloaded,
+    Storage,
     Import,
     Play,
     Wave,

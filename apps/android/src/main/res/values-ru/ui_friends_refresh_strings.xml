@@ -1,23 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="ui_friends_refresh_public_id_label">Публичный ID (@имя)</string>
+    <string name="ui_friends_refresh_public_id_label">Логин</string>
     <string name="ui_friends_refresh_public_id_rules">От 3 до 24 символов. Латинские буквы, цифры и знак _ без учёта регистра.</string>
-    <string name="ui_friends_refresh_my_id">Мой ID</string>
-    <string name="ui_friends_refresh_id_confirmed">ID подтверждён</string>
-    <string name="ui_friends_refresh_id_pending">Пока сервер не подтвердил ID, имя сохранено только на телефоне.</string>
-    <string name="ui_friends_refresh_id_conflict">Этот ID занят. Выберите другое имя.</string>
-    <string name="ui_friends_refresh_register_id">Закрепить ID</string>
-    <string name="ui_friends_refresh_save_id">Сохранить имя</string>
-    <string name="ui_friends_refresh_id_checking">Проверяем ваш ID…</string>
-    <string name="ui_friends_refresh_id_connection_required">Не удалось подтвердить ID. Подключитесь или обновите данные, чтобы повторить проверку.</string>
+    <string name="ui_friends_refresh_my_id">Мой логин</string>
+    <string name="ui_friends_refresh_id_confirmed">Логин подтверждён</string>
+    <string name="ui_friends_refresh_id_pending">Пока сервер не подтвердил логин, он сохранён только на телефоне.</string>
+    <string name="ui_friends_refresh_id_conflict">Этот логин занят. Выберите другой.</string>
+    <string name="ui_friends_refresh_register_id">Закрепить логин</string>
+    <string name="ui_friends_refresh_save_id">Сохранить логин</string>
+    <string name="ui_friends_refresh_id_checking">Проверяем ваш логин…</string>
+    <string name="ui_friends_refresh_id_connection_required">Не удалось подтвердить логин. Подключитесь или обновите данные, чтобы повторить проверку.</string>
     <string name="ui_friends_refresh_mutual_only">Дружба начинается после принятия заявки получателем. Музыка и медиатека остаются личными.</string>
     <string name="ui_friends_refresh_find_title">Найти друга</string>
-    <string name="ui_friends_refresh_same_server">Введите точный ID человека на том же сервере.</string>
-    <string name="ui_friends_refresh_exact_id">ID друга (@имя)</string>
+    <string name="ui_friends_refresh_same_server">Введите точный логин человека на том же сервере.</string>
+    <string name="ui_friends_refresh_exact_id">Логин друга</string>
     <string name="ui_friends_refresh_find">Найти</string>
     <string name="ui_friends_refresh_searching">Ищем…</string>
     <string name="ui_friends_refresh_lookup_connection_required">Для поиска нужно подключение к вашему серверу.</string>
-    <string name="ui_friends_refresh_lookup_unavailable">Этот ID недоступен. Проверьте имя и сервер.</string>
+    <string name="ui_friends_refresh_lookup_unavailable">Этот логин недоступен. Проверьте логин и сервер.</string>
     <string name="ui_friends_refresh_already_friends">Вы уже друзья.</string>
     <string name="ui_friends_refresh_incoming_below">От этого человека есть входящая заявка. Примите или отклоните её ниже.</string>
     <string name="ui_friends_refresh_send_request">Отправить заявку</string>

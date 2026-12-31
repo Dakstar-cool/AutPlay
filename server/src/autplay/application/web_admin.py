@@ -32,12 +32,17 @@ class LoginChallenge:
 
 class WebAdminService:
     def __init__(
-        self, units: WebAdminUnitOfWorkFactory, csrf_secret: bytes = b"test-web-admin-csrf"
+        self,
+        units: WebAdminUnitOfWorkFactory,
+        csrf_secret: bytes = b"test-web-admin-csrf",
+        *,
+        origin: str | None = None,
     ) -> None:
         if len(csrf_secret) < 16:
             raise ValueError("web admin CSRF secret must be at least 16 bytes")
         self._units = units
         self._csrf_secret = csrf_secret
+        self._origin = origin
 
     def cleanup_expired(self, limit: int = 10_000, *, now: datetime | None = None) -> int:
         if not 1 <= limit <= 10_000:
@@ -52,7 +57,7 @@ class WebAdminService:
         bearer = _random()
         with self._units() as unit:
             invitation_id, server_id = unit.web_admin.issue_invitation(
-                user_id, _digest(bearer), now, now + timedelta(minutes=5)
+                user_id, web_authority_digest(bearer, self._origin), now, now + timedelta(minutes=5)
             )
             unit.commit()
         return BrowserInvitation(
@@ -68,8 +73,8 @@ class WebAdminService:
             unit.web_admin.begin_login(
                 challenge.challenge_id,
                 challenge.login_operation_id,
-                _digest(challenge.cookie),
-                _digest(challenge.nonce),
+                web_authority_digest(challenge.cookie, self._origin),
+                web_authority_digest(challenge.nonce, self._origin),
                 challenge.expires_at,
             )
             unit.commit()
@@ -105,10 +110,10 @@ class WebAdminService:
             result = unit.web_admin.consume_login(
                 challenge.challenge_id,
                 challenge.login_operation_id,
-                _digest(invitation),
-                _digest(challenge.cookie),
-                _digest(challenge.nonce),
-                _digest(bearer),
+                web_authority_digest(invitation, self._origin),
+                web_authority_digest(challenge.cookie, self._origin),
+                web_authority_digest(challenge.nonce, self._origin),
+                web_authority_digest(bearer, self._origin),
                 _digest(csrf),
                 request_sha256,
                 now,
@@ -166,7 +171,9 @@ class WebAdminService:
     ) -> AuthenticatedWebSession:
         with self._units() as unit:
             try:
-                actor = unit.web_admin.authenticate(_digest(bearer), _now(now), mutation)
+                actor = unit.web_admin.authenticate(
+                    web_authority_digest(bearer, self._origin), _now(now), mutation
+                )
             except ValueError as error:
                 if str(error) == "browser_session_rotation_required":
                     raise WebAdminError("browser_session_rotation_required") from error
@@ -181,7 +188,7 @@ class WebAdminService:
     ) -> AuthenticatedWebSession:
         """Only a GET may rotate; a predecessor is never returned as authority after rotation."""
         now = _now(now)
-        digest = _digest(bearer)
+        digest = web_authority_digest(bearer, self._origin)
         with self._units() as unit:
             session = unit.web_admin.read_active_session(digest, now)
         if session is None:
@@ -194,7 +201,7 @@ class WebAdminService:
             result = unit.web_admin.rotate_if_due(
                 digest,
                 current.token_generation,
-                _digest(next_bearer),
+                web_authority_digest(next_bearer, self._origin),
                 _digest(self._csrf(next_bearer, current.token_generation + 1)),
                 now,
                 not head,
@@ -244,7 +251,7 @@ class WebAdminService:
     ) -> None:
         with self._units() as unit:
             outcome = unit.web_admin.revoked_logout_receipt(
-                _digest(bearer), operation_id, request_sha256, _now(now)
+                web_authority_digest(bearer, self._origin), operation_id, request_sha256, _now(now)
             )
             unit.commit()
         if outcome is None:
@@ -263,7 +270,11 @@ class WebAdminService:
             raise ValueError("request hash must contain exactly 32 bytes")
         with self._units() as unit:
             outcome = unit.web_admin.terminal_lifecycle_receipt(
-                _digest(bearer), operation_id, action, request_sha256, _now(now)
+                web_authority_digest(bearer, self._origin),
+                operation_id,
+                action,
+                request_sha256,
+                _now(now),
             )
             unit.commit()
         if outcome is None:
@@ -345,12 +356,29 @@ class WebAdminService:
             unit.commit()
         return changed
 
+    def secure_browser_access_local(
+        self, user_id: UUID, operation_id: UUID, *, now: datetime | None = None
+    ) -> tuple[int, int]:
+        """Return the original numbers of revoked sessions and cancelled invitations."""
+        with self._units() as unit:
+            counts = unit.web_admin.secure_browser_access_local(user_id, operation_id, _now(now))
+            unit.commit()
+        return counts
+
     def _csrf(self, bearer: bytes, generation: int) -> bytes:
         return hmac.digest(
             self._csrf_secret,
             b"AutPlay M6 CSRF v1\n" + bearer + generation.to_bytes(8, "big"),
             "sha256",
         )
+
+
+def web_authority_digest(value: bytes, origin: str | None) -> bytes:
+    """Namespace browser authority by exact origin, including non-default ports."""
+    if origin is None:
+        # Standalone application use without an HTTP transport.
+        return _digest(value)
+    return _digest(b"AutPlay M6 origin v1\0" + origin.encode("ascii") + b"\0" + value)
 
 
 def _digest(value: bytes) -> bytes:

@@ -37,6 +37,8 @@ class ManagedDevice:
     platform: str
     last_seen_at: datetime | None
     revoked: bool
+    app_version: str
+    trusted: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,12 +48,33 @@ class ManagedSession:
     status: str
     issued_at: datetime
     expires_at: datetime
+    session_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedDeletion:
+    request_id: UUID
+    requested_at: datetime
+    cancel_before: datetime
+    state: str
+    previous_status: str | None
+    managed: bool
+    can_cancel: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedAction:
+    occurred_at: datetime
+    action: str
 
 
 @dataclass(frozen=True, slots=True)
 class ManagedAccountPage:
     accounts: tuple[ManagedAccount, ...]
     next_after: UUID | None
+    previous_before: UUID | None
+    status_totals: tuple[tuple[str, int], ...]
+    matched: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,3 +86,8 @@ class ManagedAccountDetails:
     usage: QuotaUsageSummary | None
     next_device: UUID | None
     next_session: UUID | None
+    active_devices: int
+    active_sessions: int
+    recent_actions: tuple[ManagedAction, ...]
+    can_edit_quota: bool
+    deletion: ManagedDeletion | None

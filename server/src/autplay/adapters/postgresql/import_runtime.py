@@ -23,6 +23,7 @@ from autplay.application.identity_evidence import (
     canonical_candidate_evidence,
     canonical_query_snapshot,
 )
+from autplay.domain.artist_credits import provisional_collaboration
 from autplay.domain.auth import Principal
 from autplay.domain.import_identity import (
     CANDIDATE_GENERATION_VERSION,
@@ -65,6 +66,7 @@ from .models import (
     UserTrackRefRow,
     WebImportOperationReceiptRow,
 )
+from .provisional_credit import create_provisional_credit
 
 IMPORT_JOB_KEY = JobKey("library.import", 1)
 
@@ -820,15 +822,11 @@ class PostgresImportRepository:
             request_hash=request_hash,
         )
         evidence_copies = tuple(_copy_evidence(row) for row in predecessor_evidence)
-        new_credit: ArtistCreditRow | None = None
+        display_artist: str | None = None
         new_recording: RecordingRow | None = None
         if action == "CREATE_RECORDING":
             display_artist = entry.raw_artist.strip() or "Unknown artist"
             display_title = entry.raw_title.strip() or "Unknown title"
-            new_credit = ArtistCreditRow(
-                display_name=display_artist,
-                normalized_name=normalize_text(display_artist),
-            )
             new_recording = RecordingRow(
                 artist_credit_id=UUID(int=0),
                 title=display_title,
@@ -840,10 +838,18 @@ class PostgresImportRepository:
             )
 
         def write(active: Session) -> MatchDecisionRow:
-            if new_credit is not None and new_recording is not None:
-                active.add(new_credit)
-                active.flush([new_credit])
-                new_recording.artist_credit_id = new_credit.artist_credit_id
+            if display_artist is not None and new_recording is not None:
+                members = provisional_collaboration(display_artist)
+                if members:
+                    credit_id = create_provisional_credit(active, *members)
+                else:
+                    credit = ArtistCreditRow(
+                        display_name=display_artist, normalized_name=normalize_text(display_artist)
+                    )
+                    active.add(credit)
+                    active.flush([credit])
+                    credit_id = credit.artist_credit_id
+                new_recording.artist_credit_id = credit_id
                 active.add(new_recording)
                 active.flush([new_recording])
                 new_decision.candidate_recording_id = new_recording.recording_id

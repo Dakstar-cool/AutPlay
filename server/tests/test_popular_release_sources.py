@@ -481,6 +481,36 @@ def test_http_failures_are_sanitized_and_do_not_follow_redirects(status: int, co
         http.close()
 
 
+def test_long_artist_scan_can_resume_after_the_provider_deadline() -> None:
+    now = 5.0
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx2.Response(503, headers={"Retry-After": "120"})
+        return httpx2.Response(200, json={"ok": True})
+
+    http = PublicReleaseHttp(
+        client=httpx2.Client(transport=httpx2.MockTransport(respond)),
+        clock=lambda: now,
+        sleep=lambda _: None,
+    )
+    try:
+        with pytest.raises(ReleaseSourceError):
+            http.json("https://musicbrainz.org/ws/2/artist/")
+        now = 124.5
+        with pytest.raises(ReleaseSourceError) as caught:
+            http.json("https://musicbrainz.org/ws/2/release/")
+        assert caught.value.retry_after == 1
+        assert len(requests) == 1
+        now = 125.0
+        assert http.json("https://musicbrainz.org/ws/2/release/") == {"ok": True}
+        assert len(requests) == 2
+    finally:
+        http.close()
+
+
 def test_lastfm_api_key_does_not_appear_in_request_logs(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.INFO, logger="httpx2"):
         http = PublicReleaseHttp(

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="onboarding_sona_title">Аккаунт Sona</string>
+    <string name="onboarding_register_mode">Регистрация</string>
+    <string name="onboarding_login_submit">Войти</string>
+    <string name="account_start_server_detail">Войти или зарегистрироваться на сервере</string>
+    <string name="account_start_local_detail">Музыка с этого телефона</string>
+    <string name="account_start_second_detail">По QR-коду с первого телефона</string>
+    <string name="account_start_existing">Уже есть аккаунт?</string>
+    <string name="account_start_second_phone">Подключить второй телефон</string>
+    <string name="account_start_recover">Восстановить аккаунт</string>
+    <string name="account_start_forgot">Забыли пароль?</string>
+    <string name="account_start_saved">Ваш профиль · @%1$s</string>
+    <string name="account_start_sign_in_sona">Войти на Sona</string>
+    <string name="account_start_use_password">Войти по паролю</string>
+    <string name="account_start_local_id">Профиль сохранится на этом телефоне. Sona можно подключить позже.</string>
+    <string name="account_start_id_rules">3–24 символа. Латинские буквы, цифры и _</string>
+    <string name="account_start_account_server">Сервер аккаунта · %1$s</string>
+    <string name="account_start_music_server">Сервер музыки · %1$s</string>
+    <string name="account_start_keep_address">Оставить прежний адрес</string>
+    <string name="account_start_use_server_qr">Это адрес Sona. Для него выберите «Сканировать QR-код сервера». Здесь нужен QR-код с другого телефона.</string>
+    <string name="account_start_use_phone_qr">Это QR-код телефона. Выберите «Подключить второй телефон» при первом запуске или «Сканировать QR-код телефона» в аккаунте.</string>
+    <string name="account_start_rescan">Сканировать ещё раз</string>
+    <string name="account_start_phone_invalid">QR-код не подходит. Откройте QR-код подключения на другом телефоне и повторите сканирование.</string>
+    <string name="account_start_phone_rejected">Подключение отклонено. Запросите новый QR-код на другом телефоне.</string>
+    <string name="account_start_phone_conflict">Это другой аккаунт. Сохранённый профиль можно подключить только к его владельцу.</string>
+    <string name="account_start_phone_id_pending">Не удалось проверить аккаунт на Sona. Проверьте соединение и продолжите сохранённый запрос.</string>
+    <string name="account_start_phone_id_required">На первом телефоне задайте логин для этого аккаунта на Sona. Затем нажмите «Проверить и продолжить».</string>
+    <string name="account_start_phone_unsupported">На этой Sona подключение по QR-коду телефона недоступно. На новом телефоне выберите «Подключить Sona» и войдите по паролю.</string>
+    <string name="account_start_wrong_account">Если это не ваш аккаунт, отмените подключение на первом телефоне.</string>
+    <string name="account_start_quota_help">На другом телефоне отключите ненужное устройство и повторите попытку.</string>
+    <string name="account_start_pending_help">Отмените запрос на первом телефоне или дождитесь истечения срока. Проверьте состояние запроса, прежде чем войти по паролю.</string>
+    <string name="account_start_rate_limit">Слишком много попыток. Подождите и повторите проверку.</string>
+    <string name="account_start_scan_failed">Не удалось проверить сервер. Проверьте соединение и снова отсканируйте QR-код телефона.</string>
+    <string name="account_start_recovery_pending">На этом телефоне не завершено восстановление аккаунта. Завершите его перед новым подключением.</string>
+</resources>

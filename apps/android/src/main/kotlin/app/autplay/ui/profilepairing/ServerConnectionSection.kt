@@ -4,19 +4,26 @@ import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -27,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -39,33 +47,8 @@ import app.autplay.R
 import app.autplay.application.profilepairing.ServerChangeCandidate
 import app.autplay.ui.AccountPasswordField
 import app.autplay.ui.AutPlayDialog
-import app.autplay.ui.AutPlayIcon
-import app.autplay.ui.PreferenceSection
 import app.autplay.ui.signInServerOriginFromQr
 import kotlinx.coroutines.launch
-
-@Composable
-internal fun ServerConnectionSection(
-    currentOrigin: String,
-    serverLabel: String?,
-    login: String?,
-    busy: Boolean,
-    error: String?,
-    actions: PortableAccountActions,
-) {
-    PreferenceSection(
-        title = stringResource(R.string.server_connection_section),
-        icon = AutPlayIcon.Server,
-        summary = stringResource(
-            R.string.profile_account_devices_summary,
-            serverLabel?.takeIf { it.isNotBlank() } ?: stringResource(R.string.profile_personal_server),
-            stringResource(R.string.profile_connection_connected),
-        ),
-    ) {
-        Text(currentOrigin, style = MaterialTheme.typography.bodyMedium)
-        if (login != null) ServerChangeControl(currentOrigin, login, busy, error, actions)
-    }
-}
 
 @Composable
 internal fun ServerChangeControl(
@@ -77,12 +60,30 @@ internal fun ServerChangeControl(
     unreachable: Boolean = false,
 ) {
     var changing by remember(currentOrigin, login, unreachable) { mutableStateOf(false) }
-    OutlinedButton(
-        onClick = { changing = true },
-        enabled = !busy,
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-    ) { Text(stringResource(R.string.server_change)) }
-    if (changing) ServerChangeDialog(currentOrigin, login, error, actions, unreachable) { changing = false }
+    if (unreachable) {
+        OutlinedButton(
+            onClick = { changing = true },
+            enabled = !busy,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        ) { Text(stringResource(R.string.server_change)) }
+    } else Box {
+        var expanded by remember(currentOrigin, login) { mutableStateOf(false) }
+        IconButton(
+            onClick = { expanded = true },
+            enabled = !busy,
+            modifier = Modifier.size(48.dp).testTag("account-server-menu"),
+        ) {
+            Icon(painterResource(R.drawable.ic_autplay_more_vertical), stringResource(R.string.account_server_actions))
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.server_change)) },
+                enabled = !busy,
+                onClick = { expanded = false; changing = true },
+            )
+        }
+    }
+    if (changing) ServerChangeDialog(currentOrigin, login, error, actions, unreachable, busy) { changing = false }
 }
 
 @Composable
@@ -92,6 +93,7 @@ private fun ServerChangeDialog(
     error: String?,
     actions: PortableAccountActions,
     unreachable: Boolean,
+    accessBusy: Boolean,
     dismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -102,6 +104,7 @@ private fun ServerChangeDialog(
     var withoutLogout by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<Int?>(null) }
+    val enabled = !busy && !accessBusy
     val scanner = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK && !busy && candidate == null) {
             val origin = signInServerOriginFromQr(
@@ -114,8 +117,17 @@ private fun ServerChangeDialog(
     }
     val target = candidate
     // An error left by another operation must not enable an offline change.
-    val offerOffline = !busy && !withoutLogout && failure == R.string.server_change_failed &&
+    val offerOffline = enabled && !withoutLogout && failure == R.string.server_change_failed &&
         error == "ACCOUNT_PREVIOUS_SERVER_UNAVAILABLE"
+    // A verified candidate belongs to one session. Never replay it after the runtime rejects it.
+    LaunchedEffect(failure, error) {
+        if (failure == R.string.server_change_failed && error == "ACCOUNT_SERVER_PREVIEW_EXPIRED") {
+            candidate = null
+            password = ""
+            withoutLogout = false
+            failure = R.string.server_change_expired
+        }
+    }
     // Recreate the window before drawing a password field, and reset the scroll position for each step.
     key(target, withoutLogout) {
         AutPlayDialog(
@@ -132,23 +144,23 @@ private fun ServerChangeDialog(
             text = {
                 Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(stringResource(
+                        if (unreachable) R.string.server_change_unreachable_origin else R.string.server_change_current,
+                        currentOrigin,
+                    ))
                     if (target == null) {
                         val focus = LocalFocusManager.current
-                        Text(stringResource(
-                            if (unreachable) R.string.server_change_unreachable_origin else R.string.server_change_current,
-                            currentOrigin,
-                        ))
                         OutlinedTextField(
                             value = address,
                             onValueChange = { address = it.take(2048); failure = null },
                             modifier = Modifier.fillMaxWidth(),
                             label = { Text(stringResource(R.string.server_change_address)) },
-                            enabled = !busy,
+                            enabled = enabled,
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                         )
                         OutlinedButton(
-                            enabled = !busy,
+                            enabled = enabled,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                             onClick = {
                                 focus.clearFocus()
@@ -156,10 +168,13 @@ private fun ServerChangeDialog(
                             },
                         ) { QrActionLabel(R.string.profile_scan_server_qr) }
                     } else {
-                        Text(target.apiOrigin, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(stringResource(R.string.server_change_verified), style = MaterialTheme.typography.labelLarge)
+                            Text(target.apiOrigin, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                        }
                         if (target.streamOrigin != target.apiOrigin) Text(stringResource(R.string.server_change_stream, target.streamOrigin))
                         when {
-                            withoutLogout -> Text(stringResource(R.string.server_change_without_logout_warning, currentOrigin))
+                            withoutLogout -> Text(stringResource(R.string.server_change_without_logout_warning))
                             offerOffline -> {
                                 Text(
                                     stringResource(R.string.server_change_previous_unavailable),
@@ -177,8 +192,8 @@ private fun ServerChangeDialog(
                             else -> Text(stringResource(R.string.server_change_explanation))
                         }
                         AccountPasswordField(
-                            value = password, onValueChange = { password = it.take(256); failure = null },
-                            label = R.string.portable_account_password, enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                            value = password, onValueChange = { password = it; failure = null },
+                            label = R.string.portable_account_password, enabled = enabled, modifier = Modifier.fillMaxWidth(),
                             supportingText = { Text("@$login") },
                         )
                     }
@@ -203,11 +218,13 @@ private fun ServerChangeDialog(
                 }
             },
             confirmButton = {
+                val focus = LocalFocusManager.current
                 Button(
-                    enabled = !busy && (if (target == null) address.isNotBlank() else password.isNotEmpty()),
+                    enabled = enabled && (if (target == null) address.isNotBlank() else password.isNotEmpty()),
                     modifier = Modifier.testTag("server-change-confirm").heightIn(min = 48.dp),
                     onClick = {
                         if (busy) return@Button
+                        focus.clearFocus()
                         busy = true
                         failure = null
                         scope.launch {

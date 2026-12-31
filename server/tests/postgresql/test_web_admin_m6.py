@@ -317,6 +317,107 @@ def test_local_cli_recovery_lists_and_revokes_without_cookie_material(
     assert web_service.revoke_all_browser_sessions_local(user_id, uuid4(), now=NOW) == 0
 
 
+def test_local_secure_access_is_scoped_atomic_and_replay_safe(
+    web_service: WebAdminService, database_connection: Connection[object]
+) -> None:
+    owner, _ = _seed_owner(database_connection)
+    admin, listener, disabled = uuid4(), uuid4(), uuid4()
+    database_connection.execute(
+        "INSERT INTO account.user_account (user_id,display_name,role,status) VALUES "
+        "(%s,'Other admin','ADMIN','ACTIVE'), (%s,'Listener','USER','ACTIVE'), "
+        "(%s,'Disabled admin','ADMIN','DISABLED')",
+        (admin, listener, disabled),
+    )
+    database_connection.commit()
+    for unauthorized in (listener, disabled):
+        with pytest.raises(ValueError, match="forbidden"):
+            web_service.secure_browser_access_local(unauthorized, uuid4(), now=NOW)
+
+    def login(user_id: UUID) -> WebSessionCredentials:
+        invitation = web_service.issue_invitation(user_id, now=NOW)
+        return web_service.login(
+            web_service.begin_login(now=NOW), invitation.bearer, b"p" * 32, now=NOW
+        )
+
+    expired = web_service.issue_invitation(owner, now=NOW - timedelta(minutes=5))
+    old = (login(owner), login(owner))
+    other = login(admin)
+    pending = web_service.issue_invitation(owner, now=NOW)
+    operation = uuid4()
+    secure = web_service.secure_browser_access_local
+    assert secure(owner, operation, now=NOW) == (2, 1)
+    for credentials in old:
+        with pytest.raises(WebAdminError, match="authentication_required"):
+            web_service.authenticate(credentials.bearer, mutation=True, now=NOW)
+    with pytest.raises(WebAdminError, match="browser_invitation_unavailable"):
+        web_service.login(web_service.begin_login(now=NOW), pending.bearer, b"i" * 32, now=NOW)
+    assert database_connection.execute(
+        "SELECT cancelled_at FROM account.web_session_invitation WHERE invitation_id=%s",
+        (expired.invitation_id,),
+    ).fetchone() == (None,)
+    assert database_connection.execute(
+        "SELECT actor_type, action, target_id, metadata_sanitized FROM audit.audit_event "
+        "WHERE request_id=%s",
+        (operation,),
+    ).fetchall() == [
+        (
+            "SYSTEM",
+            "web.cli_access_secured",
+            owner,
+            {"outcome": "APPLIED", "sessions": 2, "invitations": 1},
+        )
+    ]
+    database_connection.commit()
+
+    fresh = login(owner)
+    replacement = web_service.issue_invitation(owner, now=NOW)
+    later = NOW + timedelta(seconds=1)
+    assert secure(owner, operation, now=later) == (2, 1)
+    assert web_service.authenticate(fresh.bearer, mutation=True, now=later).actor == fresh.actor
+    assert (
+        web_service.login(
+            web_service.begin_login(now=later), replacement.bearer, b"n" * 32, now=later
+        ).actor.user_id
+        == owner
+    )
+    with pytest.raises(ValueError, match="operation_conflict"):
+        secure(admin, operation, now=later)
+    assert web_service.authenticate(other.bearer, mutation=True, now=later).actor == other.actor
+    assert secure(admin, uuid4(), now=later) == (1, 0)
+
+
+def test_local_secure_access_serializes_with_invitation_login_and_duplicate_command(
+    web_service: WebAdminService, database_connection: Connection[object]
+) -> None:
+    user, _ = _seed_owner(database_connection)
+    pending = web_service.issue_invitation(user, now=NOW)
+    challenge = web_service.begin_login(now=NOW)
+    operation = uuid4()
+
+    def login() -> WebSessionCredentials | None:
+        try:
+            return web_service.login(challenge, pending.bearer, b"l" * 32, now=NOW)
+        except WebAdminError as error:
+            assert error.code == "browser_invitation_unavailable"
+            return None
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        attempt = pool.submit(login)
+        commands = [
+            pool.submit(web_service.secure_browser_access_local, user, operation, now=NOW)
+            for _ in range(2)
+        ]
+        credentials = attempt.result(timeout=10)
+        expected = (1, 0) if credentials else (0, 1)
+        assert all(command.result(timeout=10) == expected for command in commands)
+    if credentials:
+        with pytest.raises(WebAdminError, match="authentication_required"):
+            web_service.authenticate(credentials.bearer, mutation=True, now=NOW)
+    assert database_connection.execute(
+        "SELECT count(*) FROM audit.audit_event WHERE request_id=%s", (operation,)
+    ).fetchone() == (1,)
+
+
 def test_browser_actor_revokes_another_and_self_with_terminal_receipts(
     web_service: WebAdminService, database_connection: Connection[object]
 ) -> None:

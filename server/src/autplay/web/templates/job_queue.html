@@ -3,8 +3,11 @@
 {% block content %}
 <header class="page-heading">
   <h1>{{ t("component_job_queue") }}</h1>
+  <a class="button secondary" href="/admin/jobs?lang={{ locale }}">{{ t("jobs_title") }}</a>
   <a class="button secondary" href="/admin/?lang={{ locale }}">{{ t("nav_dashboard") }}</a>
 </header>
+{% if operation is defined %}{% include "job_operation.html" %}{% endif %}
+<p class="page-summary">{{ t("jobs_fix_queue") }}</p>
 {% if changed %}<p class="notice" role="status">{{ t("queue_changed") }}</p>{% endif %}
 {% if jobs %}
 <section class="section-card" aria-label="{{ t('component_job_queue') }}">{{ queue_jobs(jobs) }}</section>

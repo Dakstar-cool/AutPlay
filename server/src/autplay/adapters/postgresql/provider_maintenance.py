@@ -23,6 +23,7 @@ from autplay.domain.vault import OpaqueStorageKey, Sha256Digest
 
 from .dispatch_pending import closing, preparing, require_confirmed
 from .internal_io import lock_for_internal_io, require_internal_io_capacity
+from .models import JobRow, UserAccountRow
 from .models.orphan_object_claim import OrphanObjectClaimRow
 from .models.provider_maintenance import ProviderMaintenanceRow
 from .models.provider_staging import ProviderStagingRow
@@ -86,6 +87,25 @@ class PostgresProviderMaintenanceRepository:
                 raise ResourceAdmissionError("maintenance_busy")
             if ticket.action == MaintenanceAction.INVENTORY:
                 eligible = True
+            elif ticket.action == MaintenanceAction.INTEGRITY:
+                eligible = (
+                    session.scalar(
+                        select(JobRow.job_id)
+                        .join(UserAccountRow, JobRow.user_id == UserAccountRow.user_id)
+                        .where(
+                            JobRow.job_id == ticket.claim_id,
+                            JobRow.job_type == "vault.integrity",
+                            JobRow.schema_version == 1,
+                            JobRow.state == "RUNNING",
+                            JobRow.cancel_requested_at.is_(None),
+                            JobRow.lease_deadline > func.clock_timestamp(),
+                            UserAccountRow.role == "OWNER",
+                            UserAccountRow.status == "ACTIVE",
+                            UserAccountRow.deleted_at.is_(None),
+                        )
+                    )
+                    is not None
+                )
             elif ticket.action == MaintenanceAction.UPLOAD_CLEANUP:
                 assert ticket.storage_key is not None
                 cleanup = require_cleanup_target(session, ticket.claim_id, ticket.storage_key.value)

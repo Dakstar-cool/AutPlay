@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block head %}
-<script src="/admin/static/pending-devices-v1.js" defer></script>
+<script src="/admin/static/pending-devices-v1.js?v=2" defer></script>
 {% if mobile_api_origin %}
 <script src="/admin/static/qrcodegen-v1.js" defer></script>
 <script src="/admin/static/server-connection-v1.js" defer></script>
@@ -9,6 +9,7 @@
 {% block content %}
 <header class="page-heading">
   <div><h1 id="connection-requests-title">{{ t("connection_requests_title") }}</h1><p class="page-summary">{{ t("connection_setup_intro") }}</p></div>
+  {% if mobile_api_origin %}<a class="button secondary" href="#connection-review-title">{{ t("connection_jump") }}</a>{% endif %}
 </header>
 {% if mobile_api_origin %}
 <section class="section-card connection-setup" aria-labelledby="connection-setup-title" data-server-connection data-server-origin="{{ mobile_api_origin }}" data-qr-label="{{ t('connection_qr_label') }}" data-qr-error="{{ t('connection_qr_error') }}" data-copy-success="{{ t('connection_copy_success') }}" data-copy-error="{{ t('connection_copy_error') }}">
@@ -27,8 +28,8 @@
     <label for="connection-server-address">{{ t("server_address_mobile") }}</label>
     <input id="connection-server-address" data-server-address type="url" readonly value="{{ mobile_api_origin }}" autocomplete="off" spellcheck="false">
     <div class="connection-address-actions">
-      <a href="{{ mobile_api_origin }}" class="connection-server-link">{{ mobile_api_origin }}</a>
       <button type="button" class="secondary" data-copy-server-address>{{ t("connection_copy_address") }}</button>
+      <a href="{{ mobile_api_origin }}" class="connection-server-link">{{ t("connection_open_address") }}</a>
     </div>
     <p data-copy-status role="status" aria-live="polite"></p>
     <p class="field-help">{{ t("connection_address_hint") }}</p>
@@ -37,31 +38,34 @@
 </section>
 {% endif %}
 <section class="section-card connection-review" aria-labelledby="connection-review-title" data-pending-devices>
-  <h2 id="connection-review-title">{{ t("connection_review_title") }}</h2>
+  <h2 id="connection-review-title" tabindex="-1">{{ t("connection_review_title") }}</h2>
   <p>{{ t("pending_requests_intro") }}</p>
   <a class="connection-refresh" href="/admin/connection-requests?lang={{ locale }}">{{ t("refresh_pending_requests") }}</a>
   {% for item in pending_requests %}
   <article class="pending-device" aria-labelledby="pending-title-{{ item.request_id }}">
     <h3 id="pending-title-{{ item.request_id }}">{{ item.device_model_hint or item.device_label }}</h3>
-    <p>{{ item.platform }} · {{ item.app_version }}</p>
-    {% if item.contract_version == "v2" %}<p>v2 · {{ item.platform }}</p>{% endif %}
+    <p>{{ item.platform }} · {{ item.app_version }}{% if item.contract_version == "v2" %} · v2{% endif %}</p>
     <p class="field-help">{{ t("requested_at") }}: {{ format_datetime(item.requested_at) }} · {{ t("expires") }}: {{ format_datetime(item.expires_at) }}</p>
-    <form method="post" action="/admin/connection-requests/pending/{{ item.request_id }}/trust">
+    {% set path = "/admin/connection-requests/pending/" ~ item.request_id %}
+    <form method="post" action="{{ path }}/trust?lang={{ locale }}">
       <label for="device-name-{{ item.request_id }}">{{ t("new_device_name") }}</label>
       <input id="device-name-{{ item.request_id }}" name="device_name" value="{{ item.device_model_hint or item.device_label }}" maxlength="120" required autocomplete="off">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input type="hidden" name="operation_id" value="{{ pending_operations[item.request_id|string] }}">
-      <p class="field-help">{{ t("pending_trust_consequence") }}</p>
+      <p id="approval-{{ item.request_id }}" class="field-help">{{ t("pending_trust_consequence") }}</p>
       <div class="pending-device-actions">
-        <button type="submit">{{ t("trust_device") }}</button>
-        <button type="submit" class="secondary" formaction="/admin/connection-requests/pending/{{ item.request_id }}/approve-once">{{ t("approve_once") }}</button>
-        <button type="submit" class="danger" formnovalidate formaction="/admin/connection-requests/pending/{{ item.request_id }}/reject">{{ t("reject_request") }}</button>
-        <button type="submit" class="danger" formnovalidate formaction="/admin/connection-requests/pending/{{ item.request_id }}/block">{{ t("block_device") }}</button>
+        <button type="submit" aria-describedby="approval-{{ item.request_id }}">{{ t("trust_device") }}</button>
+        <button type="submit" class="secondary" aria-describedby="approval-{{ item.request_id }}" formaction="{{ path }}/approve-once?lang={{ locale }}">{{ t("approve_once") }}</button>
+      </div>
+      <p id="blocking-{{ item.request_id }}" class="field-help">{{ t("block_device_consequence") }}</p>
+      <div class="pending-device-actions">
+        <button type="submit" class="secondary" formnovalidate formaction="{{ path }}/reject?lang={{ locale }}">{{ t("reject_request") }}</button>
+        <button type="submit" class="secondary danger-outline" aria-describedby="blocking-{{ item.request_id }}" formnovalidate formaction="{{ path }}/block?lang={{ locale }}">{{ t("block_device") }}</button>
       </div>
     </form>
   </article>
   {% else %}
-  <p class="notice" role="status">{{ t("pending_requests_empty") }}</p>
+  <p class="notice" role="status">{{ t("pending_requests_empty" if mobile_api_origin else "pending_no_requests") }}</p>
   {% endfor %}
 </section>
 {% endblock %}

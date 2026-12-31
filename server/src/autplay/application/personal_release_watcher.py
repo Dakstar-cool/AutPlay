@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
+from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,17 +21,50 @@ from autplay.adapters.release_source_http import PublicReleaseHttp, ReleaseSourc
 from autplay.application.job_worker import JobExecutionContext
 from autplay.application.personal_releases import (
     INTERVAL,
+    CatalogueTransportError,
     PersonalCatalog,
     PersonalTrack,
     eligible_day,
+    source_error_code,
 )
 from autplay.application.popular_releases import _replace_json, _retry_at
 from autplay.application.shared_acquisition import AgentRecording, SharedAcquisition
+from autplay.application.weekly_release_metadata import cache_weekly_releases
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.jobs import JobLease, RetryableJobError, TerminalJobError
 from autplay.ports.track_metadata import MetadataProviderError
 
 _LOG = logging.getLogger(__name__)
+_METADATA_CODES = frozenset(
+    {
+        "invalid_catalogue_url",
+        "metadata_artist_missing",
+        "metadata_provider_busy",
+        "metadata_provider_unavailable",
+        "metadata_release_missing",
+        "metadata_response_invalid",
+        "personal_catalogue_cooldown",
+        "personal_catalogue_unavailable",
+    }
+)
+
+
+def _failure_code(error: Exception, *, cooldown: bool = False) -> str:
+    # Provider details, exception text and database statements can contain
+    # credentials or private artist IDs. Never derive a label from their content.
+    if isinstance(error, CatalogueTransportError):
+        return error.report_code
+    if isinstance(error, ReleaseSourceError):
+        return source_error_code(error, cooldown=cooldown)
+    if isinstance(error, MetadataProviderError):
+        if type(error.code) is str and error.code in _METADATA_CODES:
+            return error.code
+        return "metadata_error"
+    if isinstance(error, SQLAlchemyError):
+        return "database_error"
+    if isinstance(error, OSError):
+        return "io_error"
+    return "invalid_data"
 
 
 def _now() -> datetime:
@@ -45,6 +80,7 @@ class PersonalReleaseWatcher:
         *,
         agent: SharedAcquisition | None,
         jamendo_client_id: str | None,
+        local_vault: bool | None = None,
         yandex_enabled: bool = True,
         clock: Callable[[], datetime] = _now,
     ) -> None:
@@ -52,6 +88,11 @@ class PersonalReleaseWatcher:
         self.report = report
         self.authorize = authorize
         self.agent = agent
+        if local_vault is None:
+            local_vault = os.environ.get("AUTPLAY_PERSONAL_RELEASES_LOCAL_VAULT") == "true"
+        if local_vault and agent is not None:
+            raise ValueError("local_vault_requires_no_external_agent")
+        self.local_vault = local_vault
         self.clock = clock
         self.catalog = PersonalCatalog(
             queue.cache,
@@ -67,18 +108,57 @@ class PersonalReleaseWatcher:
         self.queue.authorize(actor, self.clock())
         return actor
 
-    def _due(self, now: datetime) -> bool:
+    def _deadline(self, path: Path, now: datetime) -> datetime | None:
         try:
-            with self.report.open("rb") as stream:
+            with path.open("rb") as stream:
                 report = json.loads(stream.read(4097))
         except FileNotFoundError, ValueError:
-            return True
+            return None
         if not isinstance(report, dict) or report.get("owner") != str(self.queue.owner):
-            return True
+            return None
         if report.get("vault") != (self.agent is not None):
-            return True
+            return None
         deadline = _retry_at(report.get("next_scan_at"))
-        return not deadline or not now < deadline <= now + INTERVAL
+        return deadline if deadline and now < deadline <= now + INTERVAL else None
+
+    def _due(self, now: datetime) -> bool:
+        return self._deadline(self.report, now) is None
+
+    def scan_library(self, stop: Event) -> None:
+        if not self.local_vault or stop.is_set():
+            return
+        from autplay.application.local_vault_releases import check_library
+
+        now = self.clock()
+        path = self.report.with_name("local-vault.json")
+        if self._deadline(path, now):
+            return
+        self._owner()
+        members = self.queue.audience(now)
+        http = PublicReleaseHttp(max_requests=150, stop=stop.is_set, use_metadata_proxy=True)
+        try:
+            result = check_library(self.queue, members, http, stop, self._owner, self.clock)
+        finally:
+            http.close()
+        if stop.is_set():
+            return
+        self._owner()
+        # A first local pass can happen between scheduled artist checks. Keep
+        # the previous deadline, then follow the regular six-hour cadence.
+        deadline = self._deadline(self.report, now) or now + INTERVAL
+        if result["errors"]:
+            deadline = min(deadline, now + timedelta(minutes=15))
+        _replace_json(
+            path,
+            {
+                "owner": str(self.queue.owner),
+                "vault": False,
+                "local_vault": True,
+                "scanned_at": now.isoformat(),
+                "next_scan_at": deadline.isoformat(),
+                **result,
+            },
+        )
 
     def scan(self, stop: Event) -> int | None:
         now = self.clock()
@@ -86,7 +166,9 @@ class PersonalReleaseWatcher:
             return None
         self._owner()
         members = self.queue.audience(now)
-        queued = errors = checked = 0
+        queued = checked = 0
+        error_codes: Counter[str] = Counter()
+        weekly_error = None
 
         def enqueue(tracks: list[PersonalTrack]) -> None:
             nonlocal queued
@@ -99,7 +181,12 @@ class PersonalReleaseWatcher:
 
         # One bounded metadata client per round. Keep per-host cooldowns between
         # artists, but discard response bodies as soon as the artist is done.
-        http = PublicReleaseHttp(max_requests=max(500, len(members) * 40), stop=stop.is_set)
+        http = PublicReleaseHttp(
+            max_requests=max(500, len(members) * 40),
+            stop=stop.is_set,
+            use_metadata_proxy=True,
+        )
+        weekly_cards = 0
         try:
             next_artist = 0.0
             for member in members:
@@ -117,7 +204,11 @@ class PersonalReleaseWatcher:
                         and self.agent.available(actor)
                         and self.queue.catalog_enabled()
                     )
-                    self.catalog.check(http, member, now, enqueue if enabled else None, stop.is_set)
+                    # The mobile API can set a short retry_at while a large scan
+                    # is in progress. Evaluate it when we reach this artist.
+                    self.catalog.check(
+                        http, member, self.clock(), enqueue if enabled else None, stop.is_set
+                    )
                     checked += 1
                 except (
                     MetadataProviderError,
@@ -127,15 +218,37 @@ class PersonalReleaseWatcher:
                     OSError,
                     KeyError,
                     SQLAlchemyError,
-                ):
-                    errors += 1
+                ) as exc:
+                    error_codes[_failure_code(exc)] += 1
                 finally:
                     http.cache.clear()
+            # Fill gaps only after the normal lookups. A display-only page must
+            # never prevent the first attempt at a complete artist overview.
+            if self.agent is None and members and not stop.is_set():
+                self._owner()
+                before = getattr(http, "remaining", None)
+                try:
+                    weekly_cards = cache_weekly_releases(
+                        self.queue.cache, http, members, self.clock()
+                    )
+                except (
+                    ReleaseSourceError,
+                    MetadataProviderError,
+                    SQLAlchemyError,
+                    ValueError,
+                    OSError,
+                ) as exc:
+                    # The single public feed is independent of the per-artist
+                    # totals and never influences the normal retry schedule.
+                    skipped = type(before) is int and http.remaining == before
+                    weekly_error = _failure_code(exc, cooldown=skipped)
+                    _LOG.warning("Weekly release metadata temporarily unavailable")
         finally:
             http.close()
         if stop.is_set():
             return None
         self._owner()
+        errors = error_codes.total()
         delay = timedelta(minutes=15) if errors and not checked else INTERVAL
         _replace_json(
             self.report,
@@ -146,13 +259,21 @@ class PersonalReleaseWatcher:
                 "next_scan_at": (now + delay).isoformat(),
                 "checked": checked,
                 "queued": queued,
+                "weekly_cards": weekly_cards,
                 "errors": errors,
+                "error_codes": dict(error_codes),
+                **({"weekly_error": weekly_error} if weekly_error is not None else {}),
             },
         )
         return queued
 
     def run(self, stop: Event) -> None:
         while not stop.is_set():
+            if self.local_vault:
+                try:
+                    self.scan_library(stop)
+                except Exception:
+                    _LOG.warning("Local release check could not finish")
             try:
                 self.scan(stop)
             except Exception:

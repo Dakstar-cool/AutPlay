@@ -8,6 +8,9 @@ import app.autplay.data.security.*
 import app.autplay.data.settings.CURRENT_ONBOARDING_REVISION
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.NonSecretSettingsStore
+import app.autplay.data.settings.VerifiedProfileLogin
+import app.autplay.data.settings.currentProfileLogin
+import app.autplay.data.settings.profileBindingKey
 import app.autplay.data.settings.signedInDeviceKeyScope
 import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
@@ -15,10 +18,16 @@ import app.autplay.domain.UserId
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -32,7 +41,13 @@ data class PendingAccountConnection(val apiOrigin: String, val publicId: String,
 
 data class PortableAccountStatus(val publicId: String? = null, val recoveryUnsaved: Boolean = false, val serverPublicId: String? = null,
     val serverCopyReady: Boolean = false, val pendingEnrollment: Boolean = false, val busy: Boolean = false, val error: String? = null,
-    val offlineRecoveryAllowed: Boolean = false, val refreshing: Boolean = false, val pendingConnection: PendingAccountConnection? = null)
+    val offlineRecoveryAllowed: Boolean = false, val refreshing: Boolean = false, val pendingConnection: PendingAccountConnection? = null,
+    val pendingRotation: PendingAccountRotation? = null,
+    val profileFailure: ProfileLoadFailure? = null, internal val profileContext: String? = null,
+    internal val verifiedLogin: String? = null) {
+    /** A cached name never authorizes password setup, server changes or recovery export. */
+    val displayPublicId: String? get() = publicId ?: serverPublicId ?: verifiedLogin
+}
 
 /** Passwords exist only for the duration of a command. Exact network replay is Keystore-encrypted. */
 class PortableAccountRuntime(
@@ -51,38 +66,109 @@ class PortableAccountRuntime(
 ) {
     private val mutableState = MutableStateFlow(PortableAccountStatus())
     private val commands = Mutex()
+    @Volatile private var profileRevision = 0L
     val state = mutableState.asStateFlow()
 
-    suspend fun refresh() = commands.withLock {
-        mutableState.value = mutableState.value.copy(refreshing = true)
-        try {
-            refreshState()
+    /** Startup route selection only. No discovery, request replay, identity publication or session restore. */
+    suspend fun inspectPending(): PortableAccountStatus = withContext(Dispatchers.IO) {
+        commands.withLock {
             publishEnrollmentState()
+            mutableState.value
         }
-        finally { mutableState.value = mutableState.value.copy(refreshing = false) }
+    }
+
+    suspend fun refresh() {
+        val revision = profileRevision
+        commands.withLock {
+            // A concurrent read (including the final read after enrollment) already fulfilled this request.
+            if (revision != profileRevision && mutableState.value.profileContext == settings.settings.first().profileContextKey()) {
+                return@withLock
+            }
+            mutableState.value = mutableState.value.copy(refreshing = true)
+            try {
+                refreshState()
+                publishEnrollmentState()
+            }
+            finally { mutableState.value = mutableState.value.copy(refreshing = false) }
+        }
+    }
+
+    /** Only the read-only GET is retried. A new verification timestamp is not a reconnection. */
+    internal suspend fun retryIncompleteProfile(online: Flow<Boolean>) {
+        combine(online, pairing.state, state) { available, connection, account ->
+            val connected = connection.pairing as? PairingState.Connected
+            if (!available || connected == null || account.pendingEnrollment ||
+                account.profileFailure != ProfileLoadFailure.TEMPORARY) null
+            else connected.snapshot.bindingCommitId
+        }.distinctUntilChanged().collectLatest { commit ->
+            if (commit == null) return@collectLatest
+            for (backoff in listOf(750L, 3_000L)) {
+                delay(backoff)
+                val latest = settings.settings.first()
+                if (latest.m5Binding?.bindingCommitId != commit || latest.profileBindingKey() != state.value.profileContext ||
+                    state.value.profileFailure != ProfileLoadFailure.TEMPORARY) break
+                refresh()
+            }
+        }
     }
 
     private suspend fun refreshState() {
-        var document = store.recoverIdentity()
+        val document = store.recoverIdentity()
         val current = settings.settings.first()
+        val key = current.profileBindingKey()
         val pending = credentials.hasPortableAccountPendingEnrollment()
-        if (!pending && current.activeServerProfileId != null && current.m5Binding != null && current.serverBaseUrl != null) {
-            try {
-                val response = port(current.serverBaseUrl).request("/portable-accounts/current", null, current.activeServerProfileId)
-                val remote = response["account"] as? JsonObject
-                if (remote != null) {
-                    val passport = PortableAccountDocument.parse(canonicalAccountRequest(remote))
-                    store.adoptFromAuthenticatedBinding(passport, current.activeServerProfileId, current.m5Binding.bindingCommitId)
-                    document = store.read()
-                    mutableState.value = mutableState.value.copy(serverCopyReady = true)
-                } else mutableState.value = mutableState.value.copy(serverCopyReady = false)
-                mutableState.value = mutableState.value.copy(serverPublicId = (response["public_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content)
+        val local = document?.takeIf { it.accountId == current.portableAccountId &&
+            it.keyThumbprint == current.portableAccountKeyThumbprint && (current.activeServerProfileId == null || key != null) }
+        val initial = mutableState.value.forSettings(current).copy(
+            publicId = local?.publicId?.takeUnless { current.accountSignedOut },
+            recoveryUnsaved = local != null && store.hasUnsavedRecovery(),
+            offlineRecoveryAllowed = local != null && store.canRotateOffline())
+        if (pending || key == null) {
+            if (!publishProfile(current, initial.copy(serverCopyReady = false, serverPublicId = null))) return
+        } else {
+            if (!publishProfile(current, initial)) return
+            val result = try {
+                readCurrentProfile(current, key, initial)
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-            catch (_: Exception) { mutableState.value = mutableState.value.copy(serverCopyReady = false) }
-        } else mutableState.value = mutableState.value.copy(serverCopyReady = false, serverPublicId = null)
-        mutableState.value = mutableState.value.copy(publicId = document?.publicId,
-            recoveryUnsaved = store.recoveryExport()?.let { it.fill(0); true } ?: false,
-            offlineRecoveryAllowed = store.canRotateOffline())
+            catch (failure: Exception) {
+                initial.copy(serverCopyReady = false, serverPublicId = null, profileFailure = failure.profileLoadFailure())
+            }
+            if (!publishProfile(current, result)) return
+        }
+        profileRevision++
+    }
+
+    private suspend fun publishProfile(expected: NonSecretSettings, value: PortableAccountStatus): Boolean =
+        BindingAuthorityWriteGate.serialized {
+            val latest = settings.settings.first()
+            val matches = latest.profileContextKey() == expected.profileContextKey()
+            mutableState.value = if (matches) value else mutableState.value.forSettings(latest)
+            matches
+        }
+
+    private suspend fun readCurrentProfile(current: NonSecretSettings, key: String, initial: PortableAccountStatus): PortableAccountStatus {
+        val profile = requireNotNull(current.activeServerProfileId)
+        val response = port(requireNotNull(current.serverBaseUrl)).request("/portable-accounts/current", null, profile) {
+            // A late rejection from the old session must not rotate a newly bound session.
+            require(settings.settings.first().profileBindingKey() == key) { "ACCOUNT_CONTEXT_CHANGED" }
+        }
+        val remote = response.currentProfile(requireNotNull(current.activeUserId).value, initial.publicId ?: current.currentProfileLogin()?.publicId)
+        val passport = remote.passport
+        if (passport != null) {
+            store.adoptFromAuthenticatedBinding(passport, profile, requireNotNull(current.m5Binding).bindingCommitId, key)
+        } else {
+            BindingAuthorityWriteGate.serialized {
+                require(!credentials.hasPortableAccountPendingEnrollment()) { "ACCOUNT_CONNECTION_OUTCOME_PENDING" }
+                settings.mutate { latest ->
+                    require(latest.profileBindingKey() == key) { "ACCOUNT_CONTEXT_CHANGED" }
+                    latest.copy(verifiedProfileLogin = VerifiedProfileLogin(remote.publicId, key))
+                }
+            }
+        }
+        return initial.copy(serverCopyReady = passport != null, serverPublicId = remote.publicId,
+            publicId = passport?.publicId ?: initial.publicId, verifiedLogin = remote.publicId,
+            recoveryUnsaved = if (passport == null) initial.recoveryUnsaved else store.hasUnsavedRecovery(),
+            profileFailure = null)
     }
 
     suspend fun create(login: String, password: CharArray): Boolean = command {
@@ -198,7 +284,7 @@ class PortableAccountRuntime(
                     verifyChallenge(challenge, remote, snapshot.expectedServerInstanceId, snapshot.expectedIdentityEpoch,
                         snapshot.expectedIdentityThumbprintSha256, snapshot.apiOrigin, snapshot.streamOrigin, "ROTATE")
                     PortableAccountCrypto.recover(predecessor.document, predecessor.code).use { previous ->
-                        persistAndRotate(previous, successor, challenge, null, current)
+                        persistAndRotate(previous, successor, challenge, null, current, snapshot)
                     }
                 }
             }
@@ -268,17 +354,13 @@ class PortableAccountRuntime(
 
     suspend fun resume(expected: PendingAccountConnection? = null): Boolean = command(waitForLock = true) {
         val pending = readPending()
+        require(pending?.isRotation() != true) { "ACCOUNT_ROTATION_PENDING" }
         val target = pending?.connection()
         if (expected != null) require(target == expected) { "ACCOUNT_CONTEXT_CHANGED" }
         if (pending == null) return@command
         mutableState.value = mutableState.value.copy(pendingEnrollment = true, pendingConnection = target)
         val creating = "registration_recovery" in pending
         if (!creating) store.recoverIdentity()
-        if ((pending["kind"] as? JsonPrimitive)?.content == "rotation") {
-            finishRotation(pending)
-            refreshState()
-            return@command
-        }
         val request = pending["request"]!!.jsonObject["request"]!!.jsonObject
         val challenge = request["challenge"]!!.jsonObject
         val document = PortableAccountDocument.parse(canonicalAccountRequest(request["account"]!!.jsonObject))
@@ -469,6 +551,7 @@ class PortableAccountRuntime(
             check(pairing.signOutOnDevice(current.activeServerProfileId, current.m5Binding?.bindingCommitId)) {
                 "ACCOUNT_CONTEXT_CHANGED"
             }
+            mutableState.value = mutableState.value.forSettings(settings.settings.first())
         } finally {
             gate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
         }
@@ -482,54 +565,128 @@ class PortableAccountRuntime(
 
     suspend fun signInLocal(login: String, password: CharArray): Boolean = command {
         credentials.requireNoPortableEnrollment()
-        require(store.verify(login, password)) { "ACCOUNT_AUTHENTICATION_FAILED" }
-        settings.mutate { it.copy(accountSignedOut = false) }
+        val document = requireNotNull(store.read()) { "ACCOUNT_SECRET_UNAVAILABLE" }
+        require(store.verifyDocument(document, login, password)) { "ACCOUNT_AUTHENTICATION_FAILED" }
+        BindingAuthorityWriteGate.serialized {
+            credentials.requireNoPortableEnrollment()
+            require(store.read()?.fields == document.fields) { "ACCOUNT_CONTEXT_CHANGED" }
+            settings.mutate { current ->
+                require(current.activeServerProfileId == null && current.m5Binding == null &&
+                    current.portableAccountId == document.accountId && current.portableAccountKeyThumbprint == document.keyThumbprint &&
+                    current.pendingPublicId == document.publicId) { "ACCOUNT_CONTEXT_CHANGED" }
+                if (current.accountSignedOut) current.copy(accountSignedOut = false,
+                    onboardingRevision = maxOf(current.onboardingRevision, CURRENT_ONBOARDING_REVISION),
+                    onboardingRegistrationOrigin = null) else current
+            }
+        }
         refreshState()
     }
 
-    /** File/code recovery rotates the selected server's root; it never merely rewraps the old key. */
-    suspend fun recover(login: String, recoveryCode: CharArray, recoveryFile: ByteArray?, password: CharArray): Boolean = command {
+    internal suspend fun reviewRestoreServer(origin: String): PairingFlowSnapshot? =
+        pairing.reviewPortableRotationServer(origin)
+
+    internal fun leaveRestoreServer() = pairing.leaveSignInDiscovery()
+
+    internal suspend fun acknowledgeRecoveryCopy(saved: ByteArray) = commands.withLock {
+        store.acknowledgeRecoveryExport(saved)
+        mutableState.value = mutableState.value.copy(recoveryUnsaved = false)
+    }
+
+    internal fun confirmRestoreServer(snapshot: PairingFlowSnapshot): Boolean {
+        if ((pairing.state.value.pairing as? PairingState.AwaitingTrust)?.snapshot != snapshot) return false
+        pairing.confirmTrust()
+        return trustedSnapshot() == snapshot
+    }
+
+    private fun trustedSnapshot(): PairingFlowSnapshot? = pairing.state.value.let { state ->
+        (state.pairing as? PairingState.AwaitingTrust)?.snapshot?.takeIf { state.trustConfirmed }
+    }
+
+    /** Existing callers may use a confirmed discovery, but never silently downgrade an attempted connection. */
+    suspend fun recover(login: String, recoveryCode: CharArray, recoveryFile: ByteArray?, password: CharArray): Boolean =
+        recover(login, recoveryCode, recoveryFile, password, destination = null)
+
+    internal suspend fun recover(login: String, recoveryCode: CharArray, recoveryFile: ByteArray?, password: CharArray,
+        destination: RestoreDestination?): Boolean = command {
         require(PortableAccountCrypto.validPassword(password)) { "ACCOUNT_PASSWORD_INVALID" }
-        require(!credentials.hasPortableAccountPendingEnrollment()) { "ACCOUNT_CONNECTION_OUTCOME_PENDING" }
+        credentials.requireNoPortableEnrollment()
         val current = settings.settings.first()
-        val trusted = (pairing.state.value.pairing as? PairingState.AwaitingTrust)?.snapshot
-        val binding = current.m5Binding
-        if (binding == null && (store.canRotateOffline() || trusted == null || !pairing.state.value.trustConfirmed)) {
-            recoverOffline(login, recoveryCode, recoveryFile, password)
-            refreshState()
-            return@command
-        }
-        require(binding != null || trusted != null && pairing.state.value.trustConfirmed) { "ACCOUNT_SERVER_TRUST_REQUIRED" }
-        val origin = if (binding != null) requireNotNull(current.serverBaseUrl) else requireNotNull(trusted).apiOrigin
-        val stream = if (binding != null) requireNotNull(current.streamBaseUrl) else requireNotNull(trusted).streamOrigin
-        val serverId = binding?.serverInstanceId ?: requireNotNull(trusted).expectedServerInstanceId
-        val epoch = binding?.identityEpoch ?: requireNotNull(trusted).expectedIdentityEpoch
-        val thumb = binding?.identityThumbprintSha256 ?: requireNotNull(trusted).expectedIdentityThumbprintSha256
-        val transport = port(origin)
-        val file = recoveryFile?.let(PortableRecoveryFile::parse)
+        val local = store.read()
+        val file = recoveryFile?.let(::parseRestoreFile)
         try {
-            val response = if (file != null) transport.request("/portable-accounts/rotation-challenge", accountOnly(file.document))
-                else transport.request("/portable-accounts/login-challenge", buildJsonObject { put("public_id", requireNotNull(normalizeSocialPublicId(login))) })
-            val old = PortableAccountDocument.parse(canonicalAccountRequest(response["account"]!!.jsonObject))
-            verifyChallenge(response, old, serverId, epoch, thumb, origin, stream, if (file != null) "ROTATE" else "LOGIN")
-            require(file == null || file.document.fields == old.fields) { "ACCOUNT_RECOVERY_INVALID" }
-            val local = store.read()
-            require(local == null || local.accountId == old.accountId && local.keyThumbprint == old.keyThumbprint) { "ACCOUNT_IDENTITY_CONFLICT" }
-            require(current.activeUserId == null || current.activeUserId.value == old.accountId) { "ACCOUNT_IDENTITY_CONFLICT" }
-            val code = file?.code?.copyOf() ?: PortableRecoveryFile.decodeCode(recoveryCode)
+            val publicId = file?.document?.publicId ?: requireNotNull(normalizeSocialPublicId(login)) { "PUBLIC_ID_INVALID" }
+            require((login.isBlank() || normalizeSocialPublicId(login) == publicId) &&
+                (local == null || local.publicId == publicId) && (current.pendingPublicId == null || current.pendingPublicId == publicId)) {
+                "ACCOUNT_IDENTITY_CONFLICT"
+            }
+            file?.let { current.requireRestoreOwner(it.document, local) }
+            val binding = current.m5Binding
+            val trusted = trustedSnapshot()
+            val selected = destination ?: when {
+                binding != null -> RestoreDestination.Bound(requireNotNull(current.serverBaseUrl), binding.bindingCommitId)
+                trusted != null -> RestoreDestination.Server(trusted)
+                pairing.state.value.pairing is PairingState.NotConnected ||
+                    pairing.state.value.pairing is PairingState.Cancelled -> RestoreDestination.Local
+                else -> error("ACCOUNT_SERVER_TRUST_REQUIRED")
+            }
+            val old = when (selected) {
+                RestoreDestination.Local -> {
+                    require(current.activeServerProfileId == null && binding == null &&
+                        (local == null || store.canRotateOffline())) { "ACCOUNT_SERVER_ROTATION_REQUIRED" }
+                    file?.document ?: local ?: error("ACCOUNT_RECOVERY_DOCUMENT_REQUIRED")
+                }
+                is RestoreDestination.Bound -> {
+                    require(binding != null && current.activeServerProfileId != null && !current.accountSignedOut &&
+                        current.serverBaseUrl == selected.origin && binding.bindingCommitId == selected.commit) {
+                        "ACCOUNT_CONTEXT_CHANGED"
+                    }
+                    null
+                }
+                is RestoreDestination.Server -> {
+                    require(binding == null && current.activeServerProfileId == null && selected.snapshot == trusted) {
+                        "ACCOUNT_SERVER_TRUST_REQUIRED"
+                    }
+                    null
+                }
+            }
+            val origin = when (selected) {
+                RestoreDestination.Local -> null
+                is RestoreDestination.Bound -> selected.origin
+                is RestoreDestination.Server -> selected.snapshot.apiOrigin
+            }
+            val transport = origin?.let(port)
+            val code = file?.code?.copyOf() ?: decodeRestoreCode(recoveryCode)
             try {
-                PortableAccountCrypto.recover(old, code).use { unlocked ->
-                    val challenge = if (file != null) response else transport.request("/portable-accounts/rotation-challenge", accountOnly(old))
-                    verifyChallenge(challenge, old, serverId, epoch, thumb, origin, stream, "ROTATE")
-                    PortableAccountCrypto.rotate(unlocked, password).use { replacement ->
-                        val source = file ?: recoveryFileOf(old, code)
+                val previous = old ?: file?.document ?: run {
+                    val response = requireNotNull(transport).request("/portable-accounts/login-challenge",
+                        buildJsonObject { put("public_id", publicId) })
+                    val fields = response["account"] as? JsonObject ?: error("ACCOUNT_RECOVERY_DOCUMENT_REQUIRED")
+                    val remote = PortableAccountDocument.parse(canonicalAccountRequest(fields))
+                    verifyRestoreChallenge(response, remote, current, trusted, "LOGIN")
+                    remote
+                }
+                require(previous.publicId == publicId) { "ACCOUNT_IDENTITY_CONFLICT" }
+                current.requireRestoreOwner(previous, local)
+                val unlocked = try { PortableAccountCrypto.recover(previous, code) }
+                catch (_: IllegalArgumentException) { error("ACCOUNT_RECOVERY_CODE_INVALID") }
+                unlocked.use {
+                    val challenge = transport?.request("/portable-accounts/rotation-challenge", accountOnly(previous))
+                    if (challenge != null) verifyRestoreChallenge(challenge, previous, current, trusted, "ROTATE")
+                    PortableAccountCrypto.rotate(unlocked, password).use { next ->
+                        val source = file ?: PortableRecoveryFile.create(previous, code)
                         try {
-                            val recovery = store.buildRotatedRecovery(source, replacement)
-                            try {
-                                PortableAccountCrypto.unlock(replacement.document, password).use { next ->
-                                    persistAndRotate(unlocked, next, challenge, recovery, current)
-                                }
-                            } finally { recovery.fill(0) }
+                            if (challenge == null) {
+                                require(gate.reserve(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) { "FIRST_BIND_CEREMONY_BUSY" }
+                                try { withContext(NonCancellable) { store.offlineRotate(previous, next, source) } }
+                                finally { gate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT) }
+                            } else {
+                                val recovery = store.buildRotatedRecovery(source, next)
+                                try {
+                                    PortableAccountCrypto.unlock(next.document, password).use { replacement ->
+                                        persistAndRotate(unlocked, replacement, challenge, recovery, current, trusted)
+                                    }
+                                } finally { recovery.fill(0) }
+                            }
                         } finally { if (file == null) source.close() }
                     }
                 }
@@ -538,58 +695,71 @@ class PortableAccountRuntime(
         refreshState()
     }
 
-    private suspend fun recoverOffline(login: String, code: CharArray, bytes: ByteArray?, password: CharArray) {
-        val file = bytes?.let(PortableRecoveryFile::parse)
-        try {
-            val old = file?.document ?: store.read() ?: error("ACCOUNT_SERVER_TRUST_REQUIRED")
-            require(file != null || old.publicId == normalizeSocialPublicId(login)) { "ACCOUNT_AUTHENTICATION_FAILED" }
-            val material = file?.code?.copyOf() ?: PortableRecoveryFile.decodeCode(code)
-            try {
-                PortableAccountCrypto.recover(old, material).use { unlocked ->
-                    PortableAccountCrypto.rotate(unlocked, password).use { next ->
-                        val source = file ?: recoveryFileOf(old, material)
-                        val ownsDiscovery = gate.isReservedBy(FirstBindCeremonyOwner.M5)
-                        try {
-                            require(gate.reserve(FirstBindCeremonyOwner.PORTABLE_ACCOUNT) ||
-                                gate.transfer(FirstBindCeremonyOwner.M5, FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) { "FIRST_BIND_CEREMONY_BUSY" }
-                            try { store.offlineRotate(old, next, source) }
-                            finally {
-                                if (ownsDiscovery) gate.transfer(FirstBindCeremonyOwner.PORTABLE_ACCOUNT, FirstBindCeremonyOwner.M5)
-                                else gate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
-                            }
-                        } finally { if (file == null) source.close() }
-                    }
-                }
-            } finally { material.fill(0) }
-        } finally { file?.close() }
+    private fun verifyRestoreChallenge(response: JsonObject, document: PortableAccountDocument, current: NonSecretSettings,
+        trusted: PairingFlowSnapshot?, purpose: String) {
+        require(response["account"] == document.fields) { "ACCOUNT_IDENTITY_CONFLICT" }
+        val binding = current.m5Binding
+        if (binding != null) {
+            verifyChallenge(response, document, binding.serverInstanceId, binding.identityEpoch, binding.identityThumbprintSha256,
+                requireNotNull(current.serverBaseUrl), requireNotNull(current.streamBaseUrl), purpose)
+        } else {
+            requireNotNull(trusted) { "ACCOUNT_SERVER_TRUST_REQUIRED" }
+            verifyChallenge(response, document, trusted.expectedServerInstanceId, trusted.expectedIdentityEpoch,
+                trusted.expectedIdentityThumbprintSha256, trusted.apiOrigin, trusted.streamOrigin, purpose)
+        }
     }
 
-    private fun recoveryFileOf(document: PortableAccountDocument, code: ByteArray): PortableRecoveryFile {
-        val bytes = PortableRecoveryFile.encode(document, code)
-        return try { PortableRecoveryFile.parse(bytes) } finally { bytes.fill(0) }
+    /** Only an explicit retry of the displayed operation may replay a password reset. */
+    suspend fun resumeRotation(expected: PendingAccountRotation): Boolean = command {
+        val pending = requireNotNull(readPending()) { "ACCOUNT_CONTEXT_CHANGED" }
+        require(pending.rotationTarget() == expected) { "ACCOUNT_CONTEXT_CHANGED" }
+        finishRotation(pending)
+        refreshState()
     }
 
     private suspend fun persistAndRotate(previous: UnlockedPortableAccount, replacement: UnlockedPortableAccount,
-        challenge: JsonObject, recovery: ByteArray?, current: NonSecretSettings) {
+        challenge: JsonObject, recovery: ByteArray?, current: NonSecretSettings, trusted: PairingFlowSnapshot?) {
         val request = JsonObject(challenge + ("replacement_account" to replacement.document.fields))
         val authorization = JsonObject(signed(previous, "rotate", request) +
             ("replacement_proof" to signed(replacement, "rotate", request).getValue("proof")))
         val ownership = store.ownership()
-        store.read()?.let { store.markServerEnrollmentAttempted(it) }
         val pending = buildJsonObject {
             put("kind", "rotation"); put("request", authorization)
             recovery?.let { put("recovery", it.toString(Charsets.UTF_8)) }
             put("ownership_since_ms", ownership?.standaloneSinceMs ?: System.currentTimeMillis())
+            put("had_root", ownership != null)
             current.activeServerProfileId?.let { put("previous_profile", it.value) }
-            current.m5Binding?.let { put("previous_commit", it.bindingCommitId) }
+            current.m5Binding?.let {
+                put("previous_commit", it.bindingCommitId)
+                put("previous_family", it.sessionFamilyId)
+                put("previous_device", requireNotNull(current.deviceId).value)
+            }
         }
         BindingAuthorityWriteGate.serialized {
             val latest = settings.settings.first()
-            require(latest.activeServerProfileId == current.activeServerProfileId && latest.m5Binding?.bindingCommitId == current.m5Binding?.bindingCommitId)
-            require(!credentials.hasPortableAccountPendingEnrollment())
+            val server = challenge.getValue("challenge").jsonObject
+            require(latest.activeServerProfileId == current.activeServerProfileId &&
+                latest.m5Binding?.bindingCommitId == current.m5Binding?.bindingCommitId &&
+                latest.accountSignedOut == current.accountSignedOut && latest.activeUserId == current.activeUserId &&
+                latest.portableAccountId == current.portableAccountId && latest.pendingPublicId == current.pendingPublicId &&
+                latest.portableAccountKeyThumbprint == current.portableAccountKeyThumbprint) { "ACCOUNT_CONTEXT_CHANGED" }
+            if (current.m5Binding != null) {
+                require(latest.matchesRotationServer(server) && latest.deviceId == current.deviceId &&
+                    latest.m5Binding?.sessionFamilyId == current.m5Binding.sessionFamilyId) { "ACCOUNT_SERVER_IDENTITY_CHANGED" }
+            } else {
+                require(trusted != null && trusted == trustedSnapshot() && trusted.matchesRotationServer(server)) {
+                    "ACCOUNT_SERVER_TRUST_REQUIRED"
+                }
+            }
+            credentials.requireNoPortableEnrollment()
+            val local = store.read()
+            require((local == null) == (ownership == null)) { "ACCOUNT_CONTEXT_CHANGED" }
+            latest.requireRestoreOwner(if (recovery == null) replacement.document else previous.document, local)
             require(pairing.preparePortableRotation(previous.document.accountId)) { "FIRST_BIND_CEREMONY_BUSY" }
-            try { savePending(pending) }
-            catch (failure: Exception) {
+            try {
+                if (local != null) store.markServerEnrollmentAttemptedLocked(local)
+                savePending(pending)
+            } catch (failure: Exception) {
                 withContext(NonCancellable) {
                     if (!credentials.hasPortableAccountPendingEnrollment()) {
                         if (current.m5Binding != null) gate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
@@ -603,45 +773,104 @@ class PortableAccountRuntime(
     }
 
     private suspend fun finishRotation(pending: JsonObject) {
-        val authorization = pending["request"]!!.jsonObject
-        val request = authorization["request"]!!.jsonObject
-        val challenge = request["challenge"]!!.jsonObject
-        val old = PortableAccountDocument.parse(canonicalAccountRequest(request["account"]!!.jsonObject))
-        val replacement = PortableAccountDocument.parse(canonicalAccountRequest(request["replacement_account"]!!.jsonObject))
-        val origin = challenge.string("api_origin")
+        val target = pending.rotationTarget()
+        val authorization = pending.getValue("request").jsonObject
+        val request = authorization.getValue("request").jsonObject
+        val challenge = request.getValue("challenge").jsonObject
+        val old = PortableAccountDocument.parse(canonicalAccountRequest(request.getValue("account").jsonObject))
+        val replacement = PortableAccountDocument.parse(canonicalAccountRequest(request.getValue("replacement_account").jsonObject))
+        val previousProfile = (pending["previous_profile"] as? JsonPrimitive)?.content?.let(::ServerProfileId)
+        val previousCommit = (pending["previous_commit"] as? JsonPrimitive)?.content
+        require((previousProfile == null) == (previousCommit == null) && old.accountId == replacement.accountId &&
+            old.publicId == replacement.publicId && old.keyThumbprint != replacement.keyThumbprint &&
+            challenge.string("account_id") == old.accountId && challenge.string("document_sha256") == hash(old.encode())) {
+            "ACCOUNT_CONTEXT_CHANGED"
+        }
+
+        // Called only inside the authority gate. A crash may have persisted the new root or even
+        // detached the old binding. No other root, session or newer operation may be touched.
+        suspend fun verifyLocked(): NonSecretSettings {
+            require(readPending() == pending) { "ACCOUNT_CONTEXT_CHANGED" }
+            val latest = settings.settings.first()
+            val local = store.read()
+            val committed = local?.fields == replacement.fields
+            if (committed) {
+                require((latest.portableAccountId == null || latest.portableAccountId == old.accountId) &&
+                    (latest.pendingPublicId == null || latest.pendingPublicId == old.publicId) &&
+                    latest.portableAccountKeyThumbprint in setOf(null, old.keyThumbprint, replacement.keyThumbprint)) {
+                    "ACCOUNT_CONTEXT_CHANGED"
+                }
+            } else {
+                require(!target.propagation && ("had_root" !in pending || pending["had_root"] == JsonPrimitive(local != null))) {
+                    "ACCOUNT_CONTEXT_CHANGED"
+                }
+                latest.requireRestoreOwner(old, local)
+            }
+            if (latest.m5Binding != null) {
+                require(previousProfile != null && latest.activeServerProfileId == previousProfile &&
+                    latest.m5Binding.bindingCommitId == previousCommit && latest.activeUserId?.value == old.accountId &&
+                    ("previous_family" !in pending || pending.string("previous_family") == latest.m5Binding.sessionFamilyId) &&
+                    ("previous_device" !in pending || pending.string("previous_device") == latest.deviceId?.value) &&
+                    latest.matchesRotationServer(challenge)) { "ACCOUNT_CONTEXT_CHANGED" }
+            } else {
+                require(latest.activeServerProfileId == null && latest.activeUserId == null && latest.deviceId == null &&
+                    (previousProfile == null || committed)) { "ACCOUNT_CONTEXT_CHANGED" }
+            }
+            require(pairing.preparePortableRotation(old.accountId, recovering = true)) { "FIRST_BIND_CEREMONY_BUSY" }
+            return latest
+        }
+
+        val origin = target.apiOrigin
         val discovery = when (val result = pairingPort.discovery(origin)) {
             is PairingNetworkResult.Success -> result.value
             is PairingNetworkResult.Failure -> error("ACCOUNT_SERVER_UNAVAILABLE")
         }
-        require(discovery.apiOrigin == origin && discovery.streamOrigin == challenge.string("stream_origin") &&
+        require(discovery.expiresAt.isAfter(Instant.now()) && 1 in discovery.supportedApiMajors &&
+            discovery.apiOrigin == origin && discovery.streamOrigin == challenge.string("stream_origin") &&
             discovery.identity.serverInstanceId == challenge.string("server_instance_id") &&
             discovery.identity.identityEpoch == challenge.number("identity_epoch") &&
+            discovery.identity.identityThumbprintSha256 == challenge.string("identity_thumbprint_sha256") &&
             hash(discovery.identityPublicKeySpki) == challenge.string("identity_thumbprint_sha256")) { "ACCOUNT_SERVER_IDENTITY_CHANGED" }
-        require(pairing.preparePortableRotation(old.accountId, recovering = true)) { "FIRST_BIND_CEREMONY_BUSY" }
-        val previousProfile = (pending["previous_profile"] as? JsonPrimitive)?.content?.let(::ServerProfileId)
-        val previousCommit = (pending["previous_commit"] as? JsonPrimitive)?.content
         val ownership = store.ownership() ?: PortableAccountOwnership(old.accountId,
             (pending["ownership_since_ms"] as? JsonPrimitive)?.longOrNull ?: System.currentTimeMillis())
-        if (previousProfile != null) beforeDisconnect(previousProfile, ownership)
+        BindingAuthorityWriteGate.serialized {
+            val current = verifyLocked()
+            if (previousProfile != null && current.m5Binding != null) beforeDisconnect(previousProfile, ownership)
+        }
         val result = try { port(origin).request("/portable-accounts/complete", authorization) }
         catch (failure: PortableAccountServerException) {
-            if (failure.code == "account_challenge_expired") {
-                credentials.clear(CredentialJournalSlots.portableEnrollment)
-                require(pairing.releaseExpiredPortableRotation(old.accountId)) { "ACCOUNT_CONTEXT_CHANGED" }
+            if (failure.code == "account_challenge_expired" && failure.status in 400..499 && !failure.status.isUnavailableStatus()) {
+                withContext(NonCancellable) {
+                    BindingAuthorityWriteGate.serialized {
+                        verifyLocked()
+                        require(target.propagation || store.read()?.fields != replacement.fields) { "ACCOUNT_CONTEXT_CHANGED" }
+                        credentials.clear(CredentialJournalSlots.portableEnrollment)
+                        require(pairing.releaseExpiredPortableRotationLocked(old.accountId)) { "ACCOUNT_CONTEXT_CHANGED" }
+                    }
+                }
             }
             throw failure
         }
         require(result.string("account_id") == old.accountId && result["rotated"] == JsonPrimitive(true) &&
             result["account"] == replacement.fields && result.number("revision") > 0) { "ACCOUNT_RESPONSE_INVALID" }
-        val recovery = (pending["recovery"] as? JsonPrimitive)?.content?.toByteArray(Charsets.UTF_8)
-        try { store.commitRotation(old, replacement, recovery, importedSinceMs = ownership.standaloneSinceMs) }
-        finally { recovery?.fill(0) }
-        if (previousProfile != null) require(pairing.detachAfterPortableRootRotation(old.accountId, previousProfile, requireNotNull(previousCommit))) {
-            "ACCOUNT_CONTEXT_CHANGED"
+        withContext(NonCancellable) {
+            BindingAuthorityWriteGate.serialized {
+                verifyLocked()
+                val recovery = if (target.propagation) null else pending.string("recovery").toByteArray(Charsets.UTF_8)
+                try {
+                    store.commitRotationLocked(old, replacement, recovery, everEnrolled = true,
+                        importedSinceMs = ownership.standaloneSinceMs, requireSignIn = !target.propagation)
+                } finally { recovery?.fill(0) }
+                if (previousProfile != null) {
+                    require(readPending() == pending && pairing.detachAfterPortableRootRotationLocked(
+                        old.accountId, previousProfile, requireNotNull(previousCommit))) { "ACCOUNT_CONTEXT_CHANGED" }
+                }
+                require(readPending() == pending) { "ACCOUNT_CONTEXT_CHANGED" }
+                credentials.clear(CredentialJournalSlots.portableEnrollment)
+                require(pairing.finishPortableRotationGateLocked(old.accountId)) { "ACCOUNT_CONTEXT_CHANGED" }
+                if (!target.propagation) pairing.leaveSignInDiscovery()
+            }
         }
-        credentials.clear(CredentialJournalSlots.portableEnrollment)
-        if (previousProfile == null) require(pairing.finishPortableRotationGate(old.accountId)) { "ACCOUNT_CONTEXT_CHANGED" }
-        else gate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
         mutableState.value = mutableState.value.copy(serverCopyReady = false)
     }
 
@@ -742,18 +971,26 @@ class PortableAccountRuntime(
     private fun JsonObject.connection(): PendingAccountConnection {
         val request = getValue("request").jsonObject.getValue("request").jsonObject
         val document = PortableAccountDocument.parse(canonicalAccountRequest(request.getValue("account").jsonObject))
-        return PendingAccountConnection(request.getValue("challenge").jsonObject.string("api_origin"),
-            document.publicId, (request["binding_commit_id"] as? JsonPrimitive)?.content)
+        val challenge = request.getValue("challenge").jsonObject
+        require("kind" !in this && challenge.string("purpose") in setOf("LOGIN", "REGISTER"))
+        return PendingAccountConnection(challenge.string("api_origin"), document.publicId, request.string("binding_commit_id"))
     }
 
     private suspend fun publishEnrollmentState() {
         // A malformed journal still blocks every new enrollment.
         val bytes = credentials.read(CredentialJournalSlots.portableEnrollment)
+        var rotation: PendingAccountRotation? = null
         val target = bytes?.let {
-            try { decodePending(it).connection() } catch (_: Exception) { null }
+            try {
+                val pending = decodePending(it)
+                if (pending.isRotation()) {
+                    rotation = pending.rotationTarget()
+                    null
+                } else pending.connection()
+            } catch (_: Exception) { null }
             finally { it.fill(0) }
         }
-        mutableState.value = mutableState.value.copy(pendingEnrollment = bytes != null, pendingConnection = target)
+        mutableState.value = mutableState.value.copy(pendingEnrollment = bytes != null, pendingConnection = target, pendingRotation = rotation)
     }
 
     private suspend fun savePending(pending: JsonObject) {
@@ -766,9 +1003,10 @@ class PortableAccountRuntime(
         return try { decodePending(bytes) }
         finally { bytes.fill(0) }
     }
-    private fun decodePending(bytes: ByteArray): JsonObject =
-        Json.parseToJsonElement(requireNotNull(SessionCredentialEnvelopeCodec.decode(bytes).portableAccountPendingCommand)).jsonObject
 }
+
+internal fun decodePending(bytes: ByteArray): JsonObject =
+    Json.parseToJsonElement(requireNotNull(SessionCredentialEnvelopeCodec.decode(bytes).portableAccountPendingCommand)).jsonObject
 
 suspend fun CredentialStore.hasPortableAccountPendingEnrollment(): Boolean {
     val bytes = read(CredentialJournalSlots.portableEnrollment) ?: return false
@@ -794,6 +1032,8 @@ internal fun verifyChallenge(response: JsonObject, document: PortableAccountDocu
         challenge.string("server_instance_id") == serverId && challenge.number("identity_epoch") == epoch &&
         challenge.string("identity_thumbprint_sha256") == thumbprint && challenge.string("api_origin") == apiOrigin &&
         challenge.string("stream_origin") == streamOrigin && challenge.string("document_sha256") == hash(document.encode())) { "ACCOUNT_SERVER_IDENTITY_CHANGED" }
-    require(Instant.parse(challenge.string("expires_at")).isAfter(Instant.now()) &&
-        Instant.parse(challenge.string("expires_at")).isBefore(Instant.now().plusSeconds(180))) { "ACCOUNT_CHALLENGE_EXPIRED" }
+    // Sona v1 can return a numeric UTC offset, which Instant.parse rejects on older Android versions.
+    val expiry = OffsetDateTime.parse(challenge.string("expires_at")).toInstant()
+    val now = Instant.now()
+    require(expiry.isAfter(now) && expiry.isBefore(now.plusSeconds(180))) { "ACCOUNT_CHALLENGE_EXPIRED" }
 }

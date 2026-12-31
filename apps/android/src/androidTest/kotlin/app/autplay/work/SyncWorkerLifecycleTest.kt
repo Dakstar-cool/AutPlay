@@ -12,6 +12,7 @@ import androidx.work.await
 import app.autplay.AutPlayRuntime
 import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.sync.ClientEventBinding
+import app.autplay.application.sync.SyncWorkState
 import app.autplay.data.local.entity.JournalLineageEntity
 import app.autplay.data.local.entity.SyncCursorEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
@@ -26,9 +27,12 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -110,13 +114,62 @@ class SyncWorkerLifecycleTest {
             fixture.scheduler.enqueue(fixture.request)
             fixture.await { fixture.work().any { it.runAttemptCount >= 1 && it.state == WorkInfo.State.ENQUEUED } }
             val original = fixture.work().single().id
+            assertEquals(SyncWorkState.RETRY, fixture.snapshot().work)
+            fixture.scheduler.enqueueManual(fixture.request, networkAvailable = false)
+            fixture.scheduler.enqueueIfIdle(fixture.request)
+            assertEquals(original, fixture.work().single().id)
+            assertEquals(null, fixture.lastSuccess())
             fixture.disconnectPull = false
-            fixture.scheduler.reconcile(fixture.request)
+            fixture.scheduler.enqueueManual(fixture.request, networkAvailable = true)
             fixture.await { fixture.work().any { it.id != original && it.state == WorkInfo.State.SUCCEEDED } }
             val replacement = fixture.work().single { it.id != original }
             // WorkInfo includes the first execution; the Worker's input count starts at zero.
             assertEquals(1, replacement.runAttemptCount)
             assertEquals(NetworkType.CONNECTED, replacement.constraints.requiredNetworkType)
+            assertEquals(SyncWorkState.IDLE, fixture.snapshot().work)
+            assertTrue(fixture.lastSuccess() != null)
+        } finally { fixture.close() }
+    }
+
+    @Test fun manualAndForegroundRequestsJoinOneExchangeAndRefreshEvenAnEmptyJournal() = runBlocking {
+        val fixture = Fixture()
+        try {
+            fixture.start()
+            fixture.holdPull = true
+            coroutineScope {
+                repeat(5) { launch { fixture.scheduler.enqueueManual(fixture.request, networkAvailable = true) } }
+                launch { fixture.scheduler.enqueueIfIdle(fixture.request) }
+            }
+            fixture.await { fixture.pullEntered.count == 0L }
+            val running = fixture.work().single().id
+            assertEquals(SyncWorkState.RUNNING, fixture.snapshot().work)
+            assertEquals(SyncWorkState.IDLE, fixture.snapshot().accountWork)
+            repeat(3) { fixture.scheduler.enqueueManual(fixture.request, networkAvailable = true) }
+            fixture.scheduler.enqueueIfIdle(fixture.request)
+            assertEquals(running, fixture.work().single().id)
+            assertEquals(null, fixture.lastSuccess())
+            fixture.release.countDown()
+            fixture.await { fixture.work().singleOrNull()?.state == WorkInfo.State.SUCCEEDED }
+            val first = requireNotNull(fixture.lastSuccess())
+            assertEquals(1, fixture.pulls.get())
+            fixture.scheduler.enqueueManual(fixture.request, networkAvailable = true)
+            fixture.await { (fixture.lastSuccess() ?: 0L) > first }
+            assertEquals(2, fixture.pulls.get())
+            assertTrue(fixture.sentIds.isEmpty())
+        } finally { fixture.close() }
+    }
+
+    @Test fun forbiddenPullEndsWithoutReportingOfflineOrRetryingLogin() = runBlocking {
+        val fixture = Fixture()
+        try {
+            fixture.start()
+            fixture.forbidden = true
+            fixture.scheduler.enqueueManual(fixture.request, networkAvailable = true)
+            fixture.await { fixture.work().singleOrNull()?.state == WorkInfo.State.FAILED }
+            assertEquals(SyncWorkState.FAILED, fixture.snapshot().work)
+            assertEquals("SYNC_HTTP_403", fixture.errorCode())
+            assertEquals(1, fixture.pulls.get())
+            assertEquals(null, fixture.lastSuccess())
         } finally { fixture.close() }
     }
 
@@ -128,7 +181,10 @@ class SyncWorkerLifecycleTest {
             val event = fixture.record()
             fixture.await { fixture.pushEntered.count == 0L }
             assertEquals("SENDING", fixture.database.journalDao().event(event)?.state)
+            val running = fixture.work().single().id
             fixture.scheduler.reconcile(fixture.request)
+            fixture.scheduler.enqueueManual(fixture.request, networkAvailable = true)
+            assertEquals(running, fixture.work().single().id)
             fixture.release.countDown()
             fixture.awaitAck(event)
             fixture.await { fixture.work().all { it.state.isFinished } }
@@ -155,11 +211,13 @@ class SyncWorkerLifecycleTest {
         private lateinit var original: NonSecretSettings
         @Volatile var disconnect = false
         @Volatile var disconnectPull = false
+        @Volatile var forbidden = false
         @Volatile var holdPush = false
         @Volatile var holdPull = false
         val release = CountDownLatch(1)
         val pushEntered = CountDownLatch(1)
         val pullEntered = CountDownLatch(1)
+        val pulls = AtomicInteger()
         val sentIds = CopyOnWriteArrayList<String>()
         val sentHashes = CopyOnWriteArrayList<String>()
         private var previousWifiMetering: String? = null
@@ -197,7 +255,9 @@ class SyncWorkerLifecycleTest {
                         return json("""{"acks":[${acks.joinToString(",") }]}""")
                     }
                     assertTrue(request.requestUrl?.encodedPath?.endsWith("/sync/pull") == true)
+                    pulls.incrementAndGet()
                     pullEntered.countDown()
+                    if (forbidden) return MockResponse().setResponseCode(403)
                     if (disconnectPull) return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
                     if (holdPull) { holdPull = false; check(release.await(40, TimeUnit.SECONDS)) }
                     return json("""{"next_cursor":"fixture-cursor","has_more":false,"events":[]}""")
@@ -221,6 +281,9 @@ class SyncWorkerLifecycleTest {
         }
 
         suspend fun awaitAck(event: String) = await { database.journalDao().event(event)?.state == "ACKED" }
+        suspend fun snapshot() = observeSyncWork(context, binding).first()
+        suspend fun lastSuccess() = database.syncDao().runtimeStatus(profile.value)?.lastSuccessAtMs
+        suspend fun errorCode() = database.syncDao().runtimeStatus(profile.value)?.lastErrorCode
         suspend fun await(condition: suspend () -> Boolean) = withTimeout(40_000) {
             while (!condition()) delay(50)
         }

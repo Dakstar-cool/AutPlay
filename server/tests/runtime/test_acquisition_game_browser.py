@@ -141,6 +141,8 @@ def test_game_mode_in_admin(tmp_path: Path) -> None:
             page.reload()
             expect(card).to_contain_text("Unavailable")
             expect(button).not_to_be_visible()
+            _check_live_drafts(page, origin)
+            assert web.mutation_calls == 2
             assert not errors
             browser.close()
     finally:
@@ -148,6 +150,31 @@ def test_game_mode_in_admin(tmp_path: Path) -> None:
         thread.join(5)
         listener.close()
         assert not thread.is_alive()
+
+
+def _check_live_drafts(page: Page, origin: str) -> None:
+    page.clock.install()
+    url = f"{origin}/admin/acquisition?lang=en&live=1"
+    page.goto(url)
+    title = page.locator("form[action^='/admin/acquisition/track'] [name=title]")
+    toggle = page.locator("[data-live-control] button")
+    paused = page.locator("[data-refresh-paused]")
+    title.fill("Draft title")
+    title.blur()
+    page.clock.fast_forward(11_000)
+    expect(paused).to_be_visible()
+    expect(title).to_have_value("Draft title")
+    toggle.press("Enter")
+    expect(paused).to_be_hidden()
+    assert "live=" not in page.url
+    toggle.press("Enter")
+    expect(title).to_have_value("Draft title")
+    expect(paused).to_be_visible()
+    title.clear()
+    title.blur()
+    with page.expect_response(url):
+        page.clock.fast_forward(11_000)
+    expect(paused).to_be_hidden()
 
 
 def _lost_response(page: Page) -> None:

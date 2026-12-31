@@ -234,6 +234,39 @@ class DataStoreNonSecretSettingsStoreTest {
     }
 
     @Test
+    fun verifiedLoginSurvivesProcessRestartAndRotationOnlyWithinItsOwnBinding() = runBlocking {
+        val file = temporaryFolder.root.resolve("verified-login.preferences_pb")
+        val binding = M5BindingCheckpoint(
+            "44444444-4444-4444-8444-444444444444", "11111111-1111-4111-8111-111111111111", 1,
+            "a".repeat(64), "fixture-key", "66666666-6666-4666-8666-666666666666",
+            "77777777-7777-4777-8777-777777777777", 0,
+        )
+        val original = NonSecretSettings(
+            activeServerProfileId = ServerProfileId(binding.serverInstanceId),
+            activeUserId = UserId("22222222-2222-4222-8222-222222222222"),
+            deviceId = DeviceId("33333333-3333-4333-8333-333333333333"),
+            serverBaseUrl = "https://api.example.test", streamBaseUrl = "https://stream.example.test",
+            m5Binding = binding, pendingPublicId = "registration_input",
+        )
+        val verified = VerifiedProfileLogin("verified_login", requireNotNull(original.profileBindingKey()))
+        val first = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            hostPreferenceStore(first, file).update(original.copy(verifiedProfileLogin = verified))
+        } finally { first.coroutineContext[Job]?.cancelAndJoin() }
+        val reopened = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = hostPreferenceStore(reopened, file)
+            assertEquals(verified, store.settings.first().currentProfileLogin())
+            assertFalse(SettingsTransferCodec.encode(store.settings.first()).decodeToString().contains(verified.publicId))
+            store.mutate { it.copy(m5Binding = binding.copy(sessionId = binding.serverInstanceId, sessionGeneration = 1)) }
+            assertEquals(verified, store.settings.first().currentProfileLogin())
+            store.mutate { it.copy(m5Binding = binding.copy(bindingCommitId = binding.sessionId)) }
+            assertNull(store.settings.first().verifiedProfileLogin)
+            assertEquals("registration_input", store.settings.first().pendingPublicId)
+        } finally { reopened.coroutineContext[Job]?.cancelAndJoin() }
+    }
+
+    @Test
     fun pendingPublicIdSurvivesRecreationAndPreservesExistingBinding() = runBlocking {
         val file = temporaryFolder.root.resolve("public-id.preferences_pb")
         val original = NonSecretSettings(

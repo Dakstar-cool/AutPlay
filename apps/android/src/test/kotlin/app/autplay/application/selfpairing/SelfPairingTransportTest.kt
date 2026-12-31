@@ -66,6 +66,17 @@ class SelfPairingTransportTest {
                     "account_device_limit_reached",
                     (quota as SelfPairingRemoteFailure).code,
                 )
+                for ((body, expected) in listOf(
+                    "<html>gateway unavailable</html>" to "self_pairing_unavailable",
+                    """{"error":{"code":"capability_missing"}}""" to "capability_missing",
+                    """{"error":{"code":"untrusted_fixture"}}""" to "self_pairing_unavailable",
+                )) {
+                    server.enqueue(MockResponse().setResponseCode(503).setBody(body))
+                    val failure = runCatching {
+                        port.recipient(identity, "claim", ID, secret, "{}".toByteArray())
+                    }.exceptionOrNull()
+                    assertEquals(expected, (failure as SelfPairingRemoteFailure).code)
+                }
             } finally { secret.fill(0) }
         } finally { server.shutdown() }
     }

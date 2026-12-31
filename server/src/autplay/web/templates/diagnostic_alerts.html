@@ -2,7 +2,15 @@
 {{ t('diag_version_' ~ version) if version in ('unknown', 'mixed') else version }}
 {%- endmacro %}
 
-{% macro alerts(samples) -%}
+{% macro history_url(sample, days) -%}
+/admin/connection-history?lang={{ locale }}&amp;days={{ days }}&amp;source={{ sample.source|urlencode }}&amp;stage={{ sample.stage|urlencode }}&amp;reason={{ sample.reason|urlencode }}{% if sample.version != 'mixed' %}&amp;version={{ sample.version|urlencode }}{% endif %}#diag-filters
+{%- endmacro %}
+
+{% macro event_time(sample) -%}
+{{ format_datetime(sample.last_at, seconds=sample.source == 'api' or sample.last_second > 0) }}
+{%- endmacro %}
+
+{% macro alerts(samples, days=none) -%}
 <div data-diagnostic-alerts role="status" aria-live="polite">
   {% if samples is none %}
   <p class="notice">{{ t('diag_alerts_unavailable') }}</p>
@@ -10,9 +18,10 @@
   <div class="diagnostic-alert">
     <div><strong>{{ t('diag_alerts_title') }}</strong> <span>{{ t('diag_alerts_threshold') }}</span></div>
     <ul>{% for sample in samples %}
-      <li><a href="/admin/connection-history?lang={{ locale }}&amp;days=7&amp;source={{ sample.source|urlencode }}&amp;stage={{ sample.stage|urlencode }}&amp;reason={{ sample.reason|urlencode }}{% if sample.version != 'mixed' %}&amp;version={{ sample.version|urlencode }}{% endif %}">
+      <li><a href="{{ history_url(sample, days or 7) }}">
         <strong>{{ t('api_stage_' ~ sample.stage) }} · {{ t('api_reason_' ~ sample.reason) }}</strong>
         <span>{{ t('diag_source_' ~ sample.source) }} · {{ version_label(sample.version) }}{% if sample.status %} · HTTP {{ sample.status }}{% endif %}</span>
+        {% if days %}<span>{{ t('api_diag_recent') }} · {{ event_time(sample) }}</span>{% endif %}
         <b>{{ t('diag_errors') }} · {{ format_count(sample.count) }}</b>
       </a></li>
     {% endfor %}</ul>
