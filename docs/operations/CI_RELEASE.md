@@ -211,9 +211,13 @@ installation is needed for the direct upgrade.
    against that revision's workflows, signed APK identity, server archive,
    operator components and fresh audit. Bind the target decision and acceptance
    evidence under [DEPLOYMENT.md](DEPLOYMENT.md).
-2. Back up PostgreSQL and Vault as one generation and verify restoration in
-   isolation. Preserve the independent privacy ledger. Determine the actual
-   starting head. The 1.1.11 and original 1.1.12 tags use `0100_diagnostic_history`.
+2. Determine the actual starting head. Preserve the independent privacy ledger.
+   For an in-place update on the owner's existing single `0103_admin_access` head,
+   apply the [1.1.13 operator decision](DEPLOYMENT.md#android-and-sona-1113).
+   Preserve existing backups and compare database and Vault state before
+   and after switching. For all other targets, back up PostgreSQL and Vault
+   as one generation and verify restoration in isolation before proceeding.
+   The 1.1.11 and original 1.1.12 tags use `0100_diagnostic_history`.
    Rehearse the [migration](../../server/migrations/README.md) from 0100,
    0101 or 0102 on the isolated copy. Stop writers before migrating the target
    to the single `0103_admin_access` head. When the single head is already
