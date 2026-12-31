@@ -90,6 +90,34 @@ target configuration. Missing choices cannot be guessed by a provider-neutral re
 
 ## Required production gate
 
+### Requesting approval for a Sona rollout
+
+Use the [Production approval workflow](../../.github/workflows/production-approval.yml)
+from protected `master`. Limit the `production` environment to that branch.
+Require an authorized reviewer, prevent self-review and never use an administrator
+bypass. Keep server access and signing material on the operator side.
+
+1. Prepare a local UTF-8 request file for one rollout. Include a unique request ID,
+   an expiry within the audit window, the target, the release tag and source commit,
+   SHA-256 values for the signed APK, server archive, image configuration, operator
+   components and final manifest, and the backup, acceptance and rollback records.
+   Keep the file private and exclude credentials. Give the reviewer the local
+   record through the agreed private channel.
+2. Dispatch the workflow with the stable tag, full release commit and SHA-256 of
+   the exact request file. The reviewer must compare the job summary to that record
+   before approving. Use a new request and run for any change or expired approval.
+3. Before switching services, independently verify the workflow path, trusted
+   master revision, run inputs, successful jobs and the run's approval history.
+   Require one explicit approval for this environment by the agreed reviewer,
+   distinct from the initiator. Recheck the request digest, expiry, tag, artifacts
+   and live preconditions. Record the run ID with the operator decision.
+
+The workflow records approval only. It has read access, creates no deployment
+record, and cannot access the server. A successful check alone cannot authorize a
+local deployment. All target checks and decisions below still apply.
+
+### Deployment controls
+
 After the decisions are accepted, the deployment implementation must:
 
 - consume an immutable image digest produced from a green commit;

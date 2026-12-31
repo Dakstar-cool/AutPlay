@@ -1,0 +1,95 @@
+name: Production approval
+run-name: Sona approval / ${{ inputs.release_tag }} / ${{ inputs.request_sha256 }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Stable release tag, e.g. v1.1.13
+        required: true
+        type: string
+      source_commit:
+        description: Full commit of the tested and signed release
+        required: true
+        type: string
+      request_sha256:
+        description: SHA-256 of the local approval request (no secrets or host details)
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  check:
+    name: Verify release reference
+    if: github.ref == 'refs/heads/master' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - name: Match the tag to the release and master
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          REQUEST_SHA256: ${{ inputs.request_sha256 }}
+        run: |
+          import os, re, subprocess
+
+          tag = os.environ["RELEASE_TAG"]
+          commit = os.environ["SOURCE_COMMIT"]
+          request = os.environ["REQUEST_SHA256"]
+          if not (re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag)
+                  and re.fullmatch("[0-9a-f]{40}", commit)
+                  and re.fullmatch("[0-9a-f]{64}", request)):
+              raise SystemExit("Invalid release inputs")
+
+          def query(path, field):
+              url = "repos/" + os.environ["GITHUB_REPOSITORY"] + "/" + path
+              return subprocess.check_output(["gh", "api", url, "--jq", field], text=True).strip()
+
+          if query("commits/refs/tags/" + tag, ".sha") != commit:
+              raise SystemExit("Tag differs from the signed release")
+          if query(f"compare/{commit}...{os.environ['GITHUB_SHA']}", ".merge_base_commit.sha") != commit:
+              raise SystemExit("Release is absent from master")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"## Sona production approval request\n\nRelease `{tag}` at `{commit}`", file=summary)
+              print(f"\nRequest SHA-256 `{request}`", file=summary)
+              print("\nCompare both with the local release record before approving.", file=summary)
+              print("This workflow has no server credentials and performs no deployment.", file=summary)
+
+  approval:
+    name: Review Sona production request
+    needs: check
+    if: github.ref == 'refs/heads/master' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    environment:
+      name: production
+      deployment: false
+    permissions:
+      actions: read
+    steps:
+      - name: Require independent approval in the run history
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json, os, subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run = os.environ["GITHUB_RUN_ID"]
+          url = f"repos/{repo}/actions/runs/{run}/approvals"
+          history = json.loads(subprocess.check_output(["gh", "api", url]))
+          reviews = [item for item in history if any(
+              env["name"] == "production" for env in item["environments"]
+          )]
+          if len(reviews) != 1 or reviews[0]["state"] != "approved":
+              raise SystemExit("A single explicit production approval is required")
+          reviewer = reviews[0]["user"]
+          if reviewer["type"] != "User" or reviewer["id"] == int(os.environ["GITHUB_ACTOR_ID"]):
+              raise SystemExit("The reviewer must be independent of the initiator")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print("Independent approval recorded. Deployment and acceptance are separate.", file=summary)
