@@ -5,7 +5,6 @@
     <string name="account_overview_offline">Can’t reach the server</string>
     <string name="account_overview_check_network">Check your network and the server address, then try again.</string>
     <string name="account_overview_sign_in">Check your server sign-in</string>
-    <string name="account_overview_id_unavailable">Username unavailable</string>
     <string name="account_overview_pending_id">Request for @%1$s</string>
     <string name="account_overview_sync_requires_server">Connect to a server to sync</string>
     <string name="account_overview_sync_unknown">Last successful sync unknown</string>

@@ -5,7 +5,6 @@
     <string name="account_overview_offline">Нет связи с сервером</string>
     <string name="account_overview_check_network">Проверьте подключение к сети и адрес сервера, затем повторите попытку.</string>
     <string name="account_overview_sign_in">Проверьте вход на сервер</string>
-    <string name="account_overview_id_unavailable">Логин недоступен</string>
     <string name="account_overview_pending_id">Запрос для @%1$s</string>
     <string name="account_overview_sync_requires_server">Синхронизация доступна после подключения</string>
     <string name="account_overview_sync_unknown">Нет данных об успешной синхронизации</string>
