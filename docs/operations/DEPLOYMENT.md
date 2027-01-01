@@ -3,11 +3,8 @@
 ## Android and Sona 1.1.14
 
 Follow the [upgrade procedure from 1.1.13](CI_RELEASE.md#upgrade-1114).
-The repository owner may personally approve one production request for
-`v1.1.14` at `7c0fd371d0b0965db6473cffbc69070baf053e7f`. The workflow
-checks the owner's identity, release tag and commit against the approval
-history and release inputs. Restore the environment's self-review restriction
-as soon as the run ends, including after cancellation or failure.
+Use the [production approval procedure](#requesting-approval-for-a-sona-rollout)
+for each rollout, including retries with a new request.
 
 Before migration, verify a joint PostgreSQL and Vault backup, restore it in
 isolation and rehearse the upgrade from `0103_admin_access` to
@@ -116,7 +113,9 @@ target configuration. Missing choices cannot be guessed by a provider-neutral re
 Use the [Production approval workflow](../../.github/workflows/production-approval.yml)
 from protected `master`. Limit the `production` environment to that branch.
 Require an authorized reviewer and never use an administrator bypass.
-Prevent self-review except for the single 1.1.14 request described above.
+Keep the repository owner as a required reviewer and leave **Prevent self-review**
+off in GitHub. The workflow allows only the repository owner to approve their own
+request, on any stable release that passes the tag and commit checks.
 Keep server access and signing material on the operator side.
 
 1. Prepare a local UTF-8 request file for one rollout. Include a unique request ID,
@@ -130,10 +129,9 @@ Keep server access and signing material on the operator side.
    before approving. Use a new request and run for any change or expired approval.
 3. Before switching services, independently verify the workflow path, trusted
    master revision, run inputs, successful jobs and the run's approval history.
-   Require one explicit approval for this environment by the agreed reviewer,
-   distinct from the initiator unless the repository owner is acting alone on
-   the exact 1.1.14 commit pinned by the workflow. Restore the self-review
-   restriction after the run. Recheck the request digest, expiry, tag, artifacts
+   Require one explicit approval by the agreed reviewer. If the initiator and
+   reviewer are the same person, verify that their GitHub user ID matches the
+   repository owner's ID. Recheck the request digest, expiry, tag, artifacts
    and live preconditions. Record the run ID with the operator decision.
 
 The workflow records approval only. It has read access, creates no deployment

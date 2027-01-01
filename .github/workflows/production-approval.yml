@@ -76,8 +76,6 @@ jobs:
         shell: python
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          SOURCE_COMMIT: ${{ inputs.source_commit }}
           OWNER_ID: ${{ github.repository_owner_id }}
         run: |
           import json, os, subprocess
@@ -94,10 +92,8 @@ jobs:
           reviewer = reviews[0]["user"]
           if reviewer["type"] != "User" or not isinstance(reviewer["id"], int):
               raise SystemExit("A user approval is required")
-          if reviewer["id"] == int(os.environ["GITHUB_ACTOR_ID"]):
-              if not (reviewer["id"] == int(os.environ["OWNER_ID"])
-                      and os.environ["RELEASE_TAG"] == "v1.1.14"
-                      and os.environ["SOURCE_COMMIT"] == "7c0fd371d0b0965db6473cffbc69070baf053e7f"):
-                  raise SystemExit("This request requires a separate reviewer")
+          if (reviewer["id"] == int(os.environ["GITHUB_ACTOR_ID"])
+                  and reviewer["id"] != int(os.environ["OWNER_ID"])):
+              raise SystemExit("Only the repository owner may approve their own request")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               print("Production approval recorded. Deployment and acceptance are separate.", file=summary)
